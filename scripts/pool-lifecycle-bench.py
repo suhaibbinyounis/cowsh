@@ -34,25 +34,71 @@ def run(binary: Path, env: dict[str, str], args: list[str]) -> subprocess.Comple
     )
 
 
-def pid_exists(pid: int) -> bool:
+_PS_LINE_RE = re.compile(
+    r"^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$"
+)
+
+
+def read_process_identities(pids: list[int]) -> dict[int, tuple[str, str]]:
+    if not pids:
+        return {}
+    pid_arg = ",".join(str(pid) for pid in pids)
+    result = subprocess.run(
+        ["ps", "-p", pid_arg, "-o", "pid=,lstart=,comm="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    identities: dict[int, tuple[str, str]] = {}
+    for line in result.stdout.splitlines():
+        match = _PS_LINE_RE.match(line)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        lstart = " ".join(match.group(2).split())
+        comm = Path(match.group(3)).name
+        identities[pid] = (lstart, comm)
+    return identities
+
+
+def tracked_pid_alive(
+    pid: int,
+    expected_identity: tuple[str, str] | None,
+    expected_comm: str,
+) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
-    return True
+        pass
+
+    current = read_process_identities([pid]).get(pid)
+    if current is None:
+        return False
+    if expected_identity is not None:
+        return current == expected_identity
+    return current[1] == expected_comm
 
 
-def wait_for_shutdown(pids: list[int], run_dir: Path) -> None:
+def wait_for_shutdown(
+    tracked: dict[int, tuple[str, str] | None],
+    expected_comm: str,
+    run_dir: Path,
+) -> None:
     deadline = time.monotonic() + 10
     socket = run_dir / "pool-default.sock"
     pid_file = run_dir / "pool-default.pid"
     while time.monotonic() < deadline:
-        if not any(pid_exists(pid) for pid in pids) and not socket.exists() and not pid_file.exists():
+        still_alive = [
+            pid for pid, ident in tracked.items() if tracked_pid_alive(pid, ident, expected_comm)
+        ]
+        if not still_alive and not socket.exists() and not pid_file.exists():
             return
-        time.sleep(0.005)
-    remaining = [pid for pid in pids if pid_exists(pid)]
+        time.sleep(0.002)
+    remaining = [
+        pid for pid, ident in tracked.items() if tracked_pid_alive(pid, ident, expected_comm)
+    ]
     raise RuntimeError(f"pool shutdown did not finish; remaining pids: {remaining}")
 
 
@@ -102,11 +148,13 @@ def main() -> None:
                     pids.extend(int(pid) for pid in status.get("ready_pids", []))
                     pids.extend(int(pid) for pid in status.get("warming_pids", []))
                     pids.extend(int(pid) for pid in status.get("busy_pids", []))
+                    identities = read_process_identities(pids)
+                    tracked = {pid: identities.get(pid) for pid in pids}
 
                     stop_started = time.perf_counter()
                     run(binary, env, ["pool", "stop"])
                     stop_command_ms = (time.perf_counter() - stop_started) * 1000
-                    wait_for_shutdown(pids, Path(home) / "run")
+                    wait_for_shutdown(tracked, binary.name, Path(home) / "run")
                     shutdown_complete_ms = (time.perf_counter() - stop_started) * 1000
 
                     rows.append(

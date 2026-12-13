@@ -439,59 +439,103 @@ fn send_frame_with_fds(sock: &UnixStream, payload: &[u8], fds: &[RawFd]) -> io::
 }
 
 unsafe fn extract_scm_rights(msg: &libc::msghdr, out: &mut Vec<OwnedFd>) -> io::Result<()> {
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let hdr_len = libc::CMSG_LEN(0) as usize;
-                let total_len = (*cmsg).cmsg_len as usize;
-                if total_len >= hdr_len {
-                    let data_bytes = total_len - hdr_len;
-                    let fd_size = std::mem::size_of::<RawFd>();
-                    let count = data_bytes / fd_size;
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    for i in 0..count {
-                        let mut fd: RawFd = -1;
-                        std::ptr::copy_nonoverlapping(
-                            data_ptr.add(i * fd_size),
-                            (&mut fd as *mut RawFd).cast::<u8>(),
-                            fd_size,
-                        );
-                        if fd >= 0 {
-                            let owned = OwnedFd::from_raw_fd(fd);
-                            set_cloexec_new(owned.as_raw_fd())?;
-                            if out.len() >= MAX_SCM_FDS {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "too many passed descriptors",
-                                ));
-                            }
-                            out.push(owned);
-                        }
-                    }
+    let mut newly_received = Vec::new();
+    let mut malformed = false;
+    let controllen = if msg.msg_control.is_null() {
+        0
+    } else {
+        msg.msg_controllen as usize
+    };
+    let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
+    let min_hdr_bytes = hdr_len.max(std::mem::size_of::<libc::cmsghdr>());
+    let base = msg.msg_control.cast::<u8>();
+    let mut offset = 0usize;
+
+    while let Some(remaining) = controllen.checked_sub(offset)
+        && remaining >= min_hdr_bytes
+    {
+        let cmsg_ptr = unsafe { base.add(offset) };
+        let hdr = unsafe { std::ptr::read_unaligned(cmsg_ptr.cast::<libc::cmsghdr>()) };
+        let total_len = hdr.cmsg_len as usize;
+        if total_len < hdr_len || total_len > remaining {
+            malformed = true;
+            break;
+        }
+        let data_len = total_len - hdr_len;
+        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
+            let fd_size = std::mem::size_of::<RawFd>();
+            if !data_len.is_multiple_of(fd_size) {
+                malformed = true;
+            }
+            let count = data_len / fd_size;
+            let data_ptr = unsafe { cmsg_ptr.add(hdr_len) };
+            for i in 0..count {
+                let mut fd: RawFd = -1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(i * fd_size),
+                        (&mut fd as *mut RawFd).cast::<u8>(),
+                        fd_size,
+                    );
+                }
+                if fd >= 0 {
+                    // Wrap every received fd immediately so error paths never leak descriptors.
+                    newly_received.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                } else {
+                    malformed = true;
                 }
             }
-            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
         }
+        let step = (unsafe { libc::CMSG_SPACE(data_len as libc::c_uint) } as usize)
+            .max(total_len)
+            .max(min_hdr_bytes);
+        offset = match offset.checked_add(step) {
+            Some(next) if next > offset => next,
+            _ => break,
+        };
+    }
+    if controllen > 0 && offset == 0 {
+        malformed = true;
+    }
+
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pool control message truncated",
+        ));
+    }
+    if malformed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed pool control message",
+        ));
+    }
+    if out.len().saturating_add(newly_received.len()) > MAX_SCM_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many passed descriptors",
+        ));
+    }
+    for owned in newly_received {
+        set_cloexec_new(owned.as_raw_fd())?;
+        out.push(owned);
     }
     Ok(())
 }
 
-fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
-    // Read strictly the 4-byte header inside recvmsg so any subsequent stream frame stays untouched.
-    let mut len_hdr = [0u8; 4];
-    let mut iov = [libc::iovec {
-        iov_base: len_hdr.as_mut_ptr().cast(),
-        iov_len: len_hdr.len(),
-    }];
-    let mut cmsg_buf = CmsgStorage([0u8; 128]);
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = iov.as_mut_ptr();
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_buf.0.len() as libc::socklen_t;
+fn recvmsg_exact(sock: &UnixStream, mut buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<()> {
+    while !buf.is_empty() {
+        let mut iov = [libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        }];
+        let mut cmsg_buf = CmsgStorage([0u8; 128]);
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_buf.0.len() as libc::socklen_t;
 
-    let n = loop {
         let rc = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -500,31 +544,25 @@ fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)>
             }
             return Err(err);
         }
-        break rc as usize;
-    };
+        unsafe {
+            extract_scm_rights(&msg, fds)?;
+        }
+        let n = rc as usize;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "pool peer closed socket",
+            ));
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
 
+fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     let mut received_fds = Vec::new();
-    unsafe {
-        extract_scm_rights(&msg, &mut received_fds)?;
-    }
-
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "pool peer closed socket",
-        ));
-    }
-    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "pool control message truncated",
-        ));
-    }
-
-    let mut s = sock;
-    if n < 4 {
-        s.read_exact(&mut len_hdr[n..4])?;
-    }
+    let mut len_hdr = [0u8; 4];
+    recvmsg_exact(sock, &mut len_hdr, &mut received_fds)?;
     let payload_len = u32::from_le_bytes(len_hdr) as usize;
     if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -533,7 +571,7 @@ fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)>
         ));
     }
     let mut payload = vec![0u8; payload_len];
-    s.read_exact(&mut payload)?;
+    recvmsg_exact(sock, &mut payload, &mut received_fds)?;
     Ok((payload, received_fds))
 }
 
@@ -716,9 +754,6 @@ impl PendingClient {
                     io::ErrorKind::WouldBlock => return ClientReadState::Incomplete,
                     _ => return ClientReadState::Closed,
                 }
-            }
-            if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
-                return ClientReadState::Closed;
             }
             if unsafe { extract_scm_rights(&msg, &mut self.fds) }.is_err() {
                 return ClientReadState::Closed;
@@ -1553,57 +1588,159 @@ impl Drop for Coordinator {
             // Closing the supervisor channel asks the worker to cancel its guest.
             worker.supervisor.take();
         }
+        let mut standby_wait_errors = 0usize;
         for mut child in warming_children {
-            let _ = child.wait();
-        }
-        for mut child in ready_children {
-            let _ = child.wait();
-        }
-        if !wait_for_busy_workers(&mut self.busy, BUSY_CANCEL_GRACE) {
-            signal_busy_workers(&mut self.busy, libc::SIGTERM);
-            if !wait_for_busy_workers(&mut self.busy, BUSY_TERM_GRACE) {
-                signal_busy_workers(&mut self.busy, libc::SIGKILL);
+            if let Err(err) = child.wait()
+                && err.raw_os_error() != Some(libc::ECHILD)
+            {
+                standby_wait_errors += 1;
             }
         }
-        for mut worker in self.busy.drain(..) {
-            let _ = worker.child.wait();
+        for mut child in ready_children {
+            if let Err(err) = child.wait()
+                && err.raw_os_error() != Some(libc::ECHILD)
+            {
+                standby_wait_errors += 1;
+            }
+        }
+        let mut busy_children: Vec<BusyWorker> = std::mem::take(&mut self.busy);
+        let summary =
+            shutdown_wait_and_escalate(&mut busy_children, BUSY_CANCEL_GRACE, BUSY_TERM_GRACE);
+        let total_wait_errors = standby_wait_errors + summary.wait_errors;
+        if total_wait_errors > 0 {
+            eprintln!(
+                "cowsh pool: coordinator shutdown encountered {total_wait_errors} child wait error(s)"
+            );
         }
         let _ = fs::remove_file(&self.sock_path);
         let _ = fs::remove_file(&self.pid_path);
     }
 }
 
-fn wait_for_busy_workers(workers: &mut [BusyWorker], grace: Duration) -> bool {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShutdownSummary {
+    cancel_timed_out: bool,
+    term_timed_out: bool,
+    sigterm_sent: usize,
+    sigkill_sent: usize,
+    wait_errors: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TryWaitState {
+    Exited,
+    Running,
+    AlreadyReaped,
+    Error,
+}
+
+trait ShutdownChild {
+    fn try_wait_state(&mut self) -> TryWaitState;
+    fn send_signal(&mut self, signal: libc::c_int) -> bool;
+    fn wait_reap(&mut self) -> bool;
+}
+
+impl ShutdownChild for BusyWorker {
+    fn try_wait_state(&mut self) -> TryWaitState {
+        match self.child.try_wait() {
+            Ok(Some(_)) => TryWaitState::Exited,
+            Ok(None) => TryWaitState::Running,
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => TryWaitState::AlreadyReaped,
+            Err(_) => TryWaitState::Error,
+        }
+    }
+
+    fn send_signal(&mut self, signal: libc::c_int) -> bool {
+        if !matches!(
+            self.try_wait_state(),
+            TryWaitState::Running | TryWaitState::Error
+        ) {
+            return false;
+        }
+        let rc = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        rc == 0
+    }
+
+    fn wait_reap(&mut self) -> bool {
+        match self.child.wait() {
+            Ok(_) => true,
+            Err(err) => err.raw_os_error() == Some(libc::ECHILD),
+        }
+    }
+}
+
+fn wait_for_children_exited<C: ShutdownChild>(workers: &mut [C], grace: Duration) -> (bool, usize) {
     if workers.is_empty() {
-        return true;
+        return (true, 0);
     }
     let deadline = Instant::now() + grace;
     let mut backoff = Duration::from_micros(200);
     let max_backoff = Duration::from_millis(5);
     loop {
-        let still_running = workers
-            .iter_mut()
-            .any(|worker| matches!(worker.child.try_wait(), Ok(None)));
-        if !still_running {
-            return true;
+        let mut still_running_or_unknown = false;
+        let mut error_count = 0usize;
+        for worker in workers.iter_mut() {
+            match worker.try_wait_state() {
+                TryWaitState::Exited | TryWaitState::AlreadyReaped => {}
+                TryWaitState::Running => still_running_or_unknown = true,
+                TryWaitState::Error => {
+                    // Never assume an unreadable try_wait state has exited cleanly.
+                    still_running_or_unknown = true;
+                    error_count += 1;
+                }
+            }
+        }
+        if !still_running_or_unknown {
+            return (true, 0);
         }
         let now = Instant::now();
         if now >= deadline {
-            return false;
+            return (false, error_count);
         }
         std::thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
         backoff = (backoff * 2).min(max_backoff);
     }
 }
 
-fn signal_busy_workers(workers: &mut [BusyWorker], signal: libc::c_int) {
+fn signal_children<C: ShutdownChild>(workers: &mut [C], signal: libc::c_int) -> usize {
+    let mut sent = 0usize;
     for worker in workers {
-        if !matches!(worker.child.try_wait(), Ok(Some(_))) {
-            unsafe {
-                libc::kill(worker.child.id() as libc::pid_t, signal);
-            }
+        if worker.send_signal(signal) {
+            sent += 1;
         }
     }
+    sent
+}
+
+fn shutdown_wait_and_escalate<C: ShutdownChild>(
+    workers: &mut [C],
+    cancel_grace: Duration,
+    term_grace: Duration,
+) -> ShutdownSummary {
+    let mut summary = ShutdownSummary::default();
+    if workers.is_empty() {
+        return summary;
+    }
+
+    let (exited, cancel_errs) = wait_for_children_exited(workers, cancel_grace);
+    summary.wait_errors += cancel_errs;
+    if !exited {
+        summary.cancel_timed_out = true;
+        summary.sigterm_sent = signal_children(workers, libc::SIGTERM);
+        let (term_exited, term_errs) = wait_for_children_exited(workers, term_grace);
+        summary.wait_errors += term_errs;
+        if !term_exited {
+            summary.term_timed_out = true;
+            summary.sigkill_sent = signal_children(workers, libc::SIGKILL);
+        }
+    }
+
+    for worker in workers.iter_mut() {
+        if !worker.wait_reap() {
+            summary.wait_errors += 1;
+        }
+    }
+    summary
 }
 
 pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
@@ -2665,5 +2802,380 @@ mod tests {
         assert_eq!(got_first, first);
         assert_eq!(fds.len(), 2);
         assert_eq!(recv_frame(&b).unwrap(), second);
+    }
+
+    fn count_open_fds() -> usize {
+        fs::read_dir("/dev/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .count()
+    }
+
+    fn send_raw_scm_payload(sock: &UnixStream, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+        let mut iov = [libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        }];
+        let mut cmsg_buf = [0u8; 256];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 1;
+        if !fds.is_empty() {
+            let data_len = std::mem::size_of_val(fds) as libc::c_uint;
+            let space = unsafe { libc::CMSG_SPACE(data_len) } as usize;
+            assert!(space <= cmsg_buf.len());
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = space as libc::socklen_t;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                assert!(!cmsg.is_null());
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
+                std::ptr::copy_nonoverlapping(
+                    fds.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    data_len as usize,
+                );
+            }
+        }
+        let rc = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scm_rights_with_partial_header_and_split_payload_recovers_all() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pipe_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let pipe_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let payload = b"PARTIAL_HDR_PAYLOAD_DATA".to_vec();
+        let hdr = (payload.len() as u32).to_le_bytes();
+        let rd_raw = pipe_rd.as_raw_fd();
+        let wr_raw = pipe_wr.as_raw_fd();
+
+        let sender = std::thread::spawn(move || {
+            // Split header into 1 byte + (1 byte + SCM_RIGHTS) + 2 bytes, then split payload.
+            a.write_all(&hdr[..1]).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            send_raw_scm_payload(&a, &hdr[1..2], &[rd_raw]).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            send_raw_scm_payload(&a, &hdr[2..4], &[wr_raw]).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            a.write_all(&payload[..8]).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            a.write_all(&payload[8..]).unwrap();
+            drop(pipe_rd);
+            drop(pipe_wr);
+        });
+
+        let (got_payload, fds) = recv_frame_with_fds(&b).unwrap();
+        sender.join().unwrap();
+        assert_eq!(got_payload, b"PARTIAL_HDR_PAYLOAD_DATA");
+        assert_eq!(fds.len(), 2);
+
+        let mut fds = fds.into_iter();
+        let mut rd = File::from(fds.next().unwrap());
+        let mut wr = File::from(fds.next().unwrap());
+        wr.write_all(b"SPLIT_HDR_OK").unwrap();
+        drop(wr);
+        let mut got_pipe = Vec::new();
+        rd.read_to_end(&mut got_pipe).unwrap();
+        assert_eq!(&got_pipe, b"SPLIT_HDR_OK");
+    }
+
+    #[test]
+    fn extract_scm_rights_rejects_malformed_and_excess_fds_without_leaking() {
+        let open_before = count_open_fds();
+
+        // 1. Excess FDs beyond MAX_SCM_FDS must be rejected and closed without leaking across many attempts.
+        for _ in 0..64 {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut held = Vec::new();
+            let mut raw = Vec::new();
+            for _ in 0..=MAX_SCM_FDS {
+                let f = OpenOptions::new().read(true).open("/dev/null").unwrap();
+                raw.push(f.as_raw_fd());
+                held.push(f);
+            }
+            send_raw_scm_payload(&a, &1u32.to_le_bytes(), &raw).unwrap();
+            drop(held);
+            let err = recv_frame_with_fds(&b).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // 2. Malformed ancillary lengths (unaligned, zero, sub-header, or exceeding msg_controllen) must reject safely.
+        for bad_len in [
+            0usize,
+            std::mem::size_of::<libc::cmsghdr>() - 1,
+            unsafe { libc::CMSG_LEN(0) as usize + 1 },
+            256usize,
+        ] {
+            let mut cmsg_buf = CmsgStorage([0u8; 128]);
+            unsafe {
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+                msg.msg_controllen = 64;
+                let cmsg = msg.msg_control.cast::<libc::cmsghdr>();
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = bad_len as libc::socklen_t;
+                let mut out = Vec::new();
+                let err = extract_scm_rights(&msg, &mut out).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(out.is_empty());
+            }
+        }
+
+        // 3. MSG_CTRUNC must still wrap/close any delivered FDs cleanly before returning InvalidData.
+        {
+            let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+            assert!(null_fd >= 0);
+            let mut cmsg_buf = CmsgStorage([0u8; 128]);
+            unsafe {
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+                msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32);
+                msg.msg_flags = libc::MSG_CTRUNC;
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                assert!(!cmsg.is_null());
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+                std::ptr::copy_nonoverlapping(
+                    (&null_fd as *const RawFd).cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    std::mem::size_of::<RawFd>(),
+                );
+                let mut out = Vec::new();
+                let err = extract_scm_rights(&msg, &mut out).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(out.is_empty());
+            }
+        }
+
+        let open_after = count_open_fds();
+        assert!(
+            open_after <= open_before + 16,
+            "descriptor count grew across 64 SCM_RIGHTS rejection cycles ({open_before} -> {open_after})"
+        );
+    }
+
+    #[test]
+    fn pending_client_handles_split_header_with_scm_rights_and_rejects_leaks() {
+        let open_before = count_open_fds();
+        {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let mut pending = PendingClient::new(server).unwrap();
+            let mut pipe_fds = [-1 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+            let pipe_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+            let pipe_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+            let payload = b"PENDING_SPLIT_WITH_FDS".to_vec();
+            let hdr = (payload.len() as u32).to_le_bytes();
+
+            // 1. Partial 2-byte header without FDs.
+            client.write_all(&hdr[..2]).unwrap();
+            assert!(matches!(
+                pending.try_read_step(),
+                ClientReadState::Incomplete
+            ));
+
+            // 2. Remaining 2 header bytes with SCM_RIGHTS attached, plus split payload.
+            send_raw_scm_payload(
+                &client,
+                &hdr[2..4],
+                &[pipe_rd.as_raw_fd(), pipe_wr.as_raw_fd()],
+            )
+            .unwrap();
+            drop(pipe_rd);
+            drop(pipe_wr);
+            assert!(matches!(
+                pending.try_read_step(),
+                ClientReadState::Incomplete
+            ));
+
+            client.write_all(&payload[..10]).unwrap();
+            assert!(matches!(
+                pending.try_read_step(),
+                ClientReadState::Incomplete
+            ));
+
+            client.write_all(&payload[10..]).unwrap();
+            match pending.try_read_step() {
+                ClientReadState::Complete(got, fds) => {
+                    assert_eq!(got, payload);
+                    assert_eq!(fds.len(), 2);
+                }
+                _ => panic!("expected complete frame with split header SCM_RIGHTS"),
+            }
+        }
+
+        // Excess FDs arriving across split reads must close cleanly on Closed without leaking.
+        for _ in 0..64 {
+            let (client, server) = UnixStream::pair().unwrap();
+            let mut pending = PendingClient::new(server).unwrap();
+            let mut held = Vec::new();
+            let mut raw = Vec::new();
+            for _ in 0..=MAX_SCM_FDS {
+                let f = OpenOptions::new().read(true).open("/dev/null").unwrap();
+                raw.push(f.as_raw_fd());
+                held.push(f);
+            }
+            send_raw_scm_payload(&client, &4u32.to_le_bytes(), &raw).unwrap();
+            drop(held);
+            assert!(matches!(pending.try_read_step(), ClientReadState::Closed));
+        }
+
+        let open_after = count_open_fds();
+        assert!(
+            open_after <= open_before + 16,
+            "PendingClient leaked descriptors across 64 rejected SCM_RIGHTS cycles ({open_before} -> {open_after})"
+        );
+    }
+
+    #[test]
+    fn shutdown_escalation_handles_cancel_sigterm_sigkill_and_wait_errors() {
+        struct MockChild {
+            steps_before_exit: Option<usize>,
+            exit_on_sigterm: bool,
+            exit_on_sigkill: bool,
+            try_wait_error: Option<TryWaitState>,
+            wait_reap_ok: bool,
+            exited: bool,
+        }
+
+        impl ShutdownChild for MockChild {
+            fn try_wait_state(&mut self) -> TryWaitState {
+                if self.exited {
+                    return TryWaitState::Exited;
+                }
+                if let Some(err_state) = self.try_wait_error {
+                    return err_state;
+                }
+                if let Some(ref mut n) = self.steps_before_exit {
+                    if *n == 0 {
+                        self.exited = true;
+                        return TryWaitState::Exited;
+                    }
+                    *n -= 1;
+                }
+                TryWaitState::Running
+            }
+
+            fn send_signal(&mut self, signal: libc::c_int) -> bool {
+                if !matches!(
+                    self.try_wait_state(),
+                    TryWaitState::Running | TryWaitState::Error
+                ) {
+                    return false;
+                }
+                if (signal == libc::SIGTERM && self.exit_on_sigterm)
+                    || (signal == libc::SIGKILL && self.exit_on_sigkill)
+                {
+                    self.exited = true;
+                    self.try_wait_error = None;
+                }
+                true
+            }
+
+            fn wait_reap(&mut self) -> bool {
+                self.wait_reap_ok
+            }
+        }
+
+        // Case 1: Clean cancel exit skips SIGTERM and SIGKILL.
+        let mut clean = [MockChild {
+            steps_before_exit: Some(0),
+            exit_on_sigterm: true,
+            exit_on_sigkill: true,
+            try_wait_error: None,
+            wait_reap_ok: true,
+            exited: false,
+        }];
+        assert_eq!(
+            shutdown_wait_and_escalate(
+                &mut clean,
+                Duration::from_millis(2),
+                Duration::from_millis(2)
+            ),
+            ShutdownSummary::default()
+        );
+
+        // Case 2: Ignores cancel, exits on SIGTERM.
+        let mut term_only = [MockChild {
+            steps_before_exit: None,
+            exit_on_sigterm: true,
+            exit_on_sigkill: true,
+            try_wait_error: None,
+            wait_reap_ok: true,
+            exited: false,
+        }];
+        assert_eq!(
+            shutdown_wait_and_escalate(
+                &mut term_only,
+                Duration::from_millis(1),
+                Duration::from_millis(5)
+            ),
+            ShutdownSummary {
+                cancel_timed_out: true,
+                term_timed_out: false,
+                sigterm_sent: 1,
+                sigkill_sent: 0,
+                wait_errors: 0,
+            }
+        );
+
+        // Case 3: Persistent try_wait error triggers escalation (does NOT assume exited) and counts errors.
+        let mut failing_wait = [MockChild {
+            steps_before_exit: None,
+            exit_on_sigterm: false,
+            exit_on_sigkill: true,
+            try_wait_error: Some(TryWaitState::Error),
+            wait_reap_ok: true,
+            exited: false,
+        }];
+        let err_summary = shutdown_wait_and_escalate(
+            &mut failing_wait,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        assert!(err_summary.cancel_timed_out);
+        assert!(err_summary.term_timed_out);
+        assert_eq!(err_summary.sigterm_sent, 1);
+        assert_eq!(err_summary.sigkill_sent, 1);
+        assert!(err_summary.wait_errors >= 2);
+        assert!(failing_wait[0].exited);
+
+        // Case 4: ECHILD (already reaped) skips signals cleanly, and failing wait_reap counts error.
+        let mut already_reaped = [MockChild {
+            steps_before_exit: None,
+            exit_on_sigterm: true,
+            exit_on_sigkill: true,
+            try_wait_error: Some(TryWaitState::AlreadyReaped),
+            wait_reap_ok: false,
+            exited: false,
+        }];
+        assert_eq!(
+            shutdown_wait_and_escalate(
+                &mut already_reaped,
+                Duration::from_millis(1),
+                Duration::from_millis(1)
+            ),
+            ShutdownSummary {
+                cancel_timed_out: false,
+                term_timed_out: false,
+                sigterm_sent: 0,
+                sigkill_sent: 0,
+                wait_errors: 1,
+            }
+        );
     }
 }
