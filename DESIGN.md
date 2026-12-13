@@ -7,7 +7,7 @@
 
 ## Current implementation status
 
-This document contains the current execution model and some future design sketches. The current `0.1.2-dev` source supports one ARM64 vCPU, GICv3, two emulated PL011 UARTs, a `COWSHST4` snapshot, and an optional one-shot worker pool. It does not currently implement VirtIO devices, persistent root disks, APFS `clonefile` storage, multiple vCPUs, or networking. The VirtIO address range and disk/transport flows below are reserved or planned; they are not active guest devices. Current snapshot fields and compatibility checks are defined in `crates/cowsh-vmm/src/snapshot.rs`.
+This document contains the current execution model and some future design sketches. The current `0.1.2` release supports one ARM64 vCPU, GICv3, two emulated PL011 UARTs, a `COWSHST4` snapshot, and an optional one-shot worker pool. It does not currently implement VirtIO devices, persistent root disks, APFS `clonefile` storage, multiple vCPUs, or networking. The VirtIO address range and disk/transport flows below are reserved or planned; they are not active guest devices. Current snapshot fields and compatibility checks are defined in `crates/cowsh-vmm/src/snapshot.rs`.
 
 `cowsh freeze` currently boots the bundled Linux guest to its waiting `/init` state and snapshots it. It does not yet provide a workflow for freezing arbitrary user-prepared runtimes such as Python, PostgreSQL, or compiler caches.
 

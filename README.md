@@ -4,12 +4,11 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot. On Apple M4, the latest main-branch run measured **7.7 ms daemonless thaw**, or **2.3 ms** through the direct pool socket and **4.9 ms** through the pool CLI.
+Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot. On Apple M4 (`cowsh v0.1.2-dev`, commit `677d646`), the benchmark baseline measured **7.7 ms daemonless thaw**, or **2.3 ms** through the direct pool socket and **4.9 ms** through the pool CLI.
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
-[![Latest release](https://img.shields.io/badge/latest%20release-v0.1.1-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.1.1)
-[![Main](https://img.shields.io/badge/main-unreleased-development-orange?style=flat-square)](#release-status)
+[![Latest release](https://img.shields.io/badge/latest%20release-v0.1.2-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.1.2)
 [![License](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
 </div>
@@ -18,9 +17,7 @@ Boot Linux once, save its machine state, and run each command in a fresh VM rest
 
 ## Release status
 
-**Latest published binary: [`v0.1.1`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.1.1)**, built from tag [`v0.1.1`](https://github.com/suhaibbinyounis/cowsh/tree/v0.1.1) at commit `337a406`. The one-line installer selects the latest published release by default. This release has the `COWSHST3` snapshot format and does not include the worker pool or `pool exec --batch`.
-
-**The current `main` branch is unreleased development code** (package version `0.1.2-dev`). It includes the `COWSHST4` format, optional pre-warmed worker pool, cancellation and recovery handling, `pool exec --batch`, and pool protocol v3. Build from the `main` source checkout below to use these features; the installer does not install unreleased `main` builds.
+**Latest release: [`v0.1.2`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.1.2)** — adds the `COWSHST4` snapshot format, optional pre-warmed worker pool, shutdown and cancellation hardening, `pool exec --batch`, and pool protocol v3 (`CWPL`). Both `v0.1.2` releases and `main` source builds include these features. If upgrading from `v0.1.0` or `v0.1.1` (`COWSHST1`–`COWSHST3`), regenerate snapshots with `cowsh freeze --force`.
 
 ## Quick start
 
@@ -37,10 +34,10 @@ The installer downloads the published Apple Silicon binary, verifies its SHA-256
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 ```
 
-By default this installs `v0.1.1`. Pin a release with `COWSH_VERSION`:
+By default this installs `v0.1.2`. Pin a release with `COWSH_VERSION`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | COWSH_VERSION=v0.1.1 sh
+curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | COWSH_VERSION=v0.1.2 sh
 ```
 
 Run a command or open a Linux shell:
@@ -51,11 +48,11 @@ cowsh -c "uname -a"
 cowsh
 ```
 
-On first use, `cowsh` downloads and verifies its pinned kernel and initramfs, then freezes the default snapshot. Later invocations thaw from that snapshot. The published `v0.1.1` binary supports this daemonless path.
+On first use, `cowsh` downloads and verifies its pinned kernel and initramfs, then freezes the default snapshot. Later invocations thaw from that snapshot.
 
-### Build current `main` from source
+### Build from source
 
-Building from source is required for the unreleased pool features described below. Use Xcode Command Line Tools; install the `aarch64-unknown-linux-musl` Rust target if rebuilding the guest `/init`:
+Use Xcode Command Line Tools; install the `aarch64-unknown-linux-musl` Rust target if rebuilding the guest `/init`:
 
 ```bash
 git clone https://github.com/suhaibbinyounis/cowsh.git
@@ -90,7 +87,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 | **Lima / Colima** | General Linux VMs + containerd/Docker | Flexible VM customization | Persistent disks, virtiofs/9p, SSH, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Per-container / embedded microVMs | Native Apple platform integration | OCI / disk images via host frameworks | `Virtualization.framework` |
 | **`libkrun`** | Embeddable microVM library | Embedding Linux VMs in tools | VirtIO block, filesystem, networking | `Hypervisor.framework` |
-| **`cowsh` main (unreleased)** | Snapshot-restored Linux microVM shell | Millisecond CoW RAM restore per command | Minimal initramfs today; vsock and APFS `clonefile` disks planned | Raw `Hypervisor.framework` |
+| **`cowsh` (`v0.1.2`)** | Snapshot-restored Linux microVM shell | Millisecond CoW RAM restore per command | Minimal initramfs today; vsock and APFS `clonefile` disks planned | Raw `Hypervisor.framework` |
 
 #### VM lifecycle and memory sharing
 
@@ -103,9 +100,9 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 | Dirty state cleanup | Persists inside shared VM | Fresh boot state | Private RAM and `tmpfs` changes disappear at exit |
 | Signing | Varies | Apple entitlements where used | Ad-hoc `com.apple.security.hypervisor` entitlement |
 
-## Main-branch capabilities and limits
+## Capabilities and limits
 
-The current unreleased `main` branch includes:
+`cowsh v0.1.2` includes:
 
 - Transactional `COWSHST4` snapshots with SHA-256 integrity checks, CRC32 state framing, compatibility validation, and `cowsh snapshot verify`.
 - Independent one-shot Linux commands, interactive shells, stdin/stdout pipes, exact guest exit codes, and optional execution timeouts.
@@ -116,9 +113,7 @@ The current unreleased `main` branch includes:
 
 **Security scope:** treat `cowsh` as a disposable isolated execution environment, not a hardened sandbox for hostile, untrusted, multi-tenant code. Formal MMIO/device security review and the planned M2/M3 isolation boundaries have not been completed.
 
-## Usage on current `main`
-
-The following pool commands require a source build of unreleased `main`; they are not present in the `v0.1.1` release binary.
+## Usage
 
 ```bash
 # Optional pre-warmed worker pool
@@ -167,7 +162,7 @@ The **211 ms freeze measurement** is the time reported by `cowsh freeze` for col
 
 For a separate concurrent-load experiment, run `cowsh bench --pool-matrix -n 60`. It reports worker memory footprint, pool hits and fallbacks, per-path latency, readiness and replenishment, and worker failures. These results use a different workload from the serial latency callout above.
 
-The [M4 resource baseline](benchmarks/resource-baseline-2026-12-13.md) includes repeated pool startup/shutdown, memory by pool size, concurrency throughput, replenishment latency, raw samples, and the reproduction command. It is a dated measurement, not a performance guarantee. The next release gates are tracked in [docs/release-0.1.2.md](docs/release-0.1.2.md).
+The [M4 resource baseline](benchmarks/resource-baseline-2026-12-13.md) includes repeated pool startup/shutdown, memory by pool size, concurrency throughput, replenishment latency, raw samples, and the reproduction command. It is a dated measurement, not a performance guarantee. The `v0.1.2` release gates are tracked in [docs/release-0.1.2.md](docs/release-0.1.2.md).
 
 Record a new full benchmark sample file with:
 
