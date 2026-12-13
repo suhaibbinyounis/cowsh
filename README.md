@@ -2,13 +2,13 @@
 
 # cowsh
 
-**Copy-on-Write Linux microVM shell for Apple Silicon.**
+**Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot a real ARM64 Linux kernel once, freeze its live memory and CPU state, and thaw hardware-isolated clones in milliseconds.
+Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, and run commands inside independent CoW-restored Linux VMs in ~15 ms on Apple M4.
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
-[![Release](https://img.shields.io/badge/release-v0.1.0%20(M1)-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases)
+[![Release](https://img.shields.io/badge/release-v0.1.1%20(M1)-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
 </div>
@@ -16,71 +16,85 @@ Boot a real ARM64 Linux kernel once, freeze its live memory and CPU state, and t
 ---
 
 <!-- BENCHMARKS:START -->
-> **Latest Benchmark Callout** (`cowsh v0.1.0`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **CoW thaw (`cowsh -s default -c true`):** **14.6 ms** median / **17.4 ms** p95 (`n=20`)
-> - **Cold boot (`cowsh --cold -c true`):** **195.9 ms** median / **201.0 ms** p95 (`n=20`)
-> - **Speedup:** **13.5x** faster than cold boot
-> - **Snapshot freeze (`cowsh freeze`):** **278 ms** (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM)
+> **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
+> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **14.3 ms** median / **15.6 ms** p95 / **18.6 ms** p99 (`n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **195.7 ms** median / **206.0 ms** p95 / **788.9 ms** p99 (`n=100`)
+> - **Speedup:** **13.7x** faster than cold boot
+> - **Initial snapshot freeze (`cowsh freeze`):** **396 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->
 
 ## What Is `cowsh`?
 
-`cowsh` is a **Copy-on-Write Linux microVM shell** for Apple Silicon Macs (`macOS 15.0+`). It runs native ARM64 Linux commands and interactive shells inside hardware-isolated virtual machines without paying the Linux kernel boot penalty on every run.
+`cowsh` is a **snapshot-based Linux microVM shell and execution engine** for Apple Silicon Macs (`macOS 15.0+`). It runs native ARM64 Linux commands and interactive shells inside hardware-virtualized VMs restored directly from saved machine memory without repeating the Linux kernel boot sequence.
 
-Instead of wrapping Apple's high-level `Virtualization.framework` (which hides guest memory inside an opaque XPC service), `cowsh` is a lean Rust Virtual Machine Monitor built directly on Apple's raw **`Hypervisor.framework`**. Because the `cowsh` process directly owns the guest's physical memory buffer, it can freeze a booted Linux machine to disk once and thaw fresh clones instantaneously with `mmap(..., MAP_PRIVATE)`.
+Instead of wrapping Apple's high-level `Virtualization.framework` (which keeps guest memory inside a separate XPC process), `cowsh` is a lean Rust Virtual Machine Monitor built directly on Apple's raw **`Hypervisor.framework`**. Because the `cowsh` host process directly owns the guest physical RAM buffer, it can freeze a booted Linux machine once and restore fresh clones on subsequent runs using `mmap(..., MAP_PRIVATE)` over `base.mem`.
 
 ## What `cowsh` Is Trying to Accomplish
 
-Running Linux workloads on macOS today forces developers and AI/sandbox tools into an uncomfortable trade-off:
+Running Linux workloads on macOS typically forces a trade-off between warm reuse and per-run isolation:
 
-- **Always-on "pet" VMs** (Docker Desktop, OrbStack, Lima, Colima) feel fast when you `exec` into them, but they keep a background daemon and VM eating RAM 24/7, share a single Linux kernel across every workload, and accumulate dirty filesystem/process state over weeks.
-- **Cold-boot microVMs** (Apple `container`, `vfkit`, `libkrun`) give you a clean kernel per run with zero idle RAM, but they pay a **200–500 ms cold boot tax** on every single invocation and wipe all live memory on exit.
+- **Always-on "pet" VMs** (Docker Desktop, OrbStack, Lima, Colima) make `exec` fast once running, at the cost of a persistent background VM consuming memory while idle and sharing one long-lived Linux kernel across workloads.
+- **Cold-boot microVMs** (Apple `container`, `vfkit`, `libkrun`) give each invocation an independent kernel boot with zero idle daemon, at the cost of repeating kernel boot and resetting guest RAM on exit.
 
-**`cowsh` eliminates this trade-off.** Its goal is to make spinning up a brand-new, hardware-isolated Linux kernel feel as fast and composable as running a local Unix command (`cowsh -c "..."`), with **zero idle overhead** and **Copy-on-Write cloning of both memory and state**.
+**`cowsh` explores a third point in the design space:** a snapshot-based execution engine that provides an **independent Linux VM instance per invocation restored from a prepared base snapshot**, with **zero background daemon** and **Copy-on-Write guest RAM cloning (`base.mem` + `base.state`)**. *(Persistent APFS `clonefile(2)` writable rootfs disks are planned for Milestone 002; Milestone 001 currently runs an ephemeral initramfs + tmpfs.)*
 
 ## Comparison with Existing Solutions
 
-| Capability | Docker Desktop | OrbStack | Lima / Colima | Apple `container` / `vfkit` | `libkrun` | **`cowsh`** |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Virtualization Layer** | `Virtualization.framework` | Custom Linux VM (`Virtualization.framework`) | QEMU / `Virtualization.framework` | `Virtualization.framework` | `Hypervisor.framework` | **Raw `Hypervisor.framework`** |
-| **Kernel Isolation per Run** | Shared VM kernel | Shared VM kernel | Shared VM kernel | Dedicated kernel | Dedicated kernel | **Dedicated kernel per command** |
-| **Invocation Model** | `exec` into always-on VM | `exec` into always-on VM | SSH / `exec` into VM | Cold boot every run | Cold boot every run | **CoW snapshot thaw (no boot)** |
-| **Startup Latency** | Fast `exec` (VM must stay running) | Fast `exec` (VM stays running) | Fast `exec` (VM stays running) | ~250–500 ms cold boot | ~150–300 ms cold boot | **~14–15 ms end-to-end (M4)** |
-| **Idle Daemon / Background RAM** | Yes (hundreds of MB to GBs) | Yes (lightweight background VM) | Yes (background VM) | Zero | Zero | **Zero** |
-| **Preserves Live Initialized RAM?** | No (filesystem layers only) | No (filesystem layers only) | No | No (wiped on exit) | No (wiped on exit) | **Yes (`base.mem` + vCPU + GICv3)** |
-| **Cross-Instance RAM Sharing** | N/A (single shared VM) | N/A (single shared VM) | N/A (single shared VM) | None (independent boots) | None (independent boots) | **Automatic via macOS page cache** |
-| **Dirty State Cleanup on Exit** | Persists in shared VM | Persists in shared VM | Persists in shared VM | Clean kernel; disk depends on setup | Clean kernel | **All dirty CoW pages vanish on exit** |
-| **Unix Pipe & Shell Composition** | `docker run -i` wrapper | `orb` / `docker` wrapper | `limactl shell` / SSH | Container CLI wrapper | Embedded library / wrapper | **Native `cowsh`, `-c`, stdin/stdout, exit code** |
-| **Build from Source (Signing)** | Closed source | Closed source | Open source (`vm.networking` for some modes) | Requires macOS entitlements | Ad-hoc `hypervisor` | **Ad-hoc `com.apple.security.hypervisor`** |
+`cowsh` is **not** a full Docker or container platform replacement today—it is a focused Linux machine-state restoration engine with a Unix shell interface. The two tables below separate product capabilities from VM lifecycle mechanics.
+
+### 1. Execution Model & Product Capabilities
+
+| Tool | Primary Abstraction | What It Excels At Today | Persistent Volumes, OCI Images & Networking | Host Layer |
+| :--- | :--- | :--- | :--- | :--- |
+| **Docker Desktop** | Container platform in VM | Full Docker/Compose/BuildKit ecosystem | Full OCI images, volumes, port forwarding | `Virtualization.framework` |
+| **OrbStack** | Lightweight Linux VM + containers | Mature macOS integration and fast daemon-backed UX | Full Docker + Linux machines + host file integration | Custom `Virtualization.framework` VM |
+| **Lima / Colima** | General Linux VMs + containerd/Docker | Flexible VM customization and broad tooling | Persistent VM disks, virtiofs/9p, SSH/networking | QEMU / `Virtualization.framework` |
+| **Apple `container` / `vfkit`** | Per-container / embedded microVMs | Native Apple platform integration | OCI / disk images via host frameworks | `Virtualization.framework` |
+| **`libkrun`** | Embeddable microVM library | Embedding Linux VMs cleanly inside tools | VirtIO block/fs/net infrastructure | `Hypervisor.framework` |
+| **`cowsh` (`v0.1.1`)** | **Snapshot-restored Linux microVM shell** | **Millisecond CoW RAM restore from saved Linux state** | Minimal initramfs (`v0.1`); VirtIO-vsock + APFS `clonefile` disks planned (`M2`) | **Raw `Hypervisor.framework`** |
+
+### 2. VM Lifecycle, Memory Sharing & Isolation Scope
+
+| Aspect | Always-On VMs (Docker / OrbStack / Lima) | Cold-Boot MicroVMs (`container` / `vfkit` / `libkrun`) | **`cowsh` (`v0.1.1`)** |
+| :--- | :--- | :--- | :--- |
+| **Startup Path** | `exec` into already-booted VM | Full cold Linux boot per invocation | **Restore `base.mem` + `base.state` from prepared snapshot** |
+| **Per-Run VM Isolation** | Shared guest kernel across containers | Fresh VM & kernel boot per run | **Independent VM & restored kernel instance per run** |
+| **Background Daemon / Idle RAM** | Persistent background VM process | Zero | **Zero** |
+| **Pre-Initialized Live RAM** | Lost when daemon stops; Docker layers cache disk only | Reset on every exit | **Preserved in `base.mem` (`MAP_PRIVATE` CoW on thaw)** |
+| **Cross-Instance RAM Sharing** | Shared inside one VM kernel | Separate boots; distinct guest allocations | **Read-only frozen pages stay shared in macOS page cache** |
+| **Dirty State Cleanup** | Persists inside shared VM | Clean kernel; disk depends on mounts | **Private dirty RAM/tmpfs pages vanish on exit** *(CoW disk branches in M2)* |
+| **Signing Requirement** | Varies (bundled apps or Apple entitlements) | Apple entitlements (`vm.networking` where used) | **Ad-hoc `com.apple.security.hypervisor` only** |
 
 ## Key Advantages
 
-- **Order-of-magnitude faster isolated spawns:** Skips kernel decompression, device probing, and init scripts on normal runs (`14.4 ms` CoW thaw vs `195.3 ms` cold boot on Apple M4).
-- **Zero background tax:** No daemon, no menu-bar app, no idle VM burning battery or memory when you are not running Linux commands.
-- **True per-command hardware isolation:** Every invocation runs in its own ARM64 Linux kernel inside `Hypervisor.framework`. When the command finishes, the process exits and every dirty 16 KiB guest page disappears.
-- **Shared memory across parallel workers:** Spawn 10 or 50 concurrent `cowsh` instances and macOS keeps untouched guest RAM pages shared in the unified page cache—only modified 16 KiB pages allocate private memory.
-- **Safe parallel randomness & accurate clocks:** Every thawed clone automatically receives 64 bytes of fresh macOS CSPRNG entropy (`RNDADDENTROPY`) and synchronized UTC wall-clock time before user code runs, preventing duplicate UUIDs or nonces across clones.
-- **No paid Apple Developer certificate needed:** Uses only the standard `com.apple.security.hypervisor` entitlement, so anyone can compile and ad-hoc sign `cowsh` locally.
+- **Fast snapshot-restored execution:** Skips kernel decompression, hardware probing, and init setup once a snapshot exists (`cowsh freeze` once; thaw in ~15 ms on M4).
+- **Zero idle overhead:** No daemon, no menu-bar app, and zero resident memory consumed between invocations.
+- **Per-command hardware virtualization:** Every invocation runs in its own ARM64 VM via `Hypervisor.framework`. On exit, private Copy-on-Write guest RAM and `tmpfs` mutations are discarded cleanly.
+- **Page-cache RAM sharing across concurrent instances:** Multiple parallel `cowsh` processes map the same `base.mem` with `MAP_PRIVATE`; untouched 16 KiB host pages stay shared in the macOS page cache while writes fault private pages per VM.
+- **Kernel CSPRNG reseeding & UTC time sync:** On thaw, the host injects 64 bytes of fresh macOS CSPRNG entropy (`RNDADDENTROPY`) and the current `CLOCK_REALTIME` timestamp before `cowsh-init` launches user commands, diversifying Linux `/dev/urandom`, `/dev/random`, and generated UUIDs across parallel clones. *(Note: custom snapshots carrying pre-initialized userspace PRNG state in future milestones still require application-level reseeding.)*
+- **Verified, transactional snapshots:** Snapshots are written to a staging directory under an exclusive advisory lock, verified with SHA-256 digests (`base.mem` and `base.state`) and CRC32 state framing, and stamped with host/VMM/GIC compatibility fingerprints (`COWSHST3`).
+- **Simple ad-hoc local builds:** Uses only `com.apple.security.hypervisor`, requiring zero paid Apple Developer certificates.
 
 ## What You Can Use `cowsh` For
 
-- **Sandboxing untrusted commands & scripts:** Run untrusted shell commands, generated scripts, or build steps in a disposable Linux kernel that discards every memory modification on exit.
-- **AI coding agent sandboxes:** Give autonomous agents fast (~15 ms), isolated Linux execution per tool call without managing long-lived containers or paying a 200+ ms cold boot tax on every step.
-- **High-frequency test & CI fan-out:** Launch parallel isolated Linux workers concurrently while sharing untouched read-only guest RAM through the macOS page cache.
-- **Native macOS Unix pipelines:** Mix macOS commands with Linux tools directly in your shell (`printf "10\n20\n" | cowsh -c "awk '{sum+=\$1} END {print sum}'"`) with exact exit code propagation.
-- **Warm runtime snapshots *(roadmap M2/M3)*:** Freeze snapshots *after* loading heavy runtimes (Python/ML imports, compilers, databases) and pair them with APFS `clonefile(2)` CoW disks so workloads wake up warm in RAM.
+- **Disposable isolated Linux execution:** Run build steps, one-off tooling, scripts, or experiments inside an ephemeral hardware-virtualized Linux VM that discards memory changes on exit. *(Treat `cowsh v0.1.1` as a disposable isolated execution environment—not yet a hardened sandbox for hostile untrusted multi-tenant code until formal MMIO/device security review and M2/M3 isolation boundaries land.)*
+- **High-frequency local tool & AI agent loops:** Run repeated command invocations without maintaining a stateful container or paying a ~195 ms cold Linux boot per step once warmed.
+- **Parallel isolated worker fan-out:** Spawn concurrent `cowsh` processes sharing read-only `base.mem` pages in host memory.
+- **Native macOS Unix composition:** Pipe macOS stdin directly into Linux commands (`printf "10\n20\n" | cowsh -c "awk '{sum+=\$1} END {print sum}'"`) with exact exit code propagation.
+- **Warm runtime snapshots *(roadmap M2/M3)*:** Pair VirtIO `vsock` and APFS `clonefile(2)` CoW disks with snapshots frozen after pre-loading heavy runtimes.
 
-## What `cowsh` Does Today (`v0.1.0` — Milestone 001)
+## What `cowsh` Does Today (`v0.1.1`)
 
-`v0.1.0` delivers the full Milestone 001 engine:
-
-- Zero-config first-run bootstrap: automatically downloads and SHA-256 verifies the pinned ARM64 Linux `7.3.8-0-virt` kernel + BusyBox `1.38.0` + `cowsh-init` bundle (`cowsh-base-arm64.tar.gz`) and freezes the default snapshot in ~260–280 ms.
-- `cowsh` interactive Linux shell and `cowsh -c "<cmd>"` one-shot execution with Unix pipe I/O and exact exit codes.
-- Full machine freeze/thaw: sparse APFS `base.mem`, ARM64 GP + SIMD/FP + EL1 system registers, `mach_absolute_time()` virtual timer drift compensation, and Apple GICv3 + ICC CPU interface state (`COWSHST2`).
-- Per-clone kernel CSPRNG reseeding (`RNDADDENTROPY`) and UTC wall-clock sync (`clock_settime`) on every thaw.
-- Built-in snapshot management (`freeze`, `snapshot list`, `snapshot inspect`, `snapshot rm`), `--cold` boot comparison, `cowsh doctor`, and `cowsh bench`.
-
-*(Upcoming in Milestone 002 & 003: VirtIO `vsock` for `SIGWINCH`/signal forwarding/separate `stderr`, APFS `clonefile(2)` writable `ext4` disks, and live user-session checkpointing + `cowsh diff`.)*
+- **Transactional snapshot engine (`COWSHST3`):**
+  - Advisory file locking (`.freeze-<name>.lock`) + atomic staging directory publication (`base.mem`, `base.state`, `manifest.json`) with rollback cleanup on failure.
+  - SHA-256 integrity digests for `base.mem`, `base.state`, kernel `Image`, and `initramfs.cpio.gz` alongside `cowsh snapshot verify <name>`.
+  - Compatibility fingerprint validation (`format_version`, `vmm_version`, `device_layout_version`, `memory_page_size`, `vcpu_count`, `gic_version`, and live Hypervisor.framework GIC topology).
+- **Hardened base bundle bootstrap & installer:**
+  - `cowsh` auto-downloads and verifies the pinned ARM64 Linux `7.3.8-0-virt` + BusyBox `1.38.0` + `cowsh-init` archive (`cowsh-base-arm64.tar.gz`) with archive member traversal/symlink validation and atomic installation.
+  - `scripts/install.sh` validates release tarball members, verifies SHA-256 checksums, signs with bundled/pinned `entitlements.plist`, and verifies `codesign` entitlement presence before moving the binary into place.
+- **Zero-boot CoW thaw & diagnostics:**
+  - `cowsh` interactive shell and `cowsh -c "<cmd>"` with `MAP_PRIVATE` RAM mapping, GP/SIMD/sysreg + GICv3 + `ICC_*` restore, `mach_absolute_time()` vTimer drift compensation, `RNDADDENTROPY` kernel CSPRNG reseeding, and PSCI `SYSTEM_OFF` shutdown.
+  - `cowsh freeze [--force]`, `cowsh snapshot list|inspect|verify|rm`, `cowsh --cold`, `cowsh doctor`, and `cowsh bench [-n ITERS]`.
 
 ## Install
 
@@ -91,7 +105,7 @@ Running Linux workloads on macOS today forces developers and AI/sandbox tools in
 
 ### Option 1: One-Line Installer (Recommended)
 
-Downloads the signed `cowsh` binary from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), verifies its SHA-256 checksum, applies the `com.apple.security.hypervisor` entitlement, and verifies your host environment:
+Downloads the release tarball from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), checks archive entries, verifies its SHA-256 digest, applies and verifies the `com.apple.security.hypervisor` entitlement, and runs `cowsh doctor`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
@@ -103,7 +117,10 @@ To install into a custom directory without `sudo` (e.g. `~/.local/bin`):
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | COWSH_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
-On the very first run (`cowsh` or `cowsh -c "..."`), `cowsh` automatically downloads and SHA-256 verifies `cowsh-base-arm64.tar.gz` into `~/.cowsh/kernels/linux-arm64/`, freezes `~/.cowsh/snapshots/default/` once (~260–280 ms), and immediately executes your shell or command.
+**First-run latency breakdown:**
+1. Initial run only: downloads `cowsh-base-arm64.tar.gz` (~11 MB compressed) once into `~/.cowsh/kernels/linux-arm64/` and verifies SHA-256.
+2. Initial snapshot freeze once: `cowsh freeze default` boots Linux once and writes `base.mem` + `base.state` (~380–400 ms on M4, including SHA-256 verification and `fsync`).
+3. Every run after that: skips download and boot completely, thawing directly from `~/.cowsh/snapshots/default/`.
 
 ### Option 2: Build from Source
 
@@ -122,10 +139,8 @@ make image
 # 3. Build cowsh and ad-hoc sign with entitlements.plist
 make build
 
-# Optional: verify host and install to /usr/local/bin
-./target/release/cowsh doctor
-sudo cp ./target/release/cowsh /usr/local/bin/cowsh
-./scripts/sign.sh /usr/local/bin/cowsh
+# 4. Run unit + mandatory E2E tests on Apple Silicon
+make test-e2e
 ```
 
 ## Usage
@@ -145,29 +160,33 @@ cowsh -c "exit 42" ; echo "exit=$?"
 printf "10\n20\n30\n" | cowsh -c "awk '{sum+=\$1} END {print sum}'"
 
 # Manage snapshots manually
-cowsh freeze                           # Re-freeze default snapshot (~260 ms)
+cowsh freeze                           # Freeze default snapshot
+cowsh freeze default --force           # Atomically rebuild an existing snapshot
 cowsh freeze my-snap -m 256            # Freeze a named snapshot with 256 MiB RAM
 cowsh -s my-snap -c "free -m"          # Thaw from a named snapshot
 cowsh snapshot list
 cowsh snapshot inspect default
+cowsh snapshot verify default          # Verify compatibility + full SHA-256 of base.mem & base.state
 cowsh snapshot rm my-snap
 
-# Compare cold Linux boot vs Copy-on-Write thaw
+# Benchmark cold Linux boot vs Copy-on-Write thaw (default n=100)
 cowsh --cold -c "uname -r"
 cowsh bench
+cowsh bench -n 200
 ```
 
 ### Environment Variables
 
 - `COWSH_HOME`: Override runtime/snapshot storage directory (default `~/.cowsh`).
 - `COWSH_KERNEL` / `COWSH_INITRD`: Override kernel `Image` / initramfs paths during `freeze` or `--cold`.
+- `COWSH_BENCH_ITERS`: Override default iteration count for `cowsh bench` (default `100`).
 - `COWSH_DEBUG=1`: Print guest kernel boot console logs during `freeze` and `--cold`.
 
 ## Benchmarks
 
-End-to-end wall-clock latency is measured from host process launch to guest exit using `cowsh bench` (`n=20` runs each, Linux `7.3.8-0-virt`, 128 MiB guest RAM).
+`cowsh bench` measures full wall-clock time from host CLI process spawn to guest exit for identical commands (`--cold -c true` vs `-s default -c true`, `n=100` iterations each after snapshot preparation, Linux `7.3.8-0-virt`, 128 MiB guest RAM). These numbers establish `cowsh`'s own cold-boot vs CoW-thaw speedup on Apple M4; they are not cross-tool microbenchmarks against Docker, OrbStack, or `libkrun`.
 
-Every commit that updates the codebase should re-run the benchmark suite and refresh the callout at the top of this README:
+Every commit updating the codebase refreshes the callout at the top of this README via:
 
 ```bash
 make bench-update
@@ -175,51 +194,45 @@ make bench-update
 
 ## How It Works
 
-1. **Native ARM64 execution:** Apple Silicon executes upstream ARM64 Linux machine code directly via `Hypervisor.framework`. There is zero CPU emulation or instruction translation.
-2. **Freeze once:** `cowsh freeze` cold-boots ARM64 Linux until guest `/init` (`cowsh-init`, PID 1) mounts pseudo-filesystems, installs BusyBox applets, configures serial lines, and writes `COWSHFRZ` to the control PL011 UART (`ttyAMA1`). The host pauses the vCPU cleanly and serializes sparse guest RAM (`base.mem`), all vCPU registers, vTimer state, GICv3 state (`hv_gic_state_get_data`), and GIC ICC CPU registers (`base.state`).
-3. **Copy-on-Write thaw:** On invocation, `cowsh` skips kernel boot completely. It `mmap(..., MAP_PRIVATE)`s `base.mem`, restores vCPU/GIC/ICC state, compensates virtual timer drift with `mach_absolute_time()`, pre-loads a binary `WakePacket` (64-byte CSPRNG seed, UTC timestamp, terminal size, command, and environment) into `ttyAMA1` RX + asserts SPI 2, and calls `hv_vcpu_run`.
-4. **Clean exit:** Guest `/init` wakes inside `ttyAMA1`, reseeds `/dev/urandom` via `RNDADDENTROPY`, updates `CLOCK_REALTIME`, executes the command or interactive shell on `ttyAMA0`, drains serial output, sends a CRC-protected `ExitPacket`, and powers off via PSCI `SYSTEM_OFF`.
+1. **Native ARM64 execution:** Apple Silicon executes upstream ARM64 Linux machine code directly via `Hypervisor.framework` with zero binary translation.
+2. **Freeze once:** `cowsh freeze` cold-boots ARM64 Linux until guest `/init` (`cowsh-init`, PID 1) mounts pseudo-filesystems, installs BusyBox applets, configures serial lines, and writes `COWSHFRZ` to the control PL011 UART (`ttyAMA1`). The host captures sparse guest RAM (`base.mem`), vCPU GP/SIMD/system registers, vTimer state, GICv3 distributor/redistributor state (`hv_gic_state_get_data`), and `ICC_*` CPU interface registers (`base.state`), computes SHA-256 + CRC32 checksums, and publishes the snapshot directory atomically.
+3. **Copy-on-Write thaw:** On invocation, `cowsh` validates compatibility metadata and `base.state`, maps `base.mem` with `mmap(..., MAP_PRIVATE)`, restores vCPU/GIC/ICC state, compensates virtual timer drift via `mach_absolute_time()`, queues a binary `WakePacket` (64-byte CSPRNG seed, UTC time, terminal size, command, environment) on `ttyAMA1` RX + asserts SPI 2, and enters `hv_vcpu_run`.
+4. **Clean exit:** Guest `/init` wakes from `read(/dev/ttyAMA1)`, reseeds the kernel CSPRNG via `RNDADDENTROPY`, sets `CLOCK_REALTIME`, runs `/bin/sh` on `ttyAMA0`, drains output, writes `ExitPacket`, and powers off cleanly via PSCI `SYSTEM_OFF`.
 
 ## Architecture
 
-`cowsh` keeps its virtual hardware surface intentionally minimal:
-
 - **Hypervisor:** Apple `Hypervisor.framework` (`hv_vm_create`, `hv_vm_map`, `hv_vcpu_run`)
-- **Interrupt Controller:** Apple native virtual GIC v3 (`hv_gic_create`, `hv_gic_state_create`, `hv_gic_get_icc_reg`)
-- **Guest Console & Control:** Dual PL011 UART MMIO devices (`ttyAMA0` I/O + `ttyAMA1` control channel in Milestone 001), evolving to VirtIO `vsock` for PTY resize, signal forwarding, and separate `stdout`/`stderr`
+- **Interrupt Controller:** Apple native virtual GICv3 (`hv_gic_create`, `hv_gic_state_create`, `hv_gic_get_icc_reg`)
+- **Guest Console & Control:** Dual PL011 UART MMIO devices (`ttyAMA0` I/O + `ttyAMA1` control channel in M1), with the `WakePacket`/`ExitPacket` contract designed to move cleanly onto VirtIO `vsock` in Milestone 002
 - **Guest Kernel:** Upstream ARM64 Linux (`Image`) decoupled from persistent userspace
-- **Host Isolation:** One VM per `cowsh` process, signed with `com.apple.security.hypervisor`
+- **Host Isolation:** One VM per `cowsh` process, ad-hoc signed with `com.apple.security.hypervisor`
 
-See [DESIGN.md](DESIGN.md) for the complete technical specification, IPA memory map, and `base.state` binary format.
+See [DESIGN.md](DESIGN.md) for the technical architecture, IPA memory map, and snapshot schema.
 
 ## Roadmap
 
 ### Milestone 001: Boot Once, Freeze, and CoW-Thaw
-- [x] Bare-metal `Hypervisor.framework` vCPU harness + `com.apple.security.hypervisor` ad-hoc signing
+- [x] Bare-metal `Hypervisor.framework` vCPU harness + `com.apple.security.hypervisor` signing
 - [x] Fixed guest IPA memory map and minimal Flattened Device Tree (FDT) builder
 - [x] PL011 UART MMIO device and interactive BusyBox ARM64 Linux boot
-- [x] `cowsh freeze`: full RAM, vCPU, vTimer, and GIC v3 state serialization
-- [x] `cowsh` CoW thaw via `MAP_PRIVATE` `mmap` + cold boot vs. thaw latency benchmarks
+- [x] Transactional, compatibility-checked snapshot serialization (`COWSHST3`, SHA-256 + CRC32)
+- [x] `cowsh` CoW thaw via `MAP_PRIVATE` `mmap` + wall-clock `n=100` cold vs thaw benchmarks
 
 ### Milestone 002: Real Unix Ergonomics
-- [x] Entropy reseeding on thaw (preventing cloned CSPRNG state across parallel forks)
-- [ ] Minimal VirtIO `vsock` guest agent for `SIGWINCH`, raw exit codes, and clean stdin/stdout/stderr piping
-- [ ] APFS `clonefile(2)` Copy-on-Write rootfs disks for persistent, branchable snapshots
+- [x] Kernel CSPRNG reseeding (`RNDADDENTROPY`) on every thaw
+- [ ] VirtIO `vsock` transport keeping `WakePacket`/`ExitPacket` independent of UART for `SIGWINCH`, signal forwarding, and separate `stdout`/`stderr`
+- [ ] APFS `clonefile(2)` Copy-on-Write `ext4` rootfs disks (`virtio-blk`) for persistent, branchable machine environments
 
 ### Milestone 003: Live Machine Branching
-- [ ] Warm runtime snapshots (`cowsh freeze python-ml` after user/runtime setup)
-- [ ] Filesystem diff inspection (`cowsh diff`) and commit/discard workflows for speculative runs and AI agent sandboxes
-- [ ] Optional `cowsh pool` pre-warmed process helper to push thaw latency below 10 ms
+- [ ] Warm runtime snapshots (`cowsh freeze python-ml` after user/runtime initialization)
+- [ ] Filesystem diff inspection (`cowsh diff`) and commit/discard workflows
+- [ ] Library/SDK split separating `cowsh-vmm` engine execution APIs from CLI UX
+- [ ] Optional `cowsh pool` pre-spawned worker pool
 
-## Design Principles
+## Testing & CI Boundaries
 
-- **Bricks, not houses:** Do one job cleanly so `cowsh` composes with standard Unix pipes and shells.
-- **Zero emulation:** Never translate instructions when the silicon runs ARM64 natively.
-- **Real benchmarks only:** Measure end-to-end wall-clock time from host process launch to guest command completion, never synthetic API timings.
-
-## Contributing
-
-`cowsh` is in active development following Milestone 001 (`v0.1.0`). Issues, low-level ARM64/macOS hypervisor insights, and focused PRs are welcome. For any PR, please run `make test` and `make bench-update` on Apple Silicon so the benchmark callout stays current.
+- **Unit CI (`unit-and-lint`):** Runs `rustfmt`, `clippy`, guest `/init` cross-build, and workspace library tests (`--lib`) on `macos-15`.
+- **Mandatory Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and `build/` guest artifacts (`COWSH_REQUIRE_E2E=1` fails fast if missing). Covers freeze + full SHA-256 `verify_snapshot`, exit codes, kernel CSPRNG randomness diversification, tmpfs CoW isolation, 8-way concurrent multi-process CoW stress, and 16x repeated restores. *(Note: virtualized GitHub hosted runners report `kern.hv_support=0` when nested hypervisor access is unavailable, so CI separates `unit-and-lint` from hardware E2E transparently.)*
 
 ## License
 

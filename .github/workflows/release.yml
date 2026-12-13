@@ -18,10 +18,13 @@ jobs:
         run: |
           cargo build --release -p cowsh-cli
           ./scripts/sign.sh target/release/cowsh
+          codesign --verify --strict target/release/cowsh
       - name: Package release tarball
         run: |
-          mkdir -p dist
-          COPYFILE_DISABLE=1 tar -C target/release -czf dist/cowsh-darwin-arm64.tar.gz cowsh
+          mkdir -p dist/stage
+          cp target/release/cowsh dist/stage/cowsh
+          cp entitlements.plist dist/stage/entitlements.plist
+          COPYFILE_DISABLE=1 tar -C dist/stage -czf dist/cowsh-darwin-arm64.tar.gz cowsh entitlements.plist
           (cd dist && shasum -a 256 cowsh-darwin-arm64.tar.gz > cowsh-darwin-arm64.tar.gz.sha256)
       - name: Upload release assets
         uses: softprops/action-gh-release@v2

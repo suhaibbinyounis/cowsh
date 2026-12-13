@@ -13,6 +13,7 @@ pub enum Action {
         kernel: Option<PathBuf>,
         initrd: Option<PathBuf>,
         memory_mb: usize,
+        force: bool,
     },
     SnapshotList,
     SnapshotRemove {
@@ -21,8 +22,13 @@ pub enum Action {
     SnapshotInspect {
         name: String,
     },
+    SnapshotVerify {
+        name: String,
+    },
     Doctor,
-    Bench,
+    Bench {
+        iterations: usize,
+    },
     Help,
     Version,
 }
@@ -41,7 +47,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("freeze") => parse_freeze(args),
         Some("snapshot") => parse_snapshot(args),
-        Some("bench") => no_extra(args, Action::Bench),
+        Some("bench") => parse_bench(args),
         _ => parse_run(first.into_iter().chain(args)),
     }
 }
@@ -82,10 +88,12 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     let mut kernel = None;
     let mut initrd = None;
     let mut memory_mb = 128usize;
+    let mut force = false;
     let mut name_seen = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
+            "-f" | "--force" => force = true,
             "-k" | "--kernel" => {
                 kernel = Some(PathBuf::from(
                     args.next().ok_or("missing path for --kernel")?,
@@ -114,6 +122,7 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
         kernel,
         initrd,
         memory_mb,
+        force,
     })
 }
 
@@ -142,9 +151,38 @@ fn parse_snapshot(mut args: impl Iterator<Item = String>) -> Result<Action, Stri
             };
             no_extra(args, action)
         }
+        Some("verify") => {
+            let action = Action::SnapshotVerify {
+                name: args.next().ok_or("missing snapshot name")?,
+            };
+            no_extra(args, action)
+        }
         Some(cmd) => Err(format!("unknown snapshot command `{cmd}`")),
-        None => Err("expected `list`, `rm`, or `inspect` after `snapshot`".into()),
+        None => Err("expected `list`, `inspect`, `verify`, or `rm` after `snapshot`".into()),
     }
+}
+
+fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut iterations = std::env::var("COWSH_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(100);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-n" | "--iters" => {
+                let raw = args.next().ok_or("missing value for --iters")?;
+                iterations = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--iters must be a positive integer")?;
+            }
+            other => return Err(format!("unknown bench option `{other}`")),
+        }
+    }
+    Ok(Action::Bench { iterations })
 }
 
 fn no_extra<T>(mut args: impl Iterator<Item = String>, value: T) -> Result<T, String> {
@@ -160,10 +198,10 @@ pub fn help() -> &'static str {
 
 USAGE:
     cowsh [OPTIONS] [-c COMMAND]
-    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [-m MB]
-    cowsh snapshot list|inspect NAME|rm NAME
+    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [-m MB] [-f|--force]
+    cowsh snapshot list|inspect NAME|verify NAME|rm NAME
     cowsh doctor
-    cowsh bench
+    cowsh bench [-n ITERS]
 
 OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
@@ -172,7 +210,44 @@ OPTIONS:
     -k, --kernel PATH     ARM64 Linux Image for freeze
     --initrd PATH         Initramfs for freeze
     -m, --memory MB       Guest RAM size in MiB (default: 128)
+    -f, --force           Replace an existing snapshot atomically during freeze
     -h, --help            Show this help
 
 Snapshots live under $COWSH_HOME or ~/.cowsh."#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_vec(args: &[&str]) -> Result<Action, String> {
+        parse(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parses_freeze_force_verify_and_bench_iters() {
+        match parse_vec(&["freeze", "demo", "--force", "-m", "256"]).unwrap() {
+            Action::Freeze {
+                name,
+                memory_mb,
+                force,
+                ..
+            } => {
+                assert_eq!(name, "demo");
+                assert_eq!(memory_mb, 256);
+                assert!(force);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_vec(&["snapshot", "verify", "default"]).unwrap() {
+            Action::SnapshotVerify { name } => assert_eq!(name, "default"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_vec(&["bench", "-n", "50"]).unwrap() {
+            Action::Bench { iterations } => assert_eq!(iterations, 50),
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
 }

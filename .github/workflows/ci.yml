@@ -6,7 +6,8 @@ on:
   pull_request:
 
 jobs:
-  check-and-test:
+  unit-and-lint:
+    name: Unit Tests, Format & Clippy
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -25,5 +26,33 @@ jobs:
         run: |
           cd guest/cowsh-init
           cargo build --release --target aarch64-unknown-linux-musl
-      - name: Unit tests (no hypervisor)
+      - name: Unit tests (serialization, FDT, protocol, snapshot)
         run: cargo test --workspace --lib
+
+  guest-e2e:
+    name: Hypervisor & Guest E2E (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch pinned base kernel & initramfs
+        run: |
+          mkdir -p build
+          BASE_URL="https://github.com/suhaibbinyounis/cowsh/releases/download/v0.1.0/cowsh-base-arm64.tar.gz"
+          EXPECTED_SHA="eb4a41a6a338a66a53a7d0c05737322832785654ed7414b6691a7d50598e672e"
+          curl -fSL "${BASE_URL}" -o /tmp/cowsh-base-arm64.tar.gz
+          echo "${EXPECTED_SHA}  /tmp/cowsh-base-arm64.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/cowsh-base-arm64.tar.gz -C build
+          (cd build && shasum -a 256 -c SHA256SUMS)
+      - name: Run mandatory Hypervisor & guest E2E suite when hardware HV is available
+        run: |
+          HV_SUPPORT="$(sysctl -n kern.hv_support 2>/dev/null || echo 0)"
+          echo "Host kern.hv_support=${HV_SUPPORT}"
+          if [ "${HV_SUPPORT}" != "1" ]; then
+            echo "Hypervisor.framework is disabled on this virtualized CI runner (kern.hv_support=${HV_SUPPORT}); guest E2E requires Apple Silicon hardware with HV access (run \`make test-e2e\` locally)." | tee -a "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          cargo test -p cowsh-vmm --test m1_vcpu_smoke -- --nocapture
+          COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
+          echo "Guest E2E passed with live Hypervisor.framework execution." >> "${GITHUB_STEP_SUMMARY}"

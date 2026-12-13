@@ -1,30 +1,90 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cowsh_hv::{GP_REGS_ALL, Gic, HvError, Reg, SimdFpReg, Vcpu, gic_icc_reg, sys_reg};
+use cowsh_hv::{GP_REGS_ALL, Gic, GicParams, HvError, Reg, SimdFpReg, Vcpu, gic_icc_reg, sys_reg};
 use serde::{Deserialize, Serialize};
 
 use crate::devices::pl011::Pl011State;
 use crate::layout::HOST_PAGE_SIZE;
 use crate::memory::GuestMemory;
 use crate::protocol::crc32;
+use crate::sha256::{sha256_file_hex, sha256_hex};
 
-const STATE_MAGIC: &[u8; 8] = b"COWSHST2";
-const STATE_VERSION: u32 = 2;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+pub const DEVICE_LAYOUT_VERSION: u32 = 1;
+pub const HOST_OS_MINIMUM: &str = "15.0";
+pub const GIC_VERSION: u32 = 3;
+pub const VCPU_COUNT: u32 = 1;
+
+const STATE_MAGIC: &[u8; 8] = b"COWSHST3";
+const STATE_VERSION: u32 = SNAPSHOT_FORMAT_VERSION;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotGicCompat {
+    pub distributor_size: usize,
+    pub redistributor_size: usize,
+    pub spi_base: u32,
+    pub spi_count: u32,
+    pub vtimer_intid: u32,
+}
+
+impl From<&GicParams> for SnapshotGicCompat {
+    fn from(params: &GicParams) -> Self {
+        Self {
+            distributor_size: params.distributor_size,
+            redistributor_size: params.redistributor_size,
+            spi_base: params.spi_intid_base,
+            spi_count: params.spi_intid_count,
+            vtimer_intid: params.vtimer_intid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotManifest {
     pub format_version: u32,
+    pub vmm_version: String,
     pub architecture: String,
+    pub host_os_minimum: String,
+    pub memory_page_size: u64,
     pub ram_size: u64,
+    pub vcpu_count: u32,
+    pub gic_version: u32,
+    pub device_layout_version: u32,
+    pub gic: SnapshotGicCompat,
     pub created_at_unix: u64,
     pub memory_file: String,
+    pub memory_sha256: String,
     pub state_file: String,
+    pub state_sha256: String,
+    pub kernel_sha256: Option<String>,
+    pub initramfs_sha256: Option<String>,
     pub kernel_file: Option<String>,
     pub initrd_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IfExists {
+    #[default]
+    Error,
+    Replace,
+    KeepExisting,
+}
+
+#[derive(Debug, Clone)]
+pub struct FreezeMetadata<'a> {
+    pub gic: SnapshotGicCompat,
+    pub kernel_sha256: Option<String>,
+    pub initramfs_sha256: Option<String>,
+    pub kernel_file: Option<&'a Path>,
+    pub initrd_file: Option<&'a Path>,
+    pub if_exists: IfExists,
 }
 
 #[derive(Debug, Clone)]
@@ -167,7 +227,7 @@ impl SnapshotState {
         put_u64(&mut out, self.host_freeze_tick);
         put_u64(&mut out, self.vtimer_offset);
         out.push(u8::from(self.vtimer_masked));
-        put_u32(&mut out, 1); // vCPU count
+        put_u32(&mut out, VCPU_COUNT);
         for value in self.vcpu.gp_regs {
             put_u64(&mut out, value);
         }
@@ -231,11 +291,20 @@ impl SnapshotState {
             return Err(invalid("snapshot state CRC32 mismatch"));
         }
         let mut c = Cursor::new(&bytes[..checksum_at]);
-        if c.take(8)? != STATE_MAGIC {
+        let magic = c.take(8)?;
+        if magic == b"COWSHST1" || magic == b"COWSHST2" {
+            return Err(invalid(
+                "outdated snapshot state format; rebuild it with `cowsh freeze <name> --force`",
+            ));
+        }
+        if magic != STATE_MAGIC {
             return Err(invalid("snapshot state magic mismatch"));
         }
-        if c.u32()? != STATE_VERSION {
-            return Err(invalid("unsupported snapshot state version"));
+        let version = c.u32()?;
+        if version != STATE_VERSION {
+            return Err(invalid(format!(
+                "unsupported snapshot state version {version} (expected {STATE_VERSION})"
+            )));
         }
         let ram_size = c.u64()?;
         let host_freeze_tick = c.u64()?;
@@ -245,7 +314,7 @@ impl SnapshotState {
             1 => true,
             _ => return Err(invalid("invalid vtimer mask value")),
         };
-        if c.u32()? != 1 {
+        if c.u32()? != VCPU_COUNT {
             return Err(invalid("only single-vCPU snapshots are supported"));
         }
         let mut gp_regs = [0u64; 33];
@@ -313,88 +382,191 @@ impl SnapshotState {
     }
 }
 
+/// Exclusive advisory file lock serializing freeze operations on the same snapshot name.
+pub struct SnapshotLock {
+    file: File,
+}
+
+impl SnapshotLock {
+    pub fn acquire_for_dir(dir: &Path) -> io::Result<Self> {
+        let (parent, snap_name) = split_snapshot_dir(dir)?;
+        fs::create_dir_all(parent)?;
+        let lock_path = parent.join(format!(".freeze-{snap_name}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for SnapshotLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+struct StagingDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 pub fn write_snapshot(
     dir: &Path,
     memory: &GuestMemory,
     state: &SnapshotState,
-    kernel_file: Option<&Path>,
-    initrd_file: Option<&Path>,
+    meta: &FreezeMetadata<'_>,
+) -> io::Result<SnapshotManifest> {
+    let _lock = SnapshotLock::acquire_for_dir(dir)?;
+    write_snapshot_locked(dir, memory, state, meta)
+}
+
+pub(crate) fn write_snapshot_locked(
+    dir: &Path,
+    memory: &GuestMemory,
+    state: &SnapshotState,
+    meta: &FreezeMetadata<'_>,
 ) -> io::Result<SnapshotManifest> {
     if state.ram_size != memory.size() as u64 {
         return Err(invalid(
             "snapshot state RAM size does not match guest memory",
         ));
     }
-    fs::create_dir_all(dir)?;
-    let memory_tmp = temp_path(dir, "base.mem");
-    let state_tmp = temp_path(dir, "base.state");
-    let manifest_tmp = temp_path(dir, "manifest.json");
-    let memory_path = dir.join("base.mem");
-    let state_path = dir.join("base.state");
-    let manifest_path = dir.join("manifest.json");
-    if manifest_path.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "snapshot {} already exists; remove it before freezing again",
-                dir.display()
-            ),
-        ));
-    }
-    let result = (|| {
-        let mut mem_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&memory_tmp)?;
-        write_sparse_pages(&mut mem_file, memory.as_slice())?;
-        mem_file.sync_all()?;
-        drop(mem_file);
-        fs::rename(&memory_tmp, &memory_path)?;
+    let (parent, snap_name) = split_snapshot_dir(dir)?;
+    fs::create_dir_all(parent)?;
 
-        let mut state_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&state_tmp)?;
-        state_file.write_all(&state.encode()?)?;
-        state_file.sync_all()?;
-        drop(state_file);
-        fs::rename(&state_tmp, &state_path)?;
-
-        let created_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
-        let manifest = SnapshotManifest {
-            format_version: STATE_VERSION,
-            architecture: "aarch64-apple-darwin".to_owned(),
-            ram_size: memory.size() as u64,
-            created_at_unix,
-            memory_file: "base.mem".to_owned(),
-            state_file: "base.state".to_owned(),
-            kernel_file: kernel_file.map(|p| p.to_string_lossy().into_owned()),
-            initrd_file: initrd_file.map(|p| p.to_string_lossy().into_owned()),
-        };
-        let json = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest_tmp)?;
-        file.write_all(&json)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&manifest_tmp, &manifest_path)?;
-        if let Ok(dir_file) = File::open(dir) {
-            let _ = dir_file.sync_all();
+    if dir.exists() {
+        match meta.if_exists {
+            IfExists::Error => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "snapshot {} already exists; remove it (`cowsh snapshot rm {snap_name}`) or pass `--force`",
+                        dir.display()
+                    ),
+                ));
+            }
+            IfExists::KeepExisting => {
+                let (manifest, _) = read_snapshot_with_gic(dir, Some(&meta.gic))?;
+                return Ok(manifest);
+            }
+            IfExists::Replace => {}
         }
-        Ok(manifest)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&memory_tmp);
-        let _ = fs::remove_file(&state_tmp);
-        let _ = fs::remove_file(&manifest_tmp);
     }
-    result
+
+    let staging_dir = unique_sibling_dir(parent, snap_name, "staging");
+    fs::create_dir(&staging_dir)?;
+    let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
+
+    let memory_path = staging_dir.join("base.mem");
+    let state_path = staging_dir.join("base.state");
+    let manifest_path = staging_dir.join("manifest.json");
+
+    let memory_sha256 = sha256_hex(memory.as_slice());
+    let mut mem_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&memory_path)?;
+    write_sparse_pages(&mut mem_file, memory.as_slice())?;
+    mem_file.sync_all()?;
+    drop(mem_file);
+
+    let state_bytes = state.encode()?;
+    let state_sha256 = sha256_hex(&state_bytes);
+    let mut state_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&state_path)?;
+    state_file.write_all(&state_bytes)?;
+    state_file.sync_all()?;
+    drop(state_file);
+
+    let created_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let manifest = SnapshotManifest {
+        format_version: STATE_VERSION,
+        vmm_version: env!("CARGO_PKG_VERSION").to_owned(),
+        architecture: "aarch64-apple-darwin".to_owned(),
+        host_os_minimum: HOST_OS_MINIMUM.to_owned(),
+        memory_page_size: HOST_PAGE_SIZE as u64,
+        ram_size: memory.size() as u64,
+        vcpu_count: VCPU_COUNT,
+        gic_version: GIC_VERSION,
+        device_layout_version: DEVICE_LAYOUT_VERSION,
+        gic: meta.gic,
+        created_at_unix,
+        memory_file: "base.mem".to_owned(),
+        memory_sha256,
+        state_file: "base.state".to_owned(),
+        state_sha256,
+        kernel_sha256: meta.kernel_sha256.clone(),
+        initramfs_sha256: meta.initramfs_sha256.clone(),
+        kernel_file: meta.kernel_file.map(|p| p.to_string_lossy().into_owned()),
+        initrd_file: meta.initrd_file.map(|p| p.to_string_lossy().into_owned()),
+    };
+    let json = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest_path)?;
+    file.write_all(&json)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+
+    // Validate the staged bundle before exposing it at the final path.
+    let _ = read_snapshot_with_gic(&staging_dir, Some(&meta.gic))?;
+    sync_dir(&staging_dir)?;
+
+    if dir.exists() {
+        if meta.if_exists != IfExists::Replace {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("snapshot {} already exists", dir.display()),
+            ));
+        }
+        let backup_dir = unique_sibling_dir(parent, snap_name, "backup");
+        fs::rename(dir, &backup_dir)?;
+        if let Err(err) = fs::rename(&staging_dir, dir) {
+            let _ = fs::rename(&backup_dir, dir);
+            return Err(err);
+        }
+        staging_guard.disarm();
+        let _ = fs::remove_dir_all(&backup_dir);
+    } else {
+        fs::rename(&staging_dir, dir)?;
+        staging_guard.disarm();
+    }
+    sync_dir(parent)?;
+    Ok(manifest)
 }
 
 /// Writes guest RAM as a sparse APFS file by skipping all-zero 16 KB host pages.
@@ -437,30 +609,156 @@ fn is_all_zero(slice: &[u8]) -> bool {
 }
 
 pub fn read_snapshot(dir: &Path) -> io::Result<(SnapshotManifest, SnapshotState)> {
+    read_snapshot_with_gic(dir, None)
+}
+
+pub fn read_snapshot_with_gic(
+    dir: &Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+) -> io::Result<(SnapshotManifest, SnapshotState)> {
     let manifest_bytes = fs::read(dir.join("manifest.json"))?;
-    let manifest: SnapshotManifest =
+    let raw_value: serde_json::Value =
         serde_json::from_slice(&manifest_bytes).map_err(io::Error::other)?;
-    if manifest.format_version != STATE_VERSION {
-        return Err(invalid("unsupported snapshot manifest version"));
+    if let Some(version) = raw_value.get("format_version").and_then(|v| v.as_u64())
+        && version != u64::from(STATE_VERSION)
+    {
+        return Err(invalid(format!(
+            "unsupported snapshot format version {version} (expected {STATE_VERSION}); rebuild with `cowsh freeze <name> --force`"
+        )));
     }
-    if manifest.architecture != "aarch64-apple-darwin" {
-        return Err(invalid("snapshot was created for a different architecture"));
-    }
-    if manifest.memory_file != "base.mem" || manifest.state_file != "base.state" {
-        return Err(invalid(
-            "snapshot manifest contains an unsupported data file name",
-        ));
-    }
+    let manifest: SnapshotManifest =
+        serde_json::from_value(raw_value).map_err(|e| invalid(format!("invalid manifest: {e}")))?;
+
+    validate_manifest_compat(&manifest, expected_gic)?;
+
     let state_bytes = fs::read(dir.join(&manifest.state_file))?;
+    if state_bytes.len() > MAX_STATE_BYTES {
+        return Err(invalid("snapshot state exceeds maximum supported size"));
+    }
+    let actual_state_sha = sha256_hex(&state_bytes);
+    if !actual_state_sha.eq_ignore_ascii_case(&manifest.state_sha256) {
+        return Err(invalid(format!(
+            "snapshot state SHA-256 mismatch (expected {}, got {actual_state_sha})",
+            manifest.state_sha256
+        )));
+    }
+
     let state = SnapshotState::decode(&state_bytes)?;
     if state.ram_size != manifest.ram_size {
         return Err(invalid("manifest and state RAM sizes differ"));
     }
     let memory_meta = fs::metadata(dir.join(&manifest.memory_file))?;
     if memory_meta.len() != manifest.ram_size {
-        return Err(invalid("snapshot RAM file has incorrect length"));
+        return Err(invalid(format!(
+            "snapshot RAM file has length {}, expected {}",
+            memory_meta.len(),
+            manifest.ram_size
+        )));
     }
     Ok((manifest, state))
+}
+
+/// Validates manifest metadata plus full SHA-256 digests of `base.state` and `base.mem`.
+pub fn verify_snapshot(
+    dir: &Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+) -> io::Result<SnapshotManifest> {
+    let (manifest, _) = read_snapshot_with_gic(dir, expected_gic)?;
+    let actual_mem_sha = sha256_file_hex(&dir.join(&manifest.memory_file))?;
+    if !actual_mem_sha.eq_ignore_ascii_case(&manifest.memory_sha256) {
+        return Err(invalid(format!(
+            "snapshot memory SHA-256 mismatch (expected {}, got {actual_mem_sha})",
+            manifest.memory_sha256
+        )));
+    }
+    Ok(manifest)
+}
+
+pub fn validate_manifest_compat(
+    manifest: &SnapshotManifest,
+    expected_gic: Option<&SnapshotGicCompat>,
+) -> io::Result<()> {
+    if manifest.format_version != STATE_VERSION {
+        return Err(invalid(format!(
+            "unsupported snapshot format version {} (expected {STATE_VERSION}); rebuild with `cowsh freeze <name> --force`",
+            manifest.format_version
+        )));
+    }
+    let current_vmm = env!("CARGO_PKG_VERSION");
+    if manifest.vmm_version != current_vmm {
+        return Err(invalid(format!(
+            "snapshot was created by cowsh {} (current VMM is {current_vmm}); rebuild with `cowsh freeze <name> --force`",
+            manifest.vmm_version
+        )));
+    }
+    if manifest.architecture != "aarch64-apple-darwin" {
+        return Err(invalid(format!(
+            "snapshot was created for `{}` (host is `aarch64-apple-darwin`)",
+            manifest.architecture
+        )));
+    }
+    if manifest.host_os_minimum != HOST_OS_MINIMUM {
+        return Err(invalid(format!(
+            "snapshot targets host OS `>= {}` (expected `>= {HOST_OS_MINIMUM}`)",
+            manifest.host_os_minimum
+        )));
+    }
+    if manifest.memory_page_size != HOST_PAGE_SIZE as u64 {
+        return Err(invalid(format!(
+            "snapshot host page size {} does not match runtime page size {HOST_PAGE_SIZE}",
+            manifest.memory_page_size
+        )));
+    }
+    if manifest.vcpu_count != VCPU_COUNT {
+        return Err(invalid(format!(
+            "snapshot vCPU count {} is unsupported (expected {VCPU_COUNT})",
+            manifest.vcpu_count
+        )));
+    }
+    if manifest.gic_version != GIC_VERSION {
+        return Err(invalid(format!(
+            "snapshot GIC version {} is unsupported (expected GICv{GIC_VERSION})",
+            manifest.gic_version
+        )));
+    }
+    if manifest.device_layout_version != DEVICE_LAYOUT_VERSION {
+        return Err(invalid(format!(
+            "snapshot device layout version {} is incompatible with runtime layout {DEVICE_LAYOUT_VERSION}; rebuild with `cowsh freeze <name> --force`",
+            manifest.device_layout_version
+        )));
+    }
+    if manifest.memory_file != "base.mem" || manifest.state_file != "base.state" {
+        return Err(invalid(
+            "snapshot manifest contains an unsupported data file name",
+        ));
+    }
+    if !is_sha256_hex(&manifest.memory_sha256) || !is_sha256_hex(&manifest.state_sha256) {
+        return Err(invalid(
+            "snapshot manifest contains malformed SHA-256 digest",
+        ));
+    }
+    if let Some(ref k) = manifest.kernel_sha256
+        && !is_sha256_hex(k)
+    {
+        return Err(invalid(
+            "snapshot manifest contains malformed kernel SHA-256",
+        ));
+    }
+    if let Some(ref i) = manifest.initramfs_sha256
+        && !is_sha256_hex(i)
+    {
+        return Err(invalid(
+            "snapshot manifest contains malformed initramfs SHA-256",
+        ));
+    }
+    if let Some(host_gic) = expected_gic
+        && manifest.gic != *host_gic
+    {
+        return Err(invalid(
+            "snapshot GIC topology differs from host Hypervisor.framework parameters; rebuild with `cowsh freeze <name> --force`",
+        ));
+    }
+    Ok(())
 }
 
 pub fn load_vcpu_state(path: &Path) -> io::Result<SnapshotState> {
@@ -472,6 +770,38 @@ pub fn load_vcpu_state(path: &Path) -> io::Result<SnapshotState> {
     let mut bytes = Vec::with_capacity(len as usize);
     file.read_to_end(&mut bytes)?;
     SnapshotState::decode(&bytes)
+}
+
+fn split_snapshot_dir(dir: &Path) -> io::Result<(&Path, &str)> {
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let snap_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.starts_with('.'))
+        .ok_or_else(|| invalid("invalid snapshot directory name"))?;
+    Ok((parent, snap_name))
+}
+
+fn unique_sibling_dir(parent: &Path, snap_name: &str, role: &str) -> PathBuf {
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".{role}-{snap_name}-{}-{nonce}",
+        std::process::id()
+    ))
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    if let Ok(dir_file) = File::open(path) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn encode_uart(out: &mut Vec<u8>, s: Pl011State) {
@@ -494,10 +824,6 @@ fn decode_uart(c: &mut Cursor<'_>) -> io::Result<Pl011State> {
         ris: c.u32()?,
         dmacr: c.u32()?,
     })
-}
-
-fn temp_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!(".{name}.{}.tmp", std::process::id()))
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
@@ -550,6 +876,38 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::RAM_BASE;
+
+    fn test_gic() -> SnapshotGicCompat {
+        SnapshotGicCompat {
+            distributor_size: 65536,
+            redistributor_size: 131072,
+            spi_base: 32,
+            spi_count: 64,
+            vtimer_intid: 27,
+        }
+    }
+
+    fn dummy_state(ram_size: usize) -> SnapshotState {
+        let uart = Pl011State::default();
+        SnapshotState::capture(
+            ram_size,
+            1234,
+            56,
+            false,
+            VcpuSnapshot {
+                gp_regs: [0; 33],
+                simd_regs: [0; 32],
+                fpcr: 0,
+                fpsr: 0,
+                sys_regs: vec![(1, 2)],
+                icc_regs: vec![(3, 4)],
+            },
+            vec![0xAA, 0xBB],
+            uart,
+            uart,
+        )
+    }
 
     #[test]
     fn sparse_write_preserves_logical_size_and_content() {
@@ -566,5 +924,73 @@ mod tests {
         let read_back = fs::read(&path).unwrap();
         assert_eq!(read_back, buf);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transactional_write_verify_and_compat_checks() {
+        let root = std::env::temp_dir().join(format!("cowsh-snap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap_dir = root.join("demo");
+        let ram_size = HOST_PAGE_SIZE * 4;
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, ram_size).unwrap();
+        mem.as_mut_slice()[HOST_PAGE_SIZE + 5] = 0x5A;
+        let state = dummy_state(ram_size);
+        let gic = test_gic();
+        let meta = FreezeMetadata {
+            gic,
+            kernel_sha256: Some(sha256_hex(b"fake-kernel")),
+            initramfs_sha256: Some(sha256_hex(b"fake-initrd")),
+            kernel_file: None,
+            initrd_file: None,
+            if_exists: IfExists::Error,
+        };
+
+        let manifest = write_snapshot(&snap_dir, &mem, &state, &meta).unwrap();
+        assert_eq!(manifest.format_version, SNAPSHOT_FORMAT_VERSION);
+        assert_eq!(manifest.vmm_version, env!("CARGO_PKG_VERSION"));
+        verify_snapshot(&snap_dir, Some(&gic)).unwrap();
+
+        // Duplicate write without Replace leaves snapshot intact and fails with AlreadyExists.
+        let err = write_snapshot(&snap_dir, &mem, &state, &meta).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // Incompatible GIC topology is rejected cleanly.
+        let mut other_gic = gic;
+        other_gic.distributor_size += 4096;
+        assert!(read_snapshot_with_gic(&snap_dir, Some(&other_gic)).is_err());
+
+        // Incompatible VMM version in manifest is rejected cleanly.
+        let mut tampered_manifest = manifest.clone();
+        tampered_manifest.vmm_version = "0.0.1".to_owned();
+        assert!(validate_manifest_compat(&tampered_manifest, Some(&gic)).is_err());
+
+        // Corrupting base.mem is caught by verify_snapshot.
+        let mem_path = snap_dir.join("base.mem");
+        let mut file = OpenOptions::new().write(true).open(&mem_path).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&[0xFF]).unwrap();
+        drop(file);
+        assert!(verify_snapshot(&snap_dir, Some(&gic)).is_err());
+
+        // Replace overwrites atomically with fresh valid data.
+        let replace_meta = FreezeMetadata {
+            if_exists: IfExists::Replace,
+            ..meta
+        };
+        write_snapshot(&snap_dir, &mem, &state, &replace_meta).unwrap();
+        verify_snapshot(&snap_dir, Some(&gic)).unwrap();
+
+        // Simulate legacy format_version 2 manifest (without new compatibility fields).
+        let legacy_dir = root.join("legacy-v2");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("manifest.json"),
+            r#"{"format_version":2,"architecture":"aarch64-apple-darwin"}"#,
+        )
+        .unwrap();
+        let legacy_err = read_snapshot(&legacy_dir).unwrap_err().to_string();
+        assert!(legacy_err.contains("format version 2"), "{legacy_err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

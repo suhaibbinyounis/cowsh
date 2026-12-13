@@ -1,7 +1,11 @@
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use cowsh_vmm::sha256::sha256_file_hex;
 
 use crate::store::Store;
 
@@ -10,8 +14,44 @@ pub const DEFAULT_BASE_URL: &str =
 pub const DEFAULT_BASE_SHA256: &str =
     "eb4a41a6a338a66a53a7d0c05737322832785654ed7414b6691a7d50598e672e";
 
+struct FetchLock {
+    file: File,
+}
+
+impl FetchLock {
+    fn acquire(lock_path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FetchLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+struct StagingCleanup(PathBuf);
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Downloads and verifies the pinned ARM64 Linux kernel + BusyBox initramfs bundle
-/// into `$COWSH_HOME/kernels/linux-arm64/` if not already cached.
+/// into `$COWSH_HOME/kernels/linux-arm64/` atomically if not already cached.
 pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     let kernel = store.kernel_default();
     let initrd = store.initrd_default();
@@ -20,96 +60,274 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     }
 
     store.ensure()?;
+    let kernels_dir = store.root().join("kernels");
+    fs::create_dir_all(&kernels_dir)?;
+    let _lock = FetchLock::acquire(&kernels_dir.join(".fetch-linux-arm64.lock"))?;
+
+    if kernel.is_file() && initrd.is_file() {
+        return Ok((kernel, initrd));
+    }
+
     let url = std::env::var("COWSH_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
     let expected_sha =
         std::env::var("COWSH_BASE_SHA256").unwrap_or_else(|_| DEFAULT_BASE_SHA256.to_owned());
 
-    let work_dir = store
-        .root()
-        .join("tmp")
-        .join(format!("fetch-{}", std::process::id()));
+    let work_dir = kernels_dir.join(format!(".staging-linux-arm64-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
     fs::create_dir_all(&work_dir)?;
+    let _cleanup = StagingCleanup(work_dir.clone());
 
-    let res = (|| {
-        let archive = work_dir.join("cowsh-base-arm64.tar.gz");
-        eprintln!("Downloading base ARM64 Linux kernel and initramfs from {url}...");
-        let status = Command::new("/usr/bin/curl")
-            .args(["-fSL", "--retry", "2", "-o"])
-            .arg(&archive)
-            .arg(&url)
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "curl failed downloading {url} ({status})"
-            )));
+    let archive = work_dir.join("cowsh-base-arm64.tar.gz");
+    eprintln!("Downloading base ARM64 Linux kernel and initramfs from {url}...");
+    let status = Command::new("/usr/bin/curl")
+        .args(["-fSL", "--retry", "2", "-o"])
+        .arg(&archive)
+        .arg(&url)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "curl failed downloading {url} ({status})"
+        )));
+    }
+
+    verify_sha256_file(&archive, &expected_sha)?;
+    verify_archive_members(&archive)?;
+
+    let extract_dir = work_dir.join("bundle");
+    fs::create_dir_all(&extract_dir)?;
+    let tar_status = Command::new("/usr/bin/tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&extract_dir)
+        .status()?;
+    if !tar_status.success() {
+        return Err(io::Error::other(format!(
+            "tar failed extracting base bundle ({tar_status})"
+        )));
+    }
+
+    verify_extracted_bundle(&extract_dir)?;
+
+    let dest_dir = store.kernel_dir();
+    publish_bundle_dir(&extract_dir, &dest_dir, &kernels_dir)?;
+
+    if !kernel.is_file() || !initrd.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "published bundle is missing Image or initramfs.cpio.gz",
+        ));
+    }
+    Ok((kernel, initrd))
+}
+
+fn verify_archive_members(archive: &Path) -> io::Result<()> {
+    let names_out = Command::new("/usr/bin/tar")
+        .arg("-tzf")
+        .arg(archive)
+        .output()?;
+    if !names_out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed inspecting tarball listing ({})", names_out.status),
+        ));
+    }
+    let verbose_out = Command::new("/usr/bin/tar")
+        .arg("-tvzf")
+        .arg(archive)
+        .output()?;
+    if !verbose_out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed inspecting detailed tarball listing ({})",
+                verbose_out.status
+            ),
+        ));
+    }
+    validate_tar_listings(
+        &String::from_utf8_lossy(&names_out.stdout),
+        &String::from_utf8_lossy(&verbose_out.stdout),
+    )
+}
+
+fn validate_tar_listings(names: &str, verbose: &str) -> io::Result<()> {
+    let mut saw_image = false;
+    let mut saw_initrd = false;
+    for raw_line in names.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-
-        verify_sha256(&archive, &expected_sha)?;
-
-        let extract_dir = work_dir.join("extract");
-        fs::create_dir_all(&extract_dir)?;
-        let tar_status = Command::new("/usr/bin/tar")
-            .arg("-xzf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&extract_dir)
-            .status()?;
-        if !tar_status.success() {
-            return Err(io::Error::other(format!(
-                "tar failed extracting base bundle ({tar_status})"
-            )));
-        }
-
-        let sums_path = extract_dir.join("SHA256SUMS");
-        if sums_path.is_file() {
-            let check = Command::new("/usr/bin/shasum")
-                .args(["-a", "256", "-c", "SHA256SUMS"])
-                .current_dir(&extract_dir)
-                .status()?;
-            if !check.success() {
+        let normalized = normalize_tar_member(trimmed).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("base bundle contains disallowed path `{trimmed}`"),
+            )
+        })?;
+        match normalized {
+            "." | "SHA256SUMS" => {}
+            "Image" => saw_image = true,
+            "initramfs.cpio.gz" => saw_initrd = true,
+            other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "base image internal SHA256SUMS verification failed",
+                    format!("base bundle contains unexpected file `{other}`"),
                 ));
             }
         }
-
-        let dest_dir = store.kernel_dir();
-        fs::create_dir_all(&dest_dir)?;
-        for name in ["Image", "initramfs.cpio.gz", "SHA256SUMS"] {
-            let src = extract_dir.join(name);
-            if src.is_file() {
-                let tmp_dst = dest_dir.join(format!(".{name}.{}.tmp", std::process::id()));
-                fs::copy(&src, &tmp_dst)?;
-                fs::rename(&tmp_dst, dest_dir.join(name))?;
-            }
+    }
+    if !saw_image || !saw_initrd {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "base bundle archive is missing Image or initramfs.cpio.gz",
+        ));
+    }
+    for line in verbose.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
         }
-
-        if !kernel.is_file() || !initrd.is_file() {
+        let kind = entry.chars().next().unwrap_or('?');
+        if !matches!(kind, '-' | 'd') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "downloaded archive is missing Image or initramfs.cpio.gz",
+                format!("base bundle contains non-regular entry `{entry}`"),
             ));
         }
-        Ok((kernel.clone(), initrd.clone()))
-    })();
-
-    let _ = fs::remove_dir_all(&work_dir);
-    res
+    }
+    Ok(())
 }
 
-fn verify_sha256(path: &Path, expected_hex: &str) -> io::Result<()> {
-    let out = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("shasum -a 256 failed"));
+fn normalize_tar_member(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains("..") {
+        return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let actual = parse_shasum_hex(&stdout)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unexpected shasum output"))?;
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let stripped = stripped.trim_end_matches('/');
+    if stripped.is_empty() {
+        return Some(".");
+    }
+    if stripped.contains('/') {
+        return None;
+    }
+    Some(stripped)
+}
+
+fn verify_extracted_bundle(dir: &Path) -> io::Result<()> {
+    for required in ["Image", "initramfs.cpio.gz"] {
+        let meta = fs::symlink_metadata(dir.join(required))?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("extracted `{required}` is not a regular file"),
+            ));
+        }
+    }
+
+    let sums_path = dir.join("SHA256SUMS");
+    if sums_path.is_file() {
+        let meta = fs::symlink_metadata(&sums_path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SHA256SUMS is not a regular file",
+            ));
+        }
+        let sums_text = fs::read_to_string(&sums_path)?;
+        verify_sha256sums_entries(dir, &sums_text)?;
+    }
+
+    for name in ["Image", "initramfs.cpio.gz", "SHA256SUMS"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            File::open(&p)?.sync_all()?;
+        }
+    }
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+fn verify_sha256sums_entries(dir: &Path, sums_text: &str) -> io::Result<()> {
+    let entries = parse_sha256sums(sums_text)?;
+    for required in ["Image", "initramfs.cpio.gz"] {
+        if !entries.contains_key(required) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("SHA256SUMS is missing digest for `{required}`"),
+            ));
+        }
+    }
+    for (name, expected) in entries {
+        verify_sha256_file(&dir.join(&name), &expected)?;
+    }
+    Ok(())
+}
+
+fn parse_sha256sums(text: &str) -> io::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let digest = parts.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed SHA256SUMS line")
+        })?;
+        let raw_file = parts.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed SHA256SUMS line")
+        })?;
+        if parts.next().is_some()
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed SHA256SUMS entry `{trimmed}`"),
+            ));
+        }
+        let file = raw_file.trim_start_matches('*');
+        let file = normalize_tar_member(file).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("disallowed filename in SHA256SUMS: `{raw_file}`"),
+            )
+        })?;
+        if file == "." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid directory entry in SHA256SUMS",
+            ));
+        }
+        out.insert(file.to_owned(), digest.to_owned());
+    }
+    Ok(out)
+}
+
+fn publish_bundle_dir(staged: &Path, dest: &Path, parent: &Path) -> io::Result<()> {
+    if dest.exists() {
+        let backup = parent.join(format!(".backup-linux-arm64-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&backup);
+        fs::rename(dest, &backup)?;
+        if let Err(err) = fs::rename(staged, dest) {
+            let _ = fs::rename(&backup, dest);
+            return Err(err);
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        fs::rename(staged, dest)?;
+    }
+    if let Ok(d) = File::open(parent) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+fn verify_sha256_file(path: &Path, expected_hex: &str) -> io::Result<()> {
+    let actual = sha256_file_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -123,19 +341,32 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn parse_shasum_hex(stdout: &str) -> Option<&str> {
-    stdout.split_whitespace().next()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_shasum_output() {
-        assert_eq!(
-            parse_shasum_hex("abc123  /tmp/foo.tar.gz\n"),
-            Some("abc123")
-        );
+    fn accepts_clean_tar_listing_and_rejects_traversal() {
+        let names = "./Image\n./initramfs.cpio.gz\n./SHA256SUMS\n";
+        let verbose = "-rw-r--r--  0 root root  123 Jan  1 00:00 ./Image\n\
+                       -rw-r--r--  0 root root  456 Jan  1 00:00 ./initramfs.cpio.gz\n\
+                       -rw-r--r--  0 root root   99 Jan  1 00:00 ./SHA256SUMS\n";
+        validate_tar_listings(names, verbose).unwrap();
+
+        assert!(validate_tar_listings("../evil\nImage\ninitramfs.cpio.gz\n", verbose).is_err());
+        assert!(validate_tar_listings("/etc/passwd\nImage\ninitramfs.cpio.gz\n", verbose).is_err());
+        assert!(validate_tar_listings("sub/Image\ninitramfs.cpio.gz\n", verbose).is_err());
+
+        let symlink_verbose = "lrwxr-xr-x  0 root root 0 Jan 1 00:00 Image -> /etc/passwd\n";
+        assert!(validate_tar_listings("Image\ninitramfs.cpio.gz\n", symlink_verbose).is_err());
+    }
+
+    #[test]
+    fn parses_valid_sha256sums() {
+        let raw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Image\n\
+                   fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  initramfs.cpio.gz\n";
+        let parsed = parse_sha256sums(raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parse_sha256sums("deadbeef  ../Image\n").is_err());
     }
 }

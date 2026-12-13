@@ -58,6 +58,10 @@ impl Store {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
             let path = entry.path().join("manifest.json");
             let bytes = match fs::read(path) {
                 Ok(bytes) => bytes,
@@ -67,7 +71,6 @@ impl Store {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            let name = entry.file_name().to_string_lossy().into_owned();
             found.push((name, manifest));
         }
         found.sort_by(|a, b| a.0.cmp(&b.0));

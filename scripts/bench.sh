@@ -54,19 +54,25 @@ import sys
 readme_path, chip, macos_ver, pkg_ver, date_utc, freeze_out, bench_out, mem_disk = sys.argv[1:]
 
 freeze_m = re.search(r"Frozen `default` in ([0-9.]+) ms", freeze_out)
-cold_m = re.search(r"Cold boot: median ([0-9.]+) ms, p95 ([0-9.]+) ms \(n=(\d+)\)", bench_out)
-thaw_m = re.search(r"CoW thaw: median ([0-9.]+) ms, p95 ([0-9.]+) ms \(n=(\d+)\)", bench_out)
+cold_m = re.search(
+    r"Cold boot: median ([0-9.]+) ms, p95 ([0-9.]+) ms, p99 ([0-9.]+) ms \(min [0-9.]+ ms, max [0-9.]+ ms, n=(\d+)\)",
+    bench_out,
+)
+thaw_m = re.search(
+    r"CoW thaw: median ([0-9.]+) ms, p95 ([0-9.]+) ms, p99 ([0-9.]+) ms \(min [0-9.]+ ms, max [0-9.]+ ms, n=(\d+)\)",
+    bench_out,
+)
 speedup_m = re.search(r"Median speedup: ([0-9.]+)x", bench_out)
 
 if not (freeze_m and cold_m and thaw_m and speedup_m):
-    raise SystemExit("failed to parse freeze/bench output")
+    raise SystemExit(f"failed to parse freeze/bench output:\n{freeze_out}\n{bench_out}")
 
 block = f"""<!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v{pkg_ver}`, `{chip}`, macOS `{macos_ver}`, `{date_utc}`):
-> - **CoW thaw (`cowsh -s default -c true`):** **{thaw_m.group(1)} ms** median / **{thaw_m.group(2)} ms** p95 (`n={thaw_m.group(3)}`)
-> - **Cold boot (`cowsh --cold -c true`):** **{cold_m.group(1)} ms** median / **{cold_m.group(2)} ms** p95 (`n={cold_m.group(3)}`)
+> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **{thaw_m.group(1)} ms** median / **{thaw_m.group(2)} ms** p95 / **{thaw_m.group(3)} ms** p99 (`n={thaw_m.group(4)}`)
+> - **Cold boot (`cowsh --cold -c true`):** **{cold_m.group(1)} ms** median / **{cold_m.group(2)} ms** p95 / **{cold_m.group(3)} ms** p99 (`n={cold_m.group(4)}`)
 > - **Speedup:** **{speedup_m.group(1)}x** faster than cold boot
-> - **Snapshot freeze (`cowsh freeze`):** **{freeze_m.group(1)} ms** (sparse `base.mem`: `{mem_disk}` on disk for 128 MiB guest RAM)
+> - **Initial snapshot freeze (`cowsh freeze`):** **{freeze_m.group(1)} ms** one-time setup (sparse `base.mem`: `{mem_disk}` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->"""
 
 content = open(readme_path, "r", encoding="utf-8").read()

@@ -4,11 +4,12 @@ pub mod layout;
 pub mod loader;
 pub mod memory;
 pub mod protocol;
+pub mod sha256;
 pub mod snapshot;
 
 use std::io::{self, Write};
 use std::os::fd::RawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 
@@ -21,7 +22,11 @@ use crate::layout::{GICD_BASE, GICR_BASE, RAM_BASE};
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
 use crate::protocol::{WakeMode, WakePacket};
-use crate::snapshot::{SnapshotState, VcpuSnapshot, read_snapshot, write_snapshot};
+use crate::sha256::sha256_hex;
+use crate::snapshot::{
+    FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotLock, SnapshotManifest, SnapshotState,
+    VcpuSnapshot, read_snapshot_with_gic, write_snapshot_locked,
+};
 
 const DEFAULT_BOOTARGS: &str =
     "console=ttyAMA0 earlycon=pl011,0x09000000 quiet loglevel=1 panic=-1 rdinit=/init";
@@ -196,6 +201,24 @@ impl Machine {
     }
 }
 
+pub struct FreezeOptions {
+    pub stdout: Box<dyn Write + Send>,
+    pub kernel_file: Option<PathBuf>,
+    pub initrd_file: Option<PathBuf>,
+    pub if_exists: IfExists,
+}
+
+impl Default for FreezeOptions {
+    fn default() -> Self {
+        Self {
+            stdout: Box::new(io::stdout()),
+            kernel_file: None,
+            initrd_file: None,
+            if_exists: IfExists::Error,
+        }
+    }
+}
+
 /// Boots an ARM64 Linux kernel until `/init` emits the freeze marker, then writes a
 /// complete RAM and machine-state snapshot to `snapshot_dir`.
 pub fn boot_and_freeze(
@@ -204,13 +227,14 @@ pub fn boot_and_freeze(
     initrd: Option<&[u8]>,
     ram_size: usize,
 ) -> io::Result<()> {
-    boot_and_freeze_with_io(
+    boot_and_freeze_with_options(
         snapshot_dir,
         kernel_image,
         initrd,
         ram_size,
-        Box::new(io::stdout()),
-    )
+        FreezeOptions::default(),
+    )?;
+    Ok(())
 }
 
 pub fn boot_and_freeze_with_io(
@@ -220,7 +244,54 @@ pub fn boot_and_freeze_with_io(
     ram_size: usize,
     stdout: Box<dyn Write + Send>,
 ) -> io::Result<()> {
-    let (mut machine, loaded) = boot_machine(kernel_image, initrd, ram_size, stdout)?;
+    boot_and_freeze_with_options(
+        snapshot_dir,
+        kernel_image,
+        initrd,
+        ram_size,
+        FreezeOptions {
+            stdout,
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+pub fn boot_and_freeze_with_options(
+    snapshot_dir: &Path,
+    kernel_image: &[u8],
+    initrd: Option<&[u8]>,
+    ram_size: usize,
+    options: FreezeOptions,
+) -> io::Result<SnapshotManifest> {
+    let _lock = SnapshotLock::acquire_for_dir(snapshot_dir)?;
+    let params = Gic::parameters().map_err(io::Error::other)?;
+    let gic_compat = SnapshotGicCompat::from(&params);
+
+    if snapshot_dir.exists() {
+        match options.if_exists {
+            IfExists::Error => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "snapshot {} already exists; remove it (`cowsh snapshot rm ...`) or pass `--force`",
+                        snapshot_dir.display()
+                    ),
+                ));
+            }
+            IfExists::KeepExisting => {
+                let (manifest, _) = read_snapshot_with_gic(snapshot_dir, Some(&gic_compat))?;
+                return Ok(manifest);
+            }
+            IfExists::Replace => {}
+        }
+    }
+
+    let kernel_sha256 = Some(sha256_hex(kernel_image));
+    let initramfs_sha256 = initrd.map(sha256_hex);
+
+    let (mut machine, loaded) =
+        boot_machine_with_params(kernel_image, initrd, ram_size, params, options.stdout)?;
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -245,8 +316,15 @@ pub fn boot_and_freeze_with_io(
                 machine.devices.uart0.snapshot(),
                 machine.devices.uart1.uart.snapshot(),
             );
-            write_snapshot(snapshot_dir, &machine.memory, &state, None, None)?;
-            Ok(())
+            let meta = FreezeMetadata {
+                gic: gic_compat,
+                kernel_sha256,
+                initramfs_sha256,
+                kernel_file: options.kernel_file.as_deref(),
+                initrd_file: options.initrd_file.as_deref(),
+                if_exists: options.if_exists,
+            };
+            write_snapshot_locked(snapshot_dir, &machine.memory, &state, &meta)
         }
         RunExit::Shutdown(code) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -337,6 +415,16 @@ fn boot_machine(
     stdout: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
     let params = Gic::parameters().map_err(io::Error::other)?;
+    boot_machine_with_params(kernel_image, initrd, ram_size, params, stdout)
+}
+
+fn boot_machine_with_params(
+    kernel_image: &[u8],
+    initrd: Option<&[u8]>,
+    ram_size: usize,
+    params: cowsh_hv::GicParams,
+    stdout: Box<dyn Write + Send>,
+) -> io::Result<(Machine, LoadedImage)> {
     let mut memory = GuestMemory::allocate_anonymous(RAM_BASE, ram_size)?;
     let bootargs = std::env::var("COWSH_BOOTARGS").unwrap_or_else(|_| DEFAULT_BOOTARGS.to_owned());
     let loaded = load_linux_and_fdt(
@@ -378,13 +466,14 @@ pub fn thaw_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
-    let (manifest, state) = read_snapshot(snapshot_dir)?;
+    let params = Gic::parameters().map_err(io::Error::other)?;
+    let gic_compat = SnapshotGicCompat::from(&params);
+    let (manifest, state) = read_snapshot_with_gic(snapshot_dir, Some(&gic_compat))?;
     let memory = GuestMemory::map_cow_file(
         RAM_BASE,
         &snapshot_dir.join(&manifest.memory_file),
         manifest.ram_size as usize,
     )?;
-    let params = Gic::parameters().map_err(io::Error::other)?;
     let mut machine = Machine::new(memory, params, io_cfg.stdout)?;
     machine.restore_state(&state)?;
     machine.devices.uart1.uart.push_rx(&wake.encode());

@@ -11,7 +11,11 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use args::Action;
-use cowsh_vmm::{boot_and_freeze, make_wake_packet, protocol::WakeMode, snapshot};
+use cowsh_vmm::{
+    FreezeOptions, boot_and_freeze_with_options, make_wake_packet,
+    protocol::WakeMode,
+    snapshot::{self, IfExists, SnapshotGicCompat},
+};
 use store::Store;
 
 fn main() -> ExitCode {
@@ -44,8 +48,9 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             kernel,
             initrd,
             memory_mb,
+            force,
         } => {
-            freeze(&name, kernel, initrd, memory_mb)?;
+            freeze(&name, kernel, initrd, memory_mb, force)?;
             Ok(0)
         }
         Action::SnapshotList => {
@@ -60,14 +65,18 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             snapshot_inspect(&name)?;
             Ok(0)
         }
+        Action::SnapshotVerify { name } => {
+            snapshot_verify(&name)?;
+            Ok(0)
+        }
         Action::Run {
             snapshot: name,
             command,
             cold,
             memory_mb,
         } => run_guest(&name, command, cold, memory_mb),
-        Action::Bench => {
-            bench()?;
+        Action::Bench { iterations } => {
+            bench(iterations)?;
             Ok(0)
         }
     }
@@ -98,6 +107,7 @@ fn freeze(
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
     memory_mb: usize,
+    force: bool,
 ) -> io::Result<()> {
     let store = Store::open()?;
     store.ensure()?;
@@ -141,7 +151,25 @@ fn freeze(
     let start = Instant::now();
     let kernel_bytes = fs::read(&kernel)?;
     let initrd_bytes = fs::read(&initrd)?;
-    boot_and_freeze(&dir, &kernel_bytes, Some(&initrd_bytes), ram_size)?;
+    let if_exists = if force {
+        IfExists::Replace
+    } else if quiet_stdout {
+        IfExists::KeepExisting
+    } else {
+        IfExists::Error
+    };
+    boot_and_freeze_with_options(
+        &dir,
+        &kernel_bytes,
+        Some(&initrd_bytes),
+        ram_size,
+        FreezeOptions {
+            stdout: Box::new(io::stdout()),
+            kernel_file: Some(kernel),
+            initrd_file: Some(initrd),
+            if_exists,
+        },
+    )?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     if quiet_stdout {
         eprintln!("Frozen `{name}` in {elapsed_ms:.0} ms at {}", dir.display());
@@ -228,21 +256,21 @@ fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-fn bench() -> Result<(), Box<dyn std::error::Error>> {
+fn bench(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
     let (kernel, initrd) = resolve_base_images(&store)?;
     let default_snapshot = store.snapshot("default")?;
     if !default_snapshot.join("manifest.json").is_file() {
-        freeze("default", Some(kernel), Some(initrd), 128)?;
+        freeze("default", Some(kernel), Some(initrd), 128, false)?;
     }
     let executable = std::env::current_exe()?;
-    let mut cold_ms = Vec::with_capacity(20);
-    let mut thaw_ms = Vec::with_capacity(20);
+    let mut cold_ms = Vec::with_capacity(iterations);
+    let mut thaw_ms = Vec::with_capacity(iterations);
     for (label, timings, args) in [
         ("cold", &mut cold_ms, vec!["--cold", "-c", "true"]),
         ("thaw", &mut thaw_ms, vec!["-s", "default", "-c", "true"]),
     ] {
-        for iteration in 1..=20 {
+        for iteration in 1..=iterations {
             let start = Instant::now();
             let status = Command::new(&executable)
                 .args(&args)
@@ -270,9 +298,12 @@ fn bench() -> Result<(), Box<dyn std::error::Error>> {
 fn print_benchmark(label: &str, values: &mut [f64]) {
     values.sort_by(f64::total_cmp);
     println!(
-        "{label}: median {:.1} ms, p95 {:.1} ms (n={})",
+        "{label}: median {:.1} ms, p95 {:.1} ms, p99 {:.1} ms (min {:.1} ms, max {:.1} ms, n={})",
         median_sorted(values),
-        percentile_95(values),
+        percentile(values, 95),
+        percentile(values, 99),
+        values[0],
+        values[values.len() - 1],
         values.len()
     );
 }
@@ -292,8 +323,8 @@ fn median_sorted(values: &[f64]) -> f64 {
     }
 }
 
-fn percentile_95(values: &[f64]) -> f64 {
-    values[((values.len() * 95).div_ceil(100)).saturating_sub(1)]
+fn percentile(values: &[f64], pct: usize) -> f64 {
+    values[((values.len() * pct).div_ceil(100)).saturating_sub(1)]
 }
 
 fn snapshot_list() -> io::Result<()> {
@@ -303,11 +334,12 @@ fn snapshot_list() -> io::Result<()> {
         println!("No snapshots found under {}", store.snapshots().display());
         return Ok(());
     }
-    println!("NAME\tRAM\tCREATED (UNIX)");
+    println!("NAME\tRAM\tVMM\tCREATED (UNIX)");
     for (name, manifest) in snapshots {
         println!(
-            "{name}\t{} MiB\t{}",
+            "{name}\t{} MiB\t{}\t{}",
             manifest.ram_size / (1024 * 1024),
+            manifest.vmm_version,
             manifest.created_at_unix
         );
     }
@@ -329,11 +361,41 @@ fn snapshot_remove(name: &str) -> io::Result<()> {
 fn snapshot_inspect(name: &str) -> io::Result<()> {
     let store = Store::open()?;
     let dir = store.snapshot(name)?;
-    let (manifest, _) = snapshot::read_snapshot(&dir)?;
+    let gic = cowsh_hv::Gic::parameters()
+        .ok()
+        .map(|p| SnapshotGicCompat::from(&p));
+    let (manifest, _) = snapshot::read_snapshot_with_gic(&dir, gic.as_ref())?;
     println!(
         "{}",
         serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?
     );
+    Ok(())
+}
+
+fn snapshot_verify(name: &str) -> io::Result<()> {
+    let store = Store::open()?;
+    let dir = store.snapshot(name)?;
+    let gic = cowsh_hv::Gic::parameters()
+        .ok()
+        .map(|p| SnapshotGicCompat::from(&p));
+    let manifest = snapshot::verify_snapshot(&dir, gic.as_ref())?;
+    println!("Snapshot `{name}` verified:");
+    println!(
+        "  format: v{} (vmm {}, device layout v{}, GICv{}, {} MiB RAM)",
+        manifest.format_version,
+        manifest.vmm_version,
+        manifest.device_layout_version,
+        manifest.gic_version,
+        manifest.ram_size / (1024 * 1024)
+    );
+    println!("  base.mem SHA-256:   {}", manifest.memory_sha256);
+    println!("  base.state SHA-256: {}", manifest.state_sha256);
+    if let Some(ref k) = manifest.kernel_sha256 {
+        println!("  kernel SHA-256:     {k}");
+    }
+    if let Some(ref i) = manifest.initramfs_sha256 {
+        println!("  initramfs SHA-256:  {i}");
+    }
     Ok(())
 }
 

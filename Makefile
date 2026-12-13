@@ -27,6 +27,12 @@ image: guest-init
 test:
 	cargo test --workspace
 
+test-smoke:
+	cargo test -p cowsh-vmm --test m1_vcpu_smoke
+
+test-e2e:
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
+
 bench: build
 	./scripts/bench.sh
 
