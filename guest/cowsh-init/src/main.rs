@@ -1,50 +1,61 @@
 mod protocol;
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{Ordering, fence};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering, fence};
 
 use protocol::{
     FREEZE_MAGIC, MAILBOX_DOORBELL, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC, MAILBOX_WAKE_OFFSET,
-    WakePacket, encode_exit, write_exit,
+    VS_FRAME_EXIT, VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDERR, VS_FRAME_STDIN,
+    VS_FRAME_STDIN_EOF, VS_FRAME_STDOUT, VS_FRAME_WAKE, VSOCK_CONTROL_PORT, VSOCK_MAGIC,
+    VsockStreamDecoder, WakePacket, encode_exit, read_vsock_frame_blocking, write_exit,
+    write_vsock_frame_fd,
 };
 
 fn main() {
-    let mut control = match OpenOptions::new()
+    let mut control = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/ttyAMA1")
-    {
-        Ok(file) => Some(file),
-        Err(_) => None,
-    };
-    if let Err(error) = run(&mut control) {
+        .ok();
+    let mut vsock_conn: Option<OwnedFd> = None;
+    if let Err(error) = run(&mut control, &mut vsock_conn) {
         let msg = format!("cowsh-init: {error}\n");
-        if let Ok(mut con) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-            let _ = con.write_all(msg.as_bytes());
+        if let Some(ref conn) = vsock_conn {
+            let _ = write_vsock_frame_fd(conn.as_raw_fd(), VS_FRAME_STDERR, msg.as_bytes());
+            let _ = write_vsock_frame_fd(conn.as_raw_fd(), VS_FRAME_EXIT, &1i32.to_le_bytes());
             unsafe {
-                let _ = libc::tcdrain(con.as_raw_fd());
+                let _ = libc::shutdown(conn.as_raw_fd(), libc::SHUT_WR);
             }
+            drain_vsock_until_eof(conn.as_raw_fd());
         } else {
-            eprint!("{msg}");
-        }
-        if let Some(ctl) = &mut control {
-            let _ = write_exit(ctl, 1);
-            unsafe {
-                let _ = libc::tcdrain(ctl.as_raw_fd());
+            if let Ok(mut con) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
+                let _ = con.write_all(msg.as_bytes());
+                unsafe {
+                    let _ = libc::tcdrain(con.as_raw_fd());
+                }
+            } else {
+                eprint!("{msg}");
+            }
+            if let Some(ctl) = &mut control {
+                let _ = write_exit(ctl, 1);
+                unsafe {
+                    let _ = libc::tcdrain(ctl.as_raw_fd());
+                }
             }
         }
         poweroff();
     }
 }
 
-fn run(control_slot: &mut Option<fs::File>) -> io::Result<()> {
+fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) -> io::Result<()> {
     mount_pseudo_filesystems()?;
     install_busybox_applets()?;
 
@@ -70,7 +81,11 @@ fn run(control_slot: &mut Option<fs::File>) -> io::Result<()> {
     // stdin on `-c` thaws never races with ECHO/ONLCR and `-c` runs avoid extra syscalls.
     let _ = configure_console_tty_fd(console.as_raw_fd(), 1, 0, 0);
     set_default_hostname();
+    let vsock_listener = open_vsock_listener();
 
+    if vsock_listener.is_some() {
+        control.write_all(VSOCK_MAGIC)?;
+    }
     if let Some(ref mb) = mailbox {
         let mut msg = [0u8; 16];
         msg[..8].copy_from_slice(MAILBOX_MAGIC);
@@ -79,6 +94,31 @@ fn run(control_slot: &mut Option<fs::File>) -> io::Result<()> {
     }
     control.write_all(FREEZE_MAGIC)?;
     control.flush()?;
+
+    if let Some(listener) = vsock_listener {
+        let conn = accept_vsock(listener.as_raw_fd())?;
+        drop(listener);
+        *vsock_slot = Some(conn);
+        let conn_fd = vsock_slot.as_ref().unwrap().as_raw_fd();
+        let (kind, payload) = read_vsock_frame_blocking(conn_fd)?;
+        if kind != VS_FRAME_WAKE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected VS_FRAME_WAKE (1), got frame kind {kind}"),
+            ));
+        }
+        let wake = WakePacket::decode_slice(&payload)?;
+        reseed_kernel_rng(&urandom, &wake.entropy)?;
+        set_clock(wake.unix_sec, wake.unix_nsec)?;
+        drop(console);
+        let exit_code = run_payload_vsock(&wake, conn_fd)?;
+        write_vsock_frame_fd(conn_fd, VS_FRAME_EXIT, &exit_code.to_le_bytes())?;
+        unsafe {
+            let _ = libc::shutdown(conn_fd, libc::SHUT_WR);
+        }
+        drain_vsock_until_eof(conn_fd);
+        poweroff();
+    }
 
     let mut doorbell = [0u8; 1];
     control.read_exact(&mut doorbell)?;
@@ -366,21 +406,7 @@ fn configure_console_tty_fd(fd: libc::c_int, mode: u8, rows: u16, cols: u16) -> 
     Ok(())
 }
 
-fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
-    let stdin = console.try_clone()?;
-    let stdout = console.try_clone()?;
-    let stderr = console.try_clone()?;
-
-    let mut command = Command::new("/bin/sh");
-    if wake.mode == 0 {
-        command.arg("-i");
-    } else {
-        command.arg("-c").arg(&wake.command);
-    }
-    command
-        .stdin(Stdio::from(stdin))
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
+fn apply_command_env(command: &mut Command, wake: &WakePacket) {
     command.env_clear();
     command.env("PATH", "/bin:/sbin:/usr/bin:/usr/sbin");
     command.env("HOME", "/root");
@@ -396,6 +422,30 @@ fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
             command.env(key, value);
         }
     }
+}
+
+fn exit_status_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
+    let stdin = console.try_clone()?;
+    let stdout = console.try_clone()?;
+    let stderr = console.try_clone()?;
+
+    let mut command = Command::new("/bin/sh");
+    if wake.mode == 0 {
+        command.arg("-i");
+    } else {
+        command.arg("-c").arg(&wake.command);
+    }
+    command
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    apply_command_env(&mut command, wake);
 
     let interactive = wake.mode == 0;
     unsafe {
@@ -409,10 +459,505 @@ fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
             Ok(())
         });
     }
-    let status = command.status()?;
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    Ok(exit_status_code(command.status()?))
+}
+
+static SIGCHLD_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn sigchld_handler(_: libc::c_int) {
+    let fd = SIGCHLD_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = [1u8];
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+}
+
+struct SigchldWatcher {
+    rd: OwnedFd,
+    _wr: OwnedFd,
+}
+
+impl SigchldWatcher {
+    fn install() -> io::Result<Self> {
+        let (rd, wr) = make_pipe_cloexec(true, true)?;
+        SIGCHLD_PIPE_WR.store(wr.as_raw_fd(), Ordering::SeqCst);
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = sigchld_handler as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        if unsafe { libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()) } != 0 {
+            SIGCHLD_PIPE_WR.store(-1, Ordering::SeqCst);
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { rd, _wr: wr })
+    }
+}
+
+impl Drop for SigchldWatcher {
+    fn drop(&mut self) {
+        SIGCHLD_PIPE_WR.store(-1, Ordering::SeqCst);
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            let _ = libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+fn open_vsock_listener() -> Option<OwnedFd> {
+    let raw = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_port = VSOCK_CONTROL_PORT;
+    addr.svm_cid = libc::VMADDR_CID_ANY;
+    let bind_rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    };
+    if bind_rc != 0 {
+        return None;
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 4) } != 0 {
+        return None;
+    }
+    Some(fd)
+}
+
+fn accept_vsock(listener_fd: RawFd) -> io::Result<OwnedFd> {
+    loop {
+        let raw = unsafe {
+            libc::accept4(
+                listener_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if raw >= 0 {
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn drain_vsock_until_eof(conn_fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        let rc = unsafe { libc::read(conn_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if rc <= 0 {
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+fn set_nonblock(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn make_pipe_cloexec(read_nonblock: bool, write_nonblock: bool) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    if read_nonblock {
+        set_nonblock(rd.as_raw_fd())?;
+    }
+    if write_nonblock {
+        set_nonblock(wr.as_raw_fd())?;
+    }
+    Ok((rd, wr))
+}
+
+fn set_winsize(fd: RawFd, rows: u16, cols: u16) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = libc::ioctl(fd, libc::TIOCSWINSZ, &ws);
+    }
+}
+
+fn open_pty_pair(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let raw_master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if raw_master < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(raw_master) };
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::unlockpt(master.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slave_name_ptr = unsafe { libc::ptsname(master.as_raw_fd()) };
+    if slave_name_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let raw_slave = unsafe {
+        libc::open(
+            slave_name_ptr,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_slave < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slave = unsafe { OwnedFd::from_raw_fd(raw_slave) };
+    set_nonblock(master.as_raw_fd())?;
+    set_winsize(master.as_raw_fd(), rows, cols);
+    Ok((master, slave))
+}
+
+fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd) -> io::Result<i32> {
+    let sigchld = SigchldWatcher::install()?;
+    let interactive = wake.mode == 0;
+
+    let mut command = Command::new("/bin/sh");
+    if interactive {
+        command.arg("-i");
+    } else {
+        command.arg("-c").arg(&wake.command);
+    }
+    apply_command_env(&mut command, wake);
+
+    if interactive {
+        let (master, slave) = open_pty_pair(wake.rows, wake.cols)?;
+        let s_in = slave.try_clone()?;
+        let s_out = slave.try_clone()?;
+        let s_err = slave;
+        command
+            .stdin(Stdio::from(s_in))
+            .stdout(Stdio::from(s_out))
+            .stderr(Stdio::from(s_err));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        drop(command);
+        let master_fd = master.as_raw_fd();
+        pump_vsock_child(
+            child,
+            conn_fd,
+            sigchld.rd.as_raw_fd(),
+            None,
+            None,
+            None,
+            Some(master),
+            Some(master_fd),
+        )
+    } else {
+        let (stdin_rd, stdin_wr) = make_pipe_cloexec(false, true)?;
+        let (stdout_rd, stdout_wr) = make_pipe_cloexec(true, false)?;
+        let (stderr_rd, stderr_wr) = make_pipe_cloexec(true, false)?;
+        command
+            .stdin(Stdio::from(stdin_rd))
+            .stdout(Stdio::from(stdout_wr))
+            .stderr(Stdio::from(stderr_wr));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        drop(command);
+        pump_vsock_child(
+            child,
+            conn_fd,
+            sigchld.rd.as_raw_fd(),
+            Some(stdin_wr),
+            Some(stdout_rd),
+            Some(stderr_rd),
+            None,
+            None,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_vsock_child(
+    mut child: Child,
+    conn_fd: RawFd,
+    sigchld_rd: RawFd,
+    mut stdin_wr: Option<OwnedFd>,
+    mut stdout_rd: Option<OwnedFd>,
+    mut stderr_rd: Option<OwnedFd>,
+    mut pty_master: Option<OwnedFd>,
+    pty_winsize_fd: Option<RawFd>,
+) -> io::Result<i32> {
+    let child_pid = child.id() as libc::pid_t;
+    let mut decoder = VsockStreamDecoder::new();
+    let mut stdin_buf: VecDeque<u8> = VecDeque::new();
+    let mut stdin_eof = false;
+    let mut conn_eof = false;
+    let mut child_status: Option<ExitStatus> = child.try_wait()?;
+
+    let mut io_buf = [0u8; 32 * 1024];
+    loop {
+        if child_status.is_none() {
+            child_status = child.try_wait()?;
+        }
+        let out_closed = stdout_rd.is_none() && pty_master.is_none();
+        let err_closed = stderr_rd.is_none();
+        if out_closed && err_closed && child_status.is_some() {
+            break;
+        }
+
+        let stdin_raw = stdin_wr
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .or_else(|| pty_master.as_ref().map(AsRawFd::as_raw_fd));
+        let pty_out_raw = pty_master.as_ref().map(AsRawFd::as_raw_fd);
+        let stdout_raw = stdout_rd.as_ref().map(AsRawFd::as_raw_fd);
+        let stderr_raw = stderr_rd.as_ref().map(AsRawFd::as_raw_fd);
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: if conn_eof { -1 } else { conn_fd },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sigchld_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stdout_raw.or(pty_out_raw).unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr_raw.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if !stdin_buf.is_empty() {
+                    stdin_raw.unwrap_or(-1)
+                } else {
+                    -1
+                },
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+        ];
+
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+
+        if pfds[1].revents != 0 {
+            drain_nonblock_pipe(sigchld_rd);
+            if child_status.is_none() {
+                child_status = child.try_wait()?;
+            }
+        }
+
+        if pfds[0].fd >= 0 && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            loop {
+                let n = unsafe {
+                    libc::recv(
+                        conn_fd,
+                        io_buf.as_mut_ptr().cast(),
+                        io_buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    decoder.push(&io_buf[..n as usize]);
+                    while let Some((kind, frame)) = decoder.next_frame()? {
+                        match kind {
+                            VS_FRAME_STDIN => {
+                                if stdin_wr.is_some() || pty_master.is_some() {
+                                    stdin_buf.extend(frame);
+                                }
+                            }
+                            VS_FRAME_STDIN_EOF => {
+                                stdin_eof = true;
+                                if stdin_buf.is_empty() {
+                                    stdin_wr.take();
+                                }
+                            }
+                            VS_FRAME_SIGNAL if frame.len() >= 4 => {
+                                let sig = i32::from_le_bytes(frame[0..4].try_into().unwrap());
+                                if (1..=64).contains(&sig) {
+                                    unsafe {
+                                        let _ = libc::kill(-child_pid, sig);
+                                    }
+                                }
+                            }
+                            VS_FRAME_RESIZE if frame.len() >= 4 => {
+                                if let Some(wfd) = pty_winsize_fd {
+                                    let rows = u16::from_le_bytes([frame[0], frame[1]]);
+                                    let cols = u16::from_le_bytes([frame[2], frame[3]]);
+                                    set_winsize(wfd, rows, cols);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if n == 0 {
+                    conn_eof = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    conn_eof = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(ref s_fd) = stdin_wr
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .or_else(|| pty_master.as_ref().map(AsRawFd::as_raw_fd))
+            && !stdin_buf.is_empty()
+        {
+            match write_nonblock_deque(*s_fd, &mut stdin_buf) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    stdin_buf.clear();
+                    stdin_wr.take();
+                }
+                Err(_) => {
+                    stdin_buf.clear();
+                    stdin_wr.take();
+                }
+            }
+            if stdin_eof && stdin_buf.is_empty() {
+                stdin_wr.take();
+            }
+        } else if stdin_eof && stdin_buf.is_empty() {
+            stdin_wr.take();
+        }
+
+        if let Some(fd) = stdout_raw {
+            if !forward_nonblock_stream(fd, conn_fd, VS_FRAME_STDOUT, &mut io_buf)? {
+                stdout_rd.take();
+            }
+        } else if let Some(fd) = pty_out_raw
+            && !forward_nonblock_stream(fd, conn_fd, VS_FRAME_STDOUT, &mut io_buf)?
+        {
+            pty_master.take();
+        }
+
+        if let Some(fd) = stderr_raw
+            && !forward_nonblock_stream(fd, conn_fd, VS_FRAME_STDERR, &mut io_buf)?
+        {
+            stderr_rd.take();
+        }
+    }
+
+    let status = match child_status {
+        Some(s) => s,
+        None => child.wait()?,
+    };
+    Ok(exit_status_code(status))
+}
+
+fn drain_nonblock_pipe(fd: RawFd) {
+    let mut trash = [0u8; 64];
+    loop {
+        let rc = unsafe { libc::read(fd, trash.as_mut_ptr().cast(), trash.len()) };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
+fn write_nonblock_deque(fd: RawFd, buf: &mut VecDeque<u8>) -> io::Result<()> {
+    while !buf.is_empty() {
+        let slice = buf.as_slices().0;
+        let rc = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
+        if rc > 0 {
+            buf.drain(..rc as usize);
+        } else {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(()),
+                _ => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn forward_nonblock_stream(
+    src_fd: RawFd,
+    conn_fd: RawFd,
+    frame_kind: u8,
+    buf: &mut [u8],
+) -> io::Result<bool> {
+    loop {
+        let rc = unsafe { libc::read(src_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if rc > 0 {
+            write_vsock_frame_fd(conn_fd, frame_kind, &buf[..rc as usize])?;
+        } else if rc == 0 {
+            return Ok(false);
+        } else {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(true),
+                // Linux PTY master returns EIO once all slave fds are closed.
+                _ if err.raw_os_error() == Some(libc::EIO) => return Ok(false),
+                _ => return Err(err),
+            }
+        }
+    }
 }
 
 fn poweroff() -> ! {

@@ -2,12 +2,15 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::devices::pl011::Pl011;
-use crate::protocol::{EXIT_MAGIC, ExitPacket, FREEZE_MAGIC, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC};
+use crate::protocol::{
+    EXIT_MAGIC, ExitPacket, FREEZE_MAGIC, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC, VSOCK_MAGIC,
+};
 
 #[derive(Default)]
 struct ControlEvents {
     buf: Vec<u8>,
     freeze_requested: bool,
+    vsock_ready: bool,
     mailbox_active: bool,
     mailbox_ipa: Option<u64>,
     mailbox_exit_signaled: bool,
@@ -27,15 +30,14 @@ impl Write for ControlSink {
             guard.mailbox_exit_signaled = true;
             guard.buf.clear();
         } else if guard.buf.ends_with(FREEZE_MAGIC) {
-            let prefix_len = MAILBOX_MAGIC.len() + 8;
-            let total_needed = prefix_len + FREEZE_MAGIC.len();
-            if guard.buf.len() >= total_needed {
-                let start = guard.buf.len() - total_needed;
-                if &guard.buf[start..start + MAILBOX_MAGIC.len()] == MAILBOX_MAGIC {
-                    let ipa_bytes: [u8; 8] = guard.buf
-                        [start + MAILBOX_MAGIC.len()..start + prefix_len]
-                        .try_into()
-                        .unwrap();
+            if find_subslice(&guard.buf, VSOCK_MAGIC).is_some() {
+                guard.vsock_ready = true;
+            }
+            if let Some(pos) = find_subslice(&guard.buf, MAILBOX_MAGIC) {
+                let ipa_start = pos + MAILBOX_MAGIC.len();
+                if ipa_start + 8 <= guard.buf.len() {
+                    let ipa_bytes: [u8; 8] =
+                        guard.buf[ipa_start..ipa_start + 8].try_into().unwrap();
                     guard.mailbox_ipa = Some(u64::from_le_bytes(ipa_bytes));
                 }
             }
@@ -94,6 +96,10 @@ impl ControlUart {
         flag
     }
 
+    pub fn vsock_ready(&self) -> bool {
+        self.events.lock().unwrap().vsock_ready
+    }
+
     pub fn mailbox_ipa(&self) -> Option<u64> {
         self.events.lock().unwrap().mailbox_ipa
     }
@@ -147,10 +153,14 @@ mod tests {
         for b in ipa.to_le_bytes() {
             ctl.uart.write(0x000, 4, u64::from(b));
         }
+        for &b in VSOCK_MAGIC {
+            ctl.uart.write(0x000, 4, u64::from(b));
+        }
         for &b in FREEZE_MAGIC {
             ctl.uart.write(0x000, 4, u64::from(b));
         }
         assert!(ctl.take_freeze_requested());
         assert_eq!(ctl.mailbox_ipa(), Some(ipa));
+        assert!(ctl.vsock_ready());
     }
 }

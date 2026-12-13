@@ -582,7 +582,8 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     assert!(batch_text.contains("BATCH_ONE"), "{batch_text}");
     assert!(batch_text.contains("BATCH_TWO"), "{batch_text}");
 
-    // A write in one task's private restored RAM must not appear in the next dispatch.
+    // Wait for replenished workers after the 2-command `--batch` burst, then verify isolation.
+    env.wait_ready(2);
     let first_private_write = env.run_ok(&[
         "pool",
         "exec",
@@ -591,6 +592,7 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
         "echo PRIVATE_TASK_STATE > /tmp/cowsh-pool-isolation; cat /tmp/cowsh-pool-isolation",
     ]);
     assert_eq!(first_private_write.trim(), "PRIVATE_TASK_STATE");
+    env.wait_ready(1);
     let next_private_task = env.run_ok(&[
         "pool",
         "exec",
@@ -834,6 +836,91 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     );
     let post_timeout = env.run_ok(&["-c", "echo ALIVE_AFTER_TIMEOUT"]);
     assert_eq!(post_timeout.trim(), "ALIVE_AFTER_TIMEOUT");
+
+    // 8b. When running an M2 virtio-vsock kernel, verify pooled stderr separation, 8-bit clean
+    // binary stdin (preserving 0x00 and 0x04), and host->guest SIGTERM forwarding.
+    env.wait_ready(2);
+    let has_vsock = env
+        .base_cmd()
+        .args([
+            "pool",
+            "exec",
+            "--no-fallback",
+            "-c",
+            "test -d /sys/bus/virtio/drivers/vmw_vsock_virtio_transport",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_vsock {
+        env.wait_ready(1);
+        let split_out = env
+            .base_cmd()
+            .args([
+                "pool",
+                "exec",
+                "--no-fallback",
+                "-c",
+                "echo P_OUT; echo P_ERR >&2; exit 11",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(split_out.status.code(), Some(11));
+        assert_eq!(&split_out.stdout, b"P_OUT\n");
+        assert_eq!(&split_out.stderr, b"P_ERR\n");
+
+        env.wait_ready(1);
+        let mut payload = Vec::with_capacity(100_000);
+        for i in 0..25_000usize {
+            payload.extend_from_slice(&[0x00, 0x04, 0xff, (i & 0xff) as u8]);
+        }
+        let mut bin_child = env
+            .base_cmd()
+            .args(["pool", "exec", "--no-fallback", "-c", "cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = bin_child.stdin.take().unwrap();
+        let expected = payload.clone();
+        let writer = thread::spawn(move || {
+            stdin.write_all(&payload).unwrap();
+            drop(stdin);
+        });
+        let bin_out = bin_child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(bin_out.status.success());
+        assert!(bin_out.stderr.is_empty());
+        assert_eq!(bin_out.stdout, expected);
+
+        env.wait_ready(1);
+        let mut trap_child = env
+            .base_cmd()
+            .args([
+                "pool",
+                "exec",
+                "--no-fallback",
+                "-c",
+                "trap 'echo POOL_SIG_OK; exit 37' TERM; echo TRAP_READY; sleep 5",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut trap_stdout = BufReader::new(trap_child.stdout.take().unwrap());
+        let mut first_line = String::new();
+        trap_stdout.read_line(&mut first_line).unwrap();
+        assert_eq!(first_line.trim(), "TRAP_READY");
+        assert_eq!(
+            unsafe { libc::kill(trap_child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let mut rest = String::new();
+        trap_stdout.read_to_string(&mut rest).unwrap();
+        let trap_status = trap_child.wait().unwrap();
+        assert_eq!(trap_status.code(), Some(37));
+        assert_eq!(rest.trim(), "POOL_SIG_OK");
+    }
 
     // 9. `freeze --force` reload while a pooled command is actively busy.
     env.wait_ready(2);

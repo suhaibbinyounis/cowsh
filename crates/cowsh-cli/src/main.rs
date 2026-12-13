@@ -272,6 +272,15 @@ fn run_guest(
     } else {
         None
     };
+    let tty_fd = if io::stdin().is_terminal() {
+        libc::STDIN_FILENO
+    } else {
+        libc::STDOUT_FILENO
+    };
+    let sig_forwarder = tty::GuestSignalForwarder::new(
+        interactive && (io::stdin().is_terminal() || io::stdout().is_terminal()),
+        tty_fd,
+    )?;
     let (rows, cols) = {
         let (r, c) = tty::terminal_size(libc::STDIN_FILENO);
         if (r, c) != (24, 80) || io::stdin().is_terminal() {
@@ -295,9 +304,12 @@ fn run_guest(
         let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
         let io_cfg = RunIo {
             stdout: Box::new(io::stdout()),
+            stderr: Box::new(io::stderr()),
             enable_stdin: true,
             stdin_fd: None,
             cancel_fds: Vec::new(),
+            signal_fd: Some(sig_forwarder.signal_fd()),
+            resize_fd: sig_forwarder.resize_fd(),
             timeout,
             trace_startup: trace_start,
         };
@@ -322,7 +334,10 @@ fn run_guest(
                 &env,
                 libc::STDIN_FILENO,
                 libc::STDOUT_FILENO,
+                libc::STDERR_FILENO,
                 true,
+                Some(sig_forwarder.signal_fd()),
+                sig_forwarder.resize_fd(),
                 timeout,
                 trace_start.is_some(),
             ) {
@@ -353,15 +368,19 @@ fn run_guest(
             let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
             let io_cfg = RunIo {
                 stdout: Box::new(io::stdout()),
+                stderr: Box::new(io::stderr()),
                 enable_stdin: true,
                 stdin_fd: None,
                 cancel_fds: Vec::new(),
+                signal_fd: Some(sig_forwarder.signal_fd()),
+                resize_fd: sig_forwarder.resize_fd(),
                 timeout,
                 trace_startup: trace_start,
             };
             cowsh_vmm::thaw_and_run_with_io(&dir, wake, io_cfg)
         }
     };
+    drop(sig_forwarder);
     if let Some(guard) = &mut raw_guard {
         guard.restore()?;
     }
@@ -529,6 +548,7 @@ fn pool_exec(
         let timeout = timeout_secs.map(Duration::from_secs_f64);
         let env = cowsh_vmm::collect_safe_env();
         let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
+        let sig_forwarder = tty::GuestSignalForwarder::new(false, libc::STDIN_FILENO)?;
         if let Some(outcome) = pool::try_exec(
             &store,
             snapshot,
@@ -539,7 +559,10 @@ fn pool_exec(
             &env,
             libc::STDIN_FILENO,
             libc::STDOUT_FILENO,
+            libc::STDERR_FILENO,
             true,
+            Some(sig_forwarder.signal_fd()),
+            None,
             timeout,
             trace_enabled,
         )? {
@@ -597,6 +620,7 @@ fn pool_exec(
                 &env,
                 None,
                 libc::STDOUT_FILENO,
+                libc::STDERR_FILENO,
                 false,
                 timeout,
                 trace_enabled,
@@ -627,9 +651,12 @@ fn pool_exec(
                         wake,
                         RunIo {
                             stdout: Box::new(io::stdout()),
+                            stderr: Box::new(io::stderr()),
                             enable_stdin: false,
                             stdin_fd: None,
                             cancel_fds: Vec::new(),
+                            signal_fd: None,
+                            resize_fd: None,
                             timeout,
                             trace_startup: trace_enabled.then_some(cmd_start),
                         },
@@ -643,9 +670,12 @@ fn pool_exec(
                 wake,
                 RunIo {
                     stdout: Box::new(io::stdout()),
+                    stderr: Box::new(io::stderr()),
                     enable_stdin: false,
                     stdin_fd: None,
                     cancel_fds: Vec::new(),
+                    signal_fd: None,
+                    resize_fd: None,
                     timeout,
                     trace_startup: trace_enabled.then_some(cmd_start),
                 },
@@ -862,9 +892,12 @@ fn bench(
                     let wake = make_wake_packet(WakeMode::Exec, "true".to_owned(), 24, 80)?;
                     let io_cfg = RunIo {
                         stdout: Box::new(io::sink()),
+                        stderr: Box::new(io::sink()),
                         enable_stdin: false,
                         stdin_fd: None,
                         cancel_fds: Vec::new(),
+                        signal_fd: None,
+                        resize_fd: None,
                         timeout: None,
                         trace_startup: None,
                     };

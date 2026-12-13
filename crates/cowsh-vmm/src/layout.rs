@@ -19,11 +19,20 @@ pub const UART1_SIZE: u64 = 0x4000;
 pub const UART1_SPI: u32 = 2;
 pub const UART1_INTID: u32 = 32 + UART1_SPI; // 34
 
-/// VirtIO-MMIO slots reserved for Milestone 002+.
+/// VirtIO-MMIO slots for Milestone 002+.
 pub const VIRTIO_MMIO_BASE: u64 = 0x0A00_0000;
 pub const VIRTIO_MMIO_SLOT_SIZE: u64 = 0x4000;
 pub const VIRTIO_MMIO_SLOTS: usize = 8;
 pub const VIRTIO_MMIO_SPI_BASE: u32 = 16;
+
+/// VirtIO-vsock device in MMIO slot 0 (SPI 16, INTID 48).
+pub const VIRTIO_VSOCK_BASE: u64 = VIRTIO_MMIO_BASE;
+pub const VIRTIO_VSOCK_SIZE: u64 = VIRTIO_MMIO_SLOT_SIZE;
+pub const VIRTIO_VSOCK_SPI: u32 = VIRTIO_MMIO_SPI_BASE;
+pub const VIRTIO_VSOCK_INTID: u32 = 32 + VIRTIO_VSOCK_SPI; // 48
+pub const VIRTIO_VSOCK_HOST_CID: u64 = 2;
+pub const VIRTIO_VSOCK_GUEST_CID: u64 = 3;
+pub const VSOCK_CONTROL_PORT: u32 = 1024;
 
 /// Guest RAM base IPA and default size (128 MB).
 pub const RAM_BASE: u64 = 0x4000_0000;

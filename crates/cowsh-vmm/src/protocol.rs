@@ -1,6 +1,7 @@
 use std::io;
 
 pub const FREEZE_MAGIC: &[u8; 8] = b"COWSHFRZ";
+pub const VSOCK_MAGIC: &[u8; 8] = b"COWSHVS1";
 pub const MAILBOX_MAGIC: &[u8; 8] = b"COWSHMB1";
 pub const MAILBOX_DOORBELL: u8 = b'M';
 pub const MAILBOX_EXIT_DOORBELL: u8 = b'E';
@@ -9,6 +10,80 @@ pub const MAILBOX_PAGE_SIZE: usize = 4096;
 pub const MAILBOX_MAX_WAKE_BYTES: usize = MAILBOX_PAGE_SIZE - MAILBOX_WAKE_OFFSET;
 pub const WAKE_MAGIC: &[u8; 8] = b"COWSHWK1";
 pub const EXIT_MAGIC: &[u8; 8] = b"COWSHEX1";
+
+pub const VS_FRAME_HDR_SIZE: usize = 5;
+pub const VS_FRAME_MAX_PAYLOAD: usize = 4 * 1024 * 1024;
+pub const VS_FRAME_WAKE: u8 = 1;
+pub const VS_FRAME_STDIN: u8 = 2;
+pub const VS_FRAME_STDIN_EOF: u8 = 3;
+pub const VS_FRAME_SIGNAL: u8 = 4;
+pub const VS_FRAME_RESIZE: u8 = 5;
+pub const VS_FRAME_STDOUT: u8 = 6;
+pub const VS_FRAME_STDERR: u8 = 7;
+pub const VS_FRAME_EXIT: u8 = 8;
+
+pub fn encode_vsock_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VS_FRAME_HDR_SIZE + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[derive(Default)]
+pub struct VsockStreamDecoder {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl VsockStreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            if self.offset == self.buf.len() {
+                self.buf.clear();
+                self.offset = 0;
+            }
+            self.buf.extend_from_slice(data);
+        }
+    }
+
+    pub fn next_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let avail = self.buf.len().saturating_sub(self.offset);
+        if avail < VS_FRAME_HDR_SIZE {
+            return Ok(None);
+        }
+        let kind = self.buf[self.offset];
+        let payload_len = u32::from_le_bytes(
+            self.buf[self.offset + 1..self.offset + VS_FRAME_HDR_SIZE]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if payload_len > VS_FRAME_MAX_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vsock frame length {payload_len} exceeds limit"),
+            ));
+        }
+        let total = VS_FRAME_HDR_SIZE + payload_len;
+        if avail < total {
+            return Ok(None);
+        }
+        let payload = self.buf[self.offset + VS_FRAME_HDR_SIZE..self.offset + total].to_vec();
+        self.offset += total;
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        Ok(Some((kind, payload)))
+    }
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,5 +368,30 @@ mod tests {
         let pkt = ExitPacket { exit_code: 42 };
         let bytes = pkt.encode();
         assert_eq!(ExitPacket::decode(&bytes).unwrap(), pkt);
+    }
+
+    #[test]
+    fn vsock_stream_decoder_handles_coalesced_and_split_frames() {
+        let mut enc = encode_vsock_frame(VS_FRAME_STDOUT, b"hello ");
+        enc.extend_from_slice(&encode_vsock_frame(VS_FRAME_STDERR, b"warn\n"));
+        enc.extend_from_slice(&encode_vsock_frame(VS_FRAME_EXIT, &7i32.to_le_bytes()));
+
+        let mut dec = VsockStreamDecoder::new();
+        for chunk in enc.chunks(3) {
+            dec.push(chunk);
+        }
+        assert_eq!(
+            dec.next_frame().unwrap(),
+            Some((VS_FRAME_STDOUT, b"hello ".to_vec()))
+        );
+        assert_eq!(
+            dec.next_frame().unwrap(),
+            Some((VS_FRAME_STDERR, b"warn\n".to_vec()))
+        );
+        assert_eq!(
+            dec.next_frame().unwrap(),
+            Some((VS_FRAME_EXIT, 7i32.to_le_bytes().to_vec()))
+        );
+        assert_eq!(dec.next_frame().unwrap(), None);
     }
 }

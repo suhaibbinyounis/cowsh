@@ -77,7 +77,8 @@ pub fn handle_exit(
     vcpu: &Vcpu,
     gic: &Gic,
     devices: &mut DeviceBus,
-    mailbox: Option<(&GuestMemory, u64)>,
+    memory: &mut GuestMemory,
+    mailbox_ipa: Option<u64>,
     vtimer_pending_eoi: &mut bool,
 ) -> io::Result<Option<RunExit>> {
     if *vtimer_pending_eoi {
@@ -96,8 +97,13 @@ pub fn handle_exit(
                     let access = MmioAccess::decode(syndrome, physical_address)?;
                     emulate_mmio(access, vcpu, devices)?;
                     advance_pc(vcpu, "MMIO")?;
+                    devices.process_virtio(memory)?;
                     if devices.uart1.take_freeze_requested() {
                         return Ok(Some(RunExit::Freeze));
+                    }
+                    if let Some(code) = devices.vsock.exit_code() {
+                        devices.vsock.flush_outputs();
+                        return Ok(Some(RunExit::Shutdown(code)));
                     }
                     if devices.uart1.exit_signaled() {
                         devices.uart0.set_muted(true);
@@ -160,11 +166,14 @@ pub fn handle_exit(
                             vcpu.set_reg(Reg::X0, result).map_err(io::Error::other)?;
                         }
                         PSCI_SYSTEM_OFF => {
+                            devices.process_virtio(memory)?;
+                            devices.vsock.flush_outputs();
                             let code = devices
-                                .uart1
+                                .vsock
                                 .exit_code()
+                                .or_else(|| devices.uart1.exit_code())
                                 .or_else(|| {
-                                    mailbox.and_then(|(mem, ipa)| read_mailbox_exit(mem, ipa))
+                                    mailbox_ipa.and_then(|ipa| read_mailbox_exit(memory, ipa))
                                 })
                                 .ok_or_else(|| {
                                     io::Error::new(
@@ -292,7 +301,13 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
         .contains(&access.address)
         && (crate::layout::UART1_BASE..crate::layout::UART1_BASE + crate::layout::UART1_SIZE)
             .contains(&end_addr);
-    if !in_uart0 && !in_uart1 {
+    let in_vsock = (crate::layout::VIRTIO_VSOCK_BASE
+        ..crate::layout::VIRTIO_VSOCK_BASE + crate::layout::VIRTIO_VSOCK_SIZE)
+        .contains(&access.address)
+        && (crate::layout::VIRTIO_VSOCK_BASE
+            ..crate::layout::VIRTIO_VSOCK_BASE + crate::layout::VIRTIO_VSOCK_SIZE)
+            .contains(&end_addr);
+    if !in_uart0 && !in_uart1 && !in_vsock {
         let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

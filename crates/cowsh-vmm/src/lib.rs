@@ -19,17 +19,21 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cowsh_fdt::machine::{MachineFdtConfig, build_machine_fdt};
+use cowsh_fdt::machine::{MachineFdtConfig, VirtioMmioSlot, build_machine_fdt};
 use cowsh_hv::{Gic, MemoryFlags, Reg, Vcpu, VcpuExit, Vm, VmConfig, gic_icc_reg, sys_reg};
 
 use crate::devices::DeviceBus;
 use crate::exit::{RunExit, handle_exit};
-use crate::layout::{GICD_BASE, GICR_BASE, RAM_BASE};
+use crate::layout::{
+    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI,
+    VSOCK_CONTROL_PORT,
+};
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
 use crate::protocol::{
     ExitPacket, MAILBOX_DOORBELL, MAILBOX_MAX_WAKE_BYTES, MAILBOX_PAGE_SIZE, MAILBOX_WAKE_OFFSET,
-    WakeMode, WakePacket,
+    VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDIN, VS_FRAME_STDIN_EOF, VS_FRAME_WAKE, WakeMode,
+    WakePacket,
 };
 use crate::sha256::sha256_hex;
 use crate::snapshot::{
@@ -76,9 +80,12 @@ pub fn ticks_to_ms(ticks: u64) -> f64 {
 
 pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
+    pub stderr: Box<dyn Write + Send>,
     pub enable_stdin: bool,
     pub stdin_fd: Option<RawFd>,
     pub cancel_fds: Vec<RawFd>,
+    pub signal_fd: Option<RawFd>,
+    pub resize_fd: Option<RawFd>,
     pub timeout: Option<Duration>,
     pub trace_startup: Option<Instant>,
 }
@@ -87,13 +94,23 @@ impl Default for RunIo {
     fn default() -> Self {
         Self {
             stdout: Box::new(io::stdout()),
+            stderr: Box::new(io::stderr()),
             enable_stdin: true,
             stdin_fd: None,
             cancel_fds: Vec::new(),
+            signal_fd: None,
+            resize_fd: None,
             timeout: None,
             trace_startup: None,
         }
     }
+}
+
+enum GuestEvent {
+    Stdin(Vec<u8>),
+    StdinEof,
+    Signal(i32),
+    Resize { rows: u16, cols: u16 },
 }
 
 #[derive(Default)]
@@ -216,15 +233,26 @@ impl Machine {
     fn new(
         memory: GuestMemory,
         params: cowsh_hv::GicParams,
-        stdout: Box<dyn Write + Send>,
+        uart_stdout: Box<dyn Write + Send>,
+        vsock_stdout: Box<dyn Write + Send>,
+        vsock_stderr: Box<dyn Write + Send>,
     ) -> io::Result<Self> {
-        Self::new_traced(memory, params, stdout, None)
+        Self::new_traced(
+            memory,
+            params,
+            uart_stdout,
+            vsock_stdout,
+            vsock_stderr,
+            None,
+        )
     }
 
     fn new_traced(
         memory: GuestMemory,
         params: cowsh_hv::GicParams,
-        stdout: Box<dyn Write + Send>,
+        uart_stdout: Box<dyn Write + Send>,
+        vsock_stdout: Box<dyn Write + Send>,
+        vsock_stderr: Box<dyn Write + Send>,
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<Self> {
         let t_vm = trace.as_ref().map(|_| Instant::now());
@@ -263,7 +291,7 @@ impl Machine {
         }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= crate::layout::UART1_INTID
+            || spi_end <= crate::layout::VIRTIO_VSOCK_INTID
             || params.vtimer_intid == 0
         {
             return Err(io::Error::new(
@@ -274,7 +302,7 @@ impl Machine {
         Ok(Self {
             vcpu,
             gic,
-            devices: DeviceBus::new(stdout),
+            devices: DeviceBus::new(uart_stdout, vsock_stdout, vsock_stderr),
             mailbox_ipa: None,
             _vm: vm,
             memory,
@@ -367,14 +395,58 @@ impl Machine {
         self.vcpu
             .set_vtimer_mask(state.vtimer_masked)
             .map_err(io::Error::other)?;
-        self.devices.restore_uart_state(state.uart0, state.uart1);
+        self.devices
+            .restore_state(state.uart0, state.uart1, state.vsock.as_ref());
         self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
     }
 
+    fn drain_guest_events(&mut self, rx: Option<&Receiver<GuestEvent>>, vsock_active: bool) {
+        let Some(receiver) = rx else {
+            return;
+        };
+        if vsock_active {
+            while self.devices.vsock.outbound_len() < 256 * 1024
+                && let Ok(ev) = receiver.try_recv()
+            {
+                match ev {
+                    GuestEvent::Stdin(bytes) => {
+                        self.devices.vsock.send_frame(VS_FRAME_STDIN, &bytes);
+                    }
+                    GuestEvent::StdinEof => {
+                        self.devices.vsock.send_frame(VS_FRAME_STDIN_EOF, &[]);
+                    }
+                    GuestEvent::Signal(sig) => {
+                        self.devices
+                            .vsock
+                            .send_frame(VS_FRAME_SIGNAL, &sig.to_le_bytes());
+                    }
+                    GuestEvent::Resize { rows, cols } => {
+                        let mut buf = [0u8; 4];
+                        buf[0..2].copy_from_slice(&rows.to_le_bytes());
+                        buf[2..4].copy_from_slice(&cols.to_le_bytes());
+                        self.devices.vsock.send_frame(VS_FRAME_RESIZE, &buf);
+                    }
+                }
+            }
+        } else {
+            while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
+                && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
+                && let Ok(ev) = receiver.try_recv()
+            {
+                match ev {
+                    GuestEvent::Stdin(bytes) => self.devices.uart0.push_rx(&bytes),
+                    GuestEvent::StdinEof => self.devices.uart0.push_rx(&[0x04, 0x04]),
+                    GuestEvent::Signal(_) | GuestEvent::Resize { .. } => {}
+                }
+            }
+        }
+    }
+
     fn run(
         &mut self,
-        input: Option<&Receiver<Vec<u8>>>,
+        input: Option<&Receiver<GuestEvent>>,
+        vsock_active: bool,
         deadline: Option<Instant>,
         canceled: Option<&AtomicBool>,
         mut trace: Option<&mut StartupTrace>,
@@ -386,6 +458,7 @@ impl Machine {
                 && Instant::now() >= dl
             {
                 self.devices.uart0.flush_tx();
+                self.devices.vsock.flush_outputs();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "guest execution exceeded configured timeout",
@@ -393,19 +466,14 @@ impl Machine {
             }
             if canceled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.devices.uart0.flush_tx();
+                self.devices.vsock.flush_outputs();
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "guest execution canceled after its client or coordinator disconnected",
                 ));
             }
-            if let Some(receiver) = input {
-                while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
-                    && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
-                    && let Ok(bytes) = receiver.try_recv()
-                {
-                    self.devices.uart0.push_rx(&bytes);
-                }
-            }
+            self.drain_guest_events(input, vsock_active);
+            self.devices.process_virtio(&mut self.memory)?;
             self.devices
                 .sync_irqs(&self.gic)
                 .map_err(io::Error::other)?;
@@ -425,16 +493,17 @@ impl Machine {
                     VcpuExit::Unknown(_) => {}
                 }
             }
-            let mailbox = self.mailbox_ipa.map(|ipa| (&self.memory, ipa));
             if let Some(outcome) = handle_exit(
                 exit,
                 &self.vcpu,
                 &self.gic,
                 &mut self.devices,
-                mailbox,
+                &mut self.memory,
+                self.mailbox_ipa,
                 &mut vtimer_pending_eoi,
             )? {
                 self.devices.uart0.flush_tx();
+                self.devices.vsock.flush_outputs();
                 if let Some(ref mut tr) = trace
                     && let Some(t) = t_run
                 {
@@ -444,20 +513,14 @@ impl Machine {
             }
             if let Some(ref mut tr) = trace
                 && tr.time_to_exit_pkt_ms.is_none()
-                && self.devices.uart1.exit_signaled()
+                && (self.devices.uart1.exit_signaled() || self.devices.vsock.exit_code().is_some())
                 && let Some(t) = t_run
             {
                 tr.time_to_exit_pkt_ms = Some(elapsed_ms(t));
             }
-            if exit == VcpuExit::Canceled
-                && let Some(receiver) = input
-            {
-                while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
-                    && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
-                    && let Ok(bytes) = receiver.try_recv()
-                {
-                    self.devices.uart0.push_rx(&bytes);
-                }
+            if exit == VcpuExit::Canceled {
+                self.drain_guest_events(input, vsock_active);
+                self.devices.process_virtio(&mut self.memory)?;
             }
             self.devices
                 .sync_irqs(&self.gic)
@@ -555,8 +618,15 @@ pub fn boot_and_freeze_with_options(
     let kernel_sha256 = Some(sha256_hex(kernel_image));
     let initramfs_sha256 = initrd.map(sha256_hex);
 
-    let (mut machine, loaded) =
-        boot_machine_with_params(kernel_image, initrd, ram_size, params, options.stdout)?;
+    let (mut machine, loaded) = boot_machine_with_params(
+        kernel_image,
+        initrd,
+        ram_size,
+        params,
+        options.stdout,
+        Box::new(io::sink()),
+        Box::new(io::sink()),
+    )?;
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -566,13 +636,18 @@ pub fn boot_and_freeze_with_options(
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None, None, None, None)? {
+    match machine.run(None, false, None, None, None)? {
         RunExit::Freeze => {
             machine.devices.uart0.set_muted(false);
             let vcpu =
                 VcpuSnapshot::capture(&machine.vcpu, &machine.gic).map_err(io::Error::other)?;
             let mailbox_ipa =
                 validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
+            let vsock = machine
+                .devices
+                .uart1
+                .vsock_ready()
+                .then(|| machine.devices.vsock.snapshot());
             let state = SnapshotState::capture(
                 machine.memory.size(),
                 host_ticks(),
@@ -583,6 +658,7 @@ pub fn boot_and_freeze_with_options(
                 machine.gic.save_state().map_err(io::Error::other)?,
                 machine.devices.uart0.snapshot(),
                 machine.devices.uart1.uart.snapshot(),
+                vsock,
             );
             let meta = FreezeMetadata {
                 gic: gic_compat,
@@ -623,7 +699,14 @@ pub fn cold_boot_and_run_with_io(
     io_cfg: RunIo,
 ) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
-    let (mut machine, loaded) = boot_machine(kernel_image, initrd, ram_size, io_cfg.stdout)?;
+    let (mut machine, loaded) = boot_machine(
+        kernel_image,
+        initrd,
+        ram_size,
+        io_cfg.stdout,
+        Box::new(io::sink()),
+        io_cfg.stderr,
+    )?;
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -635,11 +718,15 @@ pub fn cold_boot_and_run_with_io(
         .map_err(io::Error::other)?;
     {
         let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
-        match machine.run(None, deadline, None, None)? {
+        match machine.run(None, false, deadline, None, None)? {
             RunExit::Freeze => {
                 machine.devices.uart0.set_muted(false);
                 machine.mailbox_ipa =
                     validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
+                if machine.devices.uart1.vsock_ready() {
+                    let stdout_sink = machine.devices.uart0.replace_sink(Box::new(io::sink()));
+                    machine.devices.vsock.set_stdout(stdout_sink);
+                }
             }
             RunExit::Shutdown(code) => {
                 return Err(io::Error::new(
@@ -655,7 +742,11 @@ pub fn cold_boot_and_run_with_io(
             }
         }
     }
-    inject_wake_packet(&mut machine, &wake)?;
+    let vsock_active = machine.devices.uart1.vsock_ready();
+    inject_wake_packet(&mut machine, &wake, vsock_active)?;
+    if vsock_active {
+        machine.devices.process_virtio(&mut machine.memory)?;
+    }
     machine
         .devices
         .force_sync_irqs(&machine.gic)
@@ -663,9 +754,12 @@ pub fn cold_boot_and_run_with_io(
 
     run_machine_session(
         &mut machine,
+        vsock_active,
         io_cfg.enable_stdin,
         io_cfg.stdin_fd,
         io_cfg.cancel_fds,
+        io_cfg.signal_fd,
+        io_cfg.resize_fd,
         deadline,
         None,
     )
@@ -675,10 +769,20 @@ fn boot_machine(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
-    stdout: Box<dyn Write + Send>,
+    uart_stdout: Box<dyn Write + Send>,
+    vsock_stdout: Box<dyn Write + Send>,
+    vsock_stderr: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
     let params = Gic::parameters().map_err(io::Error::other)?;
-    boot_machine_with_params(kernel_image, initrd, ram_size, params, stdout)
+    boot_machine_with_params(
+        kernel_image,
+        initrd,
+        ram_size,
+        params,
+        uart_stdout,
+        vsock_stdout,
+        vsock_stderr,
+    )
 }
 
 fn boot_machine_with_params(
@@ -686,7 +790,9 @@ fn boot_machine_with_params(
     initrd: Option<&[u8]>,
     ram_size: usize,
     params: cowsh_hv::GicParams,
-    stdout: Box<dyn Write + Send>,
+    uart_stdout: Box<dyn Write + Send>,
+    vsock_stdout: Box<dyn Write + Send>,
+    vsock_stderr: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
     let mut memory = GuestMemory::allocate_anonymous(RAM_BASE, ram_size)?;
     let bootargs = std::env::var("COWSH_BOOTARGS").unwrap_or_else(|_| DEFAULT_BOOTARGS.to_owned());
@@ -708,13 +814,18 @@ fn boot_machine_with_params(
                 uart0_spi: crate::layout::UART0_SPI,
                 uart1_base: crate::layout::UART1_BASE,
                 uart1_spi: crate::layout::UART1_SPI,
+                virtio_mmio: &[VirtioMmioSlot {
+                    base: VIRTIO_VSOCK_BASE,
+                    size: VIRTIO_VSOCK_SIZE,
+                    spi: VIRTIO_VSOCK_SPI,
+                }],
                 initrd_start,
                 initrd_end,
                 bootargs: &bootargs,
             })
         },
     )?;
-    let machine = Machine::new(memory, params, stdout)?;
+    let machine = Machine::new(memory, params, uart_stdout, vsock_stdout, vsock_stderr)?;
     Ok((machine, loaded))
 }
 
@@ -728,6 +839,7 @@ pub struct PrewarmedVm {
     manifest: SnapshotManifest,
     saved_vtimer_offset: u64,
     host_freeze_tick: u64,
+    vsock_active: bool,
     trace: Option<StartupTrace>,
 }
 
@@ -774,8 +886,14 @@ impl PrewarmedVm {
             (opened.manifest, opened.state, memory)
         };
 
-        let mut machine =
-            Machine::new_traced(memory, params, Box::new(io::sink()), trace.as_mut())?;
+        let mut machine = Machine::new_traced(
+            memory,
+            params,
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+            trace.as_mut(),
+        )?;
         machine.restore_state(&state, trace.as_mut())?;
 
         Ok(Self {
@@ -783,12 +901,17 @@ impl PrewarmedVm {
             manifest,
             saved_vtimer_offset: state.vtimer_offset,
             host_freeze_tick: state.host_freeze_tick,
+            vsock_active: state.vsock.is_some(),
             trace,
         })
     }
 
     pub fn manifest(&self) -> &SnapshotManifest {
         &self.manifest
+    }
+
+    pub fn vsock_active(&self) -> bool {
+        self.vsock_active
     }
 
     /// Re-synchronizes virtual timer drift relative to dispatch time, injects `wake`,
@@ -808,7 +931,14 @@ impl PrewarmedVm {
                 ..StartupTrace::default()
             });
         }
-        self.machine.devices.uart0.set_sink(io_cfg.stdout);
+        if self.vsock_active {
+            self.machine
+                .devices
+                .vsock
+                .set_sinks(io_cfg.stdout, io_cfg.stderr);
+        } else {
+            self.machine.devices.uart0.set_sink(io_cfg.stdout);
+        }
 
         let t_wake = self.trace.as_ref().map(|_| Instant::now());
         // Always recompute vtimer offset at dispatch time rather than prepare time so an idle
@@ -818,7 +948,12 @@ impl PrewarmedVm {
             .vcpu
             .set_vtimer_offset(self.saved_vtimer_offset.saturating_add(delta))
             .map_err(io::Error::other)?;
-        inject_wake_packet(&mut self.machine, &wake)?;
+        inject_wake_packet(&mut self.machine, &wake, self.vsock_active)?;
+        if self.vsock_active {
+            self.machine
+                .devices
+                .process_virtio(&mut self.machine.memory)?;
+        }
         self.machine
             .devices
             .force_sync_irqs(&self.machine.gic)
@@ -831,9 +966,12 @@ impl PrewarmedVm {
 
         let code = run_machine_session(
             &mut self.machine,
+            self.vsock_active,
             io_cfg.enable_stdin,
             io_cfg.stdin_fd,
             io_cfg.cancel_fds,
+            io_cfg.signal_fd,
+            io_cfg.resize_fd,
             deadline,
             self.trace.as_mut(),
         )?;
@@ -888,8 +1026,20 @@ fn validated_mailbox_ipa(memory: &GuestMemory, raw_ipa: Option<u64>) -> Option<u
     }
 }
 
-fn inject_wake_packet(machine: &mut Machine, wake: &WakePacket) -> io::Result<()> {
+fn inject_wake_packet(
+    machine: &mut Machine,
+    wake: &WakePacket,
+    vsock_active: bool,
+) -> io::Result<()> {
     let encoded = wake.encode();
+    if vsock_active {
+        machine
+            .devices
+            .vsock
+            .start_session(50_000, VSOCK_CONTROL_PORT);
+        machine.devices.vsock.send_frame(VS_FRAME_WAKE, &encoded);
+        return Ok(());
+    }
     if let Some(ipa) = machine.mailbox_ipa
         && encoded.len() <= MAILBOX_MAX_WAKE_BYTES
     {
@@ -906,22 +1056,28 @@ fn inject_wake_packet(machine: &mut Machine, wake: &WakePacket) -> io::Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_machine_session(
     machine: &mut Machine,
+    vsock_active: bool,
     enable_stdin: bool,
     stdin_fd: Option<RawFd>,
     cancel_fds: Vec<RawFd>,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
     let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
     let canceled = Arc::new(AtomicBool::new(false));
     let has_cancel_fds = !cancel_fds.is_empty();
-    let mut pump = if enable_stdin || has_cancel_fds {
+    let mut pump = if enable_stdin || has_cancel_fds || signal_fd.is_some() || resize_fd.is_some() {
         Some(StdinPump::start(
             &machine.vcpu,
             enable_stdin.then(|| stdin_fd.unwrap_or(libc::STDIN_FILENO)),
             cancel_fds,
+            signal_fd,
+            resize_fd,
             Arc::clone(&canceled),
         )?)
     } else {
@@ -930,6 +1086,7 @@ fn run_machine_session(
     let rx = pump.as_ref().and_then(|p| p.receiver.as_ref());
     let outcome = machine.run(
         rx,
+        vsock_active,
         deadline,
         has_cancel_fds.then_some(canceled.as_ref()),
         trace,
@@ -1001,7 +1158,7 @@ impl Drop for RunWatchdog {
 }
 
 struct StdinPump {
-    receiver: Option<Receiver<Vec<u8>>>,
+    receiver: Option<Receiver<GuestEvent>>,
     shutdown_wr: RawFd,
     handle: Option<JoinHandle<()>>,
 }
@@ -1011,6 +1168,8 @@ impl StdinPump {
         vcpu: &Vcpu,
         stdin_fd: Option<RawFd>,
         cancel_fds: Vec<RawFd>,
+        signal_fd: Option<RawFd>,
+        resize_fd: Option<RawFd>,
         canceled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
@@ -1019,7 +1178,8 @@ impl StdinPump {
         }
         let shutdown_rd = fds[0];
         let shutdown_wr = fds[1];
-        let (sender, receiver) = if stdin_fd.is_some() {
+        let (sender, receiver) = if stdin_fd.is_some() || signal_fd.is_some() || resize_fd.is_some()
+        {
             let (s, r) = mpsc::sync_channel(STDIN_CHANNEL_SLOTS);
             (Some(s), Some(r))
         } else {
@@ -1031,6 +1191,8 @@ impl StdinPump {
             .spawn(move || {
                 stdin_and_cancel_loop(
                     stdin_fd,
+                    signal_fd,
+                    resize_fd,
                     cancel_fds,
                     canceled,
                     sender,
@@ -1080,26 +1242,37 @@ impl Drop for StdinPump {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stdin_and_cancel_loop(
     stdin_fd: Option<RawFd>,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     cancel_fds: Vec<RawFd>,
     canceled: Arc<AtomicBool>,
-    sender: Option<SyncSender<Vec<u8>>>,
+    sender: Option<SyncSender<GuestEvent>>,
     vcpu: cowsh_hv::VcpuHandle,
     shutdown_rd: RawFd,
 ) {
     let mut buffer = [0u8; 4096];
-    let mut pollfds = Vec::with_capacity(2 + cancel_fds.len());
+    let mut sig_acc = [0u8; 4];
+    let mut sig_acc_len = 0usize;
+    let mut win_acc = [0u8; 4];
+    let mut win_acc_len = 0usize;
+
+    let mut pollfds = Vec::with_capacity(4 + cancel_fds.len());
     pollfds.push(libc::pollfd {
         fd: shutdown_rd,
         events: libc::POLLIN,
         revents: 0,
     });
-    pollfds.push(libc::pollfd {
-        fd: stdin_fd.unwrap_or(-1),
-        events: if stdin_fd.is_some() { libc::POLLIN } else { 0 },
-        revents: 0,
-    });
+    for fd_opt in [stdin_fd, signal_fd, resize_fd] {
+        pollfds.push(libc::pollfd {
+            fd: fd_opt.unwrap_or(-1),
+            events: if fd_opt.is_some() { libc::POLLIN } else { 0 },
+            revents: 0,
+        });
+    }
+    let cancel_start = 4;
     for fd in cancel_fds {
         pollfds.push(libc::pollfd {
             fd,
@@ -1121,7 +1294,6 @@ fn stdin_and_cancel_loop(
         if pollfds[0].revents != 0 {
             break;
         }
-        let cancel_start = 2;
         if pollfds[cancel_start..].iter().any(|p| {
             p.fd >= 0
                 && p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
@@ -1141,36 +1313,80 @@ fn stdin_and_cancel_loop(
             }
             break;
         }
+        if pollfds[2].fd >= 0 && pollfds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let mut tmp = [0u8; 64];
+            let n = unsafe { libc::read(pollfds[2].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n > 0 {
+                for &b in &tmp[..n as usize] {
+                    sig_acc[sig_acc_len] = b;
+                    sig_acc_len += 1;
+                    if sig_acc_len == 4 {
+                        sig_acc_len = 0;
+                        let sig = i32::from_le_bytes(sig_acc);
+                        if let Some(ref tx) = sender
+                            && tx.send(GuestEvent::Signal(sig)).is_err()
+                        {
+                            return;
+                        }
+                        let _ = vcpu.request_exit();
+                    }
+                }
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                pollfds[2].fd = -1;
+                pollfds[2].events = 0;
+            }
+        }
+        if pollfds[3].fd >= 0 && pollfds[3].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let mut tmp = [0u8; 64];
+            let n = unsafe { libc::read(pollfds[3].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n > 0 {
+                for &b in &tmp[..n as usize] {
+                    win_acc[win_acc_len] = b;
+                    win_acc_len += 1;
+                    if win_acc_len == 4 {
+                        win_acc_len = 0;
+                        let rows = u16::from_le_bytes([win_acc[0], win_acc[1]]);
+                        let cols = u16::from_le_bytes([win_acc[2], win_acc[3]]);
+                        if let Some(ref tx) = sender
+                            && tx.send(GuestEvent::Resize { rows, cols }).is_err()
+                        {
+                            return;
+                        }
+                        let _ = vcpu.request_exit();
+                    }
+                }
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                pollfds[3].fd = -1;
+                pollfds[3].events = 0;
+            }
+        }
         if pollfds[1].fd >= 0 && pollfds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             let sfd = pollfds[1].fd;
             let read = unsafe { libc::read(sfd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if read > 0 {
                 if let Some(ref tx) = sender
-                    && tx.send(buffer[..read as usize].to_vec()).is_err()
+                    && tx
+                        .send(GuestEvent::Stdin(buffer[..read as usize].to_vec()))
+                        .is_err()
                 {
                     break;
                 }
                 let _ = vcpu.request_exit();
             } else if read == 0 {
-                // Send two VEOF (0x04) bytes so both empty and non-newline-terminated
-                // canonical serial inputs flush cleanly to EOF.
                 if let Some(ref tx) = sender
-                    && tx.send(vec![0x04, 0x04]).is_ok()
+                    && tx.send(GuestEvent::StdinEof).is_ok()
                 {
                     let _ = vcpu.request_exit();
                 }
                 pollfds[1].fd = -1;
                 pollfds[1].events = 0;
-                if pollfds[cancel_start..].iter().all(|p| p.events == 0) {
-                    break;
-                }
             } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 pollfds[1].fd = -1;
                 pollfds[1].events = 0;
-                if pollfds[cancel_start..].iter().all(|p| p.events == 0) {
-                    break;
-                }
             }
+        }
+        if pollfds[1..].iter().all(|p| p.events == 0) {
+            break;
         }
     }
 }

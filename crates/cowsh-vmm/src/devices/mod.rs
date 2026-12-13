@@ -1,11 +1,20 @@
 pub mod control;
 pub mod pl011;
+pub mod virtio_queue;
+pub mod virtio_vsock;
+
+use std::io;
 
 use cowsh_hv::Gic;
 
-use crate::layout::{UART0_BASE, UART0_INTID, UART0_SIZE, UART1_BASE, UART1_INTID, UART1_SIZE};
+use crate::layout::{
+    UART0_BASE, UART0_INTID, UART0_SIZE, UART1_BASE, UART1_INTID, UART1_SIZE, VIRTIO_VSOCK_BASE,
+    VIRTIO_VSOCK_INTID, VIRTIO_VSOCK_SIZE,
+};
+use crate::memory::GuestMemory;
 use control::ControlUart;
 use pl011::{Pl011, Pl011State};
+use virtio_vsock::{VirtioVsock, VirtioVsockSnapshot};
 
 pub trait MmioDevice {
     fn read(&mut self, offset: u64, size: usize) -> u64;
@@ -15,17 +24,25 @@ pub trait MmioDevice {
 pub struct DeviceBus {
     pub uart0: Pl011,
     pub uart1: ControlUart,
+    pub vsock: VirtioVsock,
     uart0_irq_level: bool,
     uart1_irq_level: bool,
+    vsock_irq_level: bool,
 }
 
 impl DeviceBus {
-    pub fn new(uart0_sink: Box<dyn std::io::Write + Send>) -> Self {
+    pub fn new(
+        uart0_sink: Box<dyn std::io::Write + Send>,
+        vsock_stdout: Box<dyn std::io::Write + Send>,
+        vsock_stderr: Box<dyn std::io::Write + Send>,
+    ) -> Self {
         Self {
             uart0: Pl011::new(uart0_sink),
             uart1: ControlUart::new(),
+            vsock: VirtioVsock::new(vsock_stdout, vsock_stderr),
             uart0_irq_level: false,
             uart1_irq_level: false,
+            vsock_irq_level: false,
         }
     }
 
@@ -34,6 +51,8 @@ impl DeviceBus {
             self.uart0.read(ipa - UART0_BASE, size)
         } else if (UART1_BASE..UART1_BASE + UART1_SIZE).contains(&ipa) {
             self.uart1.uart.read(ipa - UART1_BASE, size)
+        } else if (VIRTIO_VSOCK_BASE..VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE).contains(&ipa) {
+            self.vsock.read(ipa - VIRTIO_VSOCK_BASE, size)
         } else {
             0
         }
@@ -44,7 +63,16 @@ impl DeviceBus {
             self.uart0.write(ipa - UART0_BASE, size, value);
         } else if (UART1_BASE..UART1_BASE + UART1_SIZE).contains(&ipa) {
             self.uart1.uart.write(ipa - UART1_BASE, size, value);
+        } else if (VIRTIO_VSOCK_BASE..VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE).contains(&ipa) {
+            self.vsock.write(ipa - VIRTIO_VSOCK_BASE, size, value);
         }
+    }
+
+    pub fn process_virtio(&mut self, mem: &mut GuestMemory) -> io::Result<()> {
+        if self.vsock.has_pending_work() {
+            self.vsock.process(mem)?;
+        }
+        Ok(())
     }
 
     pub fn sync_irqs(&mut self, gic: &Gic) -> Result<(), cowsh_hv::HvError> {
@@ -58,6 +86,11 @@ impl DeviceBus {
             gic.set_spi(UART1_INTID, lvl1)?;
             self.uart1_irq_level = lvl1;
         }
+        let lvl_vs = self.vsock.irq_pending();
+        if lvl_vs != self.vsock_irq_level {
+            gic.set_spi(VIRTIO_VSOCK_INTID, lvl_vs)?;
+            self.vsock_irq_level = lvl_vs;
+        }
         Ok(())
     }
 
@@ -66,15 +99,27 @@ impl DeviceBus {
         gic.set_spi(UART0_INTID, self.uart0_irq_level)?;
         self.uart1_irq_level = self.uart1.uart.irq_pending();
         gic.set_spi(UART1_INTID, self.uart1_irq_level)?;
+        self.vsock_irq_level = self.vsock.irq_pending();
+        gic.set_spi(VIRTIO_VSOCK_INTID, self.vsock_irq_level)?;
         Ok(())
     }
 
     pub fn any_irq_pending(&self) -> bool {
-        self.uart0.irq_pending() || self.uart1.uart.irq_pending()
+        self.uart0.irq_pending() || self.uart1.uart.irq_pending() || self.vsock.irq_pending()
     }
 
-    pub fn restore_uart_state(&mut self, uart0: Pl011State, uart1: Pl011State) {
+    pub fn restore_state(
+        &mut self,
+        uart0: Pl011State,
+        uart1: Pl011State,
+        vsock: Option<&VirtioVsockSnapshot>,
+    ) {
         self.uart0.restore(uart0);
         self.uart1.uart.restore(uart1);
+        if let Some(vs) = vsock {
+            self.vsock.restore(vs);
+        } else {
+            self.vsock.reset_device();
+        }
     }
 }

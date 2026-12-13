@@ -11,6 +11,8 @@ use cowsh_hv::{GP_REGS_ALL, Gic, GicParams, HvError, Reg, SimdFpReg, Vcpu, gic_i
 use serde::{Deserialize, Serialize};
 
 use crate::devices::pl011::Pl011State;
+use crate::devices::virtio_queue::VirtqueueState;
+use crate::devices::virtio_vsock::VirtioVsockSnapshot;
 use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
 use crate::memory::GuestMemory;
 use crate::protocol::{MAILBOX_PAGE_SIZE, crc32};
@@ -27,13 +29,13 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
-pub const DEVICE_LAYOUT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+pub const DEVICE_LAYOUT_VERSION: u32 = 2;
 pub const HOST_OS_MINIMUM: &str = "15.0";
 pub const GIC_VERSION: u32 = 3;
 pub const VCPU_COUNT: u32 = 1;
 
-const STATE_MAGIC: &[u8; 8] = b"COWSHST4";
+const STATE_MAGIC: &[u8; 8] = b"COWSHST5";
 const STATE_VERSION: u32 = SNAPSHOT_FORMAT_VERSION;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const MINCORE_TOUCHED_MASK: u8 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
@@ -209,6 +211,7 @@ pub struct SnapshotState {
     pub gic: Vec<u8>,
     pub uart0: Pl011State,
     pub uart1: Pl011State,
+    pub vsock: Option<VirtioVsockSnapshot>,
 }
 
 impl SnapshotState {
@@ -223,6 +226,7 @@ impl SnapshotState {
         gic: Vec<u8>,
         uart0: Pl011State,
         uart1: Pl011State,
+        vsock: Option<VirtioVsockSnapshot>,
     ) -> Self {
         Self {
             ram_size: ram_size as u64,
@@ -234,6 +238,7 @@ impl SnapshotState {
             gic,
             uart0,
             uart1,
+            vsock,
         }
     }
 
@@ -292,6 +297,12 @@ impl SnapshotState {
         out.extend_from_slice(&self.gic);
         encode_uart(&mut out, self.uart0);
         encode_uart(&mut out, self.uart1);
+        if let Some(ref vs) = self.vsock {
+            out.push(1);
+            encode_vsock(&mut out, vs);
+        } else {
+            out.push(0);
+        }
         let checksum = crc32(&out);
         put_u32(&mut out, checksum);
         if out.len() > MAX_STATE_BYTES {
@@ -311,7 +322,7 @@ impl SnapshotState {
         }
         let mut c = Cursor::new(&bytes[..checksum_at]);
         let magic = c.take(8)?;
-        if magic == b"COWSHST1" || magic == b"COWSHST2" || magic == b"COWSHST3" {
+        if matches!(magic, b"COWSHST1" | b"COWSHST2" | b"COWSHST3" | b"COWSHST4") {
             return Err(invalid(
                 "outdated snapshot state format; rebuild it with `cowsh freeze <name> --force`",
             ));
@@ -391,6 +402,11 @@ impl SnapshotState {
         let gic = c.take(gic_len)?.to_vec();
         let uart0 = decode_uart(&mut c)?;
         let uart1 = decode_uart(&mut c)?;
+        let vsock = match c.u8()? {
+            0 => None,
+            1 => Some(decode_vsock(&mut c)?),
+            _ => return Err(invalid("invalid snapshot vsock presence byte")),
+        };
         if !c.is_empty() {
             return Err(invalid("unexpected trailing snapshot state bytes"));
         }
@@ -414,6 +430,7 @@ impl SnapshotState {
             gic,
             uart0,
             uart1,
+            vsock,
         })
     }
 }
@@ -1046,6 +1063,65 @@ fn encode_uart(out: &mut Vec<u8>, s: Pl011State) {
     }
 }
 
+fn encode_vsock(out: &mut Vec<u8>, vs: &VirtioVsockSnapshot) {
+    put_u32(out, vs.device_features_sel);
+    put_u64(out, vs.driver_features);
+    put_u32(out, vs.driver_features_sel);
+    put_u32(out, vs.queue_sel);
+    put_u32(out, vs.interrupt_status);
+    put_u32(out, vs.status);
+    for q in &vs.queues {
+        out.extend_from_slice(&q.num.to_le_bytes());
+        out.push(u8::from(q.ready));
+        put_u64(out, q.desc_addr);
+        put_u64(out, q.driver_addr);
+        put_u64(out, q.device_addr);
+        out.extend_from_slice(&q.last_avail_idx.to_le_bytes());
+        out.extend_from_slice(&q.used_idx.to_le_bytes());
+    }
+}
+
+fn decode_vsock(c: &mut Cursor<'_>) -> io::Result<VirtioVsockSnapshot> {
+    let device_features_sel = c.u32()?;
+    let driver_features = c.u64()?;
+    let driver_features_sel = c.u32()?;
+    let queue_sel = c.u32()?;
+    let interrupt_status = c.u32()?;
+    let status = c.u32()?;
+    let mut queues = [VirtqueueState::default(); 3];
+    for q in &mut queues {
+        let num = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+        let ready = match c.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("invalid snapshot virtqueue ready flag")),
+        };
+        let desc_addr = c.u64()?;
+        let driver_addr = c.u64()?;
+        let device_addr = c.u64()?;
+        let last_avail_idx = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+        let used_idx = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+        *q = VirtqueueState {
+            num,
+            ready,
+            desc_addr,
+            driver_addr,
+            device_addr,
+            last_avail_idx,
+            used_idx,
+        };
+    }
+    Ok(VirtioVsockSnapshot {
+        device_features_sel,
+        driver_features,
+        driver_features_sel,
+        queue_sel,
+        interrupt_status,
+        status,
+        queues,
+    })
+}
+
 fn decode_uart(c: &mut Cursor<'_>) -> io::Result<Pl011State> {
     Ok(Pl011State {
         ilpr: c.u32()?,
@@ -1141,6 +1217,23 @@ mod tests {
             vec![0xAA, 0xBB],
             uart,
             uart,
+            Some(VirtioVsockSnapshot {
+                device_features_sel: 1,
+                driver_features: 1u64 << 32,
+                driver_features_sel: 1,
+                queue_sel: 0,
+                interrupt_status: 0,
+                status: 0xf,
+                queues: [VirtqueueState {
+                    num: 128,
+                    ready: true,
+                    desc_addr: RAM_BASE + 0x1000,
+                    driver_addr: RAM_BASE + 0x2000,
+                    device_addr: RAM_BASE + 0x3000,
+                    last_avail_idx: 3,
+                    used_idx: 1,
+                }; 3],
+            }),
         )
     }
 
