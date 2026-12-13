@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod sha256;
 pub mod snapshot;
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,7 @@ pub fn host_ticks() -> u64 {
 pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
     pub enable_stdin: bool,
+    pub stdin_fd: Option<RawFd>,
     pub timeout: Option<Duration>,
     pub trace_startup: Option<Instant>,
 }
@@ -63,6 +65,7 @@ impl Default for RunIo {
         Self {
             stdout: Box::new(io::stdout()),
             enable_stdin: true,
+            stdin_fd: None,
             timeout: None,
             trace_startup: None,
         }
@@ -99,24 +102,28 @@ struct StartupTrace {
 }
 
 impl StartupTrace {
-    fn print_stderr(&self, kind: &str) {
+    fn format_report(&self, kind: &str) -> String {
+        let mut out = String::with_capacity(640);
         let (minflt, majflt, maxrss_mb) = read_self_rusage();
-        eprintln!("[cowsh --trace-startup ({kind})]");
-        eprintln!("  cli_startup:         {:7.3} ms", self.cli_ms);
-        eprintln!("  gic_params:          {:7.3} ms", self.gic_params_ms);
-        eprintln!(
+        let _ = writeln!(out, "[cowsh --trace-startup ({kind})]");
+        let _ = writeln!(out, "  cli_startup:         {:7.3} ms", self.cli_ms);
+        let _ = writeln!(out, "  gic_params:          {:7.3} ms", self.gic_params_ms);
+        let _ = writeln!(
+            out,
             "  snapshot_open:       {:7.3} ms  (lock+manifest={:.3}, sha256+decode={:.3})",
             self.snapshot_open_ms, self.snapshot_manifest_ms, self.snapshot_state_ms
         );
-        eprintln!("  mmap_cow_fd:         {:7.3} ms", self.mmap_cow_ms);
-        eprintln!(
+        let _ = writeln!(out, "  mmap_cow_fd:         {:7.3} ms", self.mmap_cow_ms);
+        let _ = writeln!(
+            out,
             "  vm_setup:            {:7.3} ms  (vm+gic={:.3}, hv_vm_map={:.3}, vcpu_create={:.3})",
             self.vm_gic_create_ms + self.hv_vm_map_ms + self.vcpu_create_ms,
             self.vm_gic_create_ms,
             self.hv_vm_map_ms,
             self.vcpu_create_ms
         );
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  state_restore:       {:7.3} ms  (sys={:.3}, gic={:.3}, icc={:.3}, core={:.3}, timer+uart={:.3})",
             self.restore_sys_regs_ms
                 + self.restore_gic_ms
@@ -129,7 +136,8 @@ impl StartupTrace {
             self.restore_core_ms,
             self.restore_vtimer_uart_ms
         );
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  vcpu_run:            {:7.3} ms  (to_exit_pkt={:.3}, exits={}, mmio={}, hvc={}, msr={}, wfx={}, vtimer={}, canceled={})",
             self.vcpu_run_ms,
             self.time_to_exit_pkt_ms.unwrap_or(self.vcpu_run_ms),
@@ -141,11 +149,13 @@ impl StartupTrace {
             self.exits_vtimer,
             self.exits_canceled
         );
-        eprintln!("  vm_teardown:         {:7.3} ms", self.teardown_ms);
-        eprintln!("  total_in_process:    {:7.3} ms", self.total_ms);
-        eprintln!(
+        let _ = writeln!(out, "  vm_teardown:         {:7.3} ms", self.teardown_ms);
+        let _ = writeln!(out, "  total_in_process:    {:7.3} ms", self.total_ms);
+        let _ = writeln!(
+            out,
             "  rusage:              minflt={minflt}, majflt={majflt}, maxrss={maxrss_mb:.2} MiB"
         );
+        out
     }
 }
 
@@ -618,7 +628,13 @@ pub fn cold_boot_and_run_with_io(
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
 
-    run_machine_session(&mut machine, io_cfg.enable_stdin, deadline, None)
+    run_machine_session(
+        &mut machine,
+        io_cfg.enable_stdin,
+        io_cfg.stdin_fd,
+        deadline,
+        None,
+    )
 }
 
 fn boot_machine(
@@ -668,6 +684,139 @@ fn boot_machine_with_params(
     Ok((machine, loaded))
 }
 
+/// A restored Hypervisor.framework VM parked cleanly at the snapshot point, waiting for
+/// dispatch-time vtimer synchronization, wake injection, and execution.
+///
+/// Because `Hypervisor.framework` scopes `hv_vm_create` to a host process, only one
+/// `PrewarmedVm` (or active VM) may exist in a given process at any time.
+pub struct PrewarmedVm {
+    machine: Machine,
+    manifest: SnapshotManifest,
+    saved_vtimer_offset: u64,
+    host_freeze_tick: u64,
+    trace: Option<StartupTrace>,
+}
+
+impl PrewarmedVm {
+    /// Opens `snapshot_dir`, creates the CoW memory mapping and Hypervisor VM/GIC/vCPU,
+    /// and restores architectural state without entering `hv_vcpu_run`.
+    pub fn prepare(snapshot_dir: &Path, trace_startup: Option<Instant>) -> io::Result<Self> {
+        let mut trace = trace_startup.map(|t0| StartupTrace {
+            cli_ms: elapsed_ms(t0),
+            ..StartupTrace::default()
+        });
+
+        let t_gic = trace.as_ref().map(|_| Instant::now());
+        let params = Gic::parameters().map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_gic
+        {
+            tr.gic_params_ms = elapsed_ms(t);
+        }
+
+        let gic_compat = SnapshotGicCompat::from(&params);
+        let (manifest, state, memory) = {
+            let t_open = trace.as_ref().map(|_| Instant::now());
+            let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
+            if let Some(ref mut tr) = trace
+                && let Some(t) = t_open
+            {
+                tr.snapshot_open_ms = elapsed_ms(t);
+                tr.snapshot_manifest_ms = opened.timings.manifest_ms;
+                tr.snapshot_state_ms = opened.timings.state_ms;
+            }
+            let t_mmap = trace.as_ref().map(|_| Instant::now());
+            let memory = GuestMemory::map_cow_fd(
+                RAM_BASE,
+                &opened.memory_file,
+                opened.manifest.ram_size as usize,
+            )?;
+            if let Some(ref mut tr) = trace
+                && let Some(t) = t_mmap
+            {
+                tr.mmap_cow_ms = elapsed_ms(t);
+            }
+            // Release LOCK_SH once base.mem is mmap'd MAP_PRIVATE onto the validated file descriptor.
+            (opened.manifest, opened.state, memory)
+        };
+
+        let mut machine =
+            Machine::new_traced(memory, params, Box::new(io::sink()), trace.as_mut())?;
+        machine.restore_state(&state, trace.as_mut())?;
+
+        Ok(Self {
+            machine,
+            manifest,
+            saved_vtimer_offset: state.vtimer_offset,
+            host_freeze_tick: state.host_freeze_tick,
+            trace,
+        })
+    }
+
+    pub fn manifest(&self) -> &SnapshotManifest {
+        &self.manifest
+    }
+
+    /// Re-synchronizes virtual timer drift relative to dispatch time, injects `wake`,
+    /// binds I/O, runs the guest to shutdown/timeout, and optionally formats a startup trace.
+    pub fn run_traced(
+        mut self,
+        wake: WakePacket,
+        io_cfg: RunIo,
+        trace_kind: &str,
+    ) -> io::Result<(i32, Option<String>)> {
+        let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
+        if self.trace.is_none()
+            && let Some(t0) = io_cfg.trace_startup
+        {
+            self.trace = Some(StartupTrace {
+                cli_ms: elapsed_ms(t0),
+                ..StartupTrace::default()
+            });
+        }
+        self.machine.devices.uart0.set_sink(io_cfg.stdout);
+
+        let t_wake = self.trace.as_ref().map(|_| Instant::now());
+        // Always recompute vtimer offset at dispatch time rather than prepare time so an idle
+        // dwell in a warm pool does not advance guest virtual time or trigger watchdog stalls.
+        let delta = host_ticks().saturating_sub(self.host_freeze_tick);
+        self.machine
+            .vcpu
+            .set_vtimer_offset(self.saved_vtimer_offset.saturating_add(delta))
+            .map_err(io::Error::other)?;
+        inject_wake_packet(&mut self.machine, &wake)?;
+        self.machine
+            .devices
+            .force_sync_irqs(&self.machine.gic)
+            .map_err(io::Error::other)?;
+        if let Some(ref mut tr) = self.trace
+            && let Some(t) = t_wake
+        {
+            tr.restore_vtimer_uart_ms = elapsed_ms(t);
+        }
+
+        let code = run_machine_session(
+            &mut self.machine,
+            io_cfg.enable_stdin,
+            io_cfg.stdin_fd,
+            deadline,
+            self.trace.as_mut(),
+        )?;
+        let t_drop = self.trace.as_ref().map(|_| Instant::now());
+        drop(self.machine);
+        let report = self.trace.take().map(|mut tr| {
+            if let Some(t) = t_drop {
+                tr.teardown_ms = elapsed_ms(t);
+            }
+            if let Some(t0) = io_cfg.trace_startup {
+                tr.total_ms = elapsed_ms(t0);
+            }
+            tr.format_report(trace_kind)
+        });
+        Ok((code, report))
+    }
+}
+
 /// Restores a frozen machine as a private CoW mapping, injects the wake packet, and
 /// returns the exact process exit status reported by the guest init process.
 pub fn thaw_and_run(snapshot_dir: &Path, wake: WakePacket) -> io::Result<i32> {
@@ -679,71 +828,10 @@ pub fn thaw_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
-    let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
-    let mut trace = io_cfg.trace_startup.map(|t0| StartupTrace {
-        cli_ms: elapsed_ms(t0),
-        ..StartupTrace::default()
-    });
-
-    let t_gic = trace.as_ref().map(|_| Instant::now());
-    let params = Gic::parameters().map_err(io::Error::other)?;
-    if let Some(ref mut tr) = trace
-        && let Some(t) = t_gic
-    {
-        tr.gic_params_ms = elapsed_ms(t);
-    }
-
-    let gic_compat = SnapshotGicCompat::from(&params);
-    let (state, memory) = {
-        let t_open = trace.as_ref().map(|_| Instant::now());
-        let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
-        if let Some(ref mut tr) = trace
-            && let Some(t) = t_open
-        {
-            tr.snapshot_open_ms = elapsed_ms(t);
-            tr.snapshot_manifest_ms = opened.timings.manifest_ms;
-            tr.snapshot_state_ms = opened.timings.state_ms;
-        }
-        let t_mmap = trace.as_ref().map(|_| Instant::now());
-        let memory = GuestMemory::map_cow_fd(
-            RAM_BASE,
-            &opened.memory_file,
-            opened.manifest.ram_size as usize,
-        )?;
-        if let Some(ref mut tr) = trace
-            && let Some(t) = t_mmap
-        {
-            tr.mmap_cow_ms = elapsed_ms(t);
-        }
-        // Release LOCK_SH once base.mem is mmap'd MAP_PRIVATE onto the validated file descriptor.
-        (opened.state, memory)
-    };
-
-    let mut machine = Machine::new_traced(memory, params, io_cfg.stdout, trace.as_mut())?;
-    machine.restore_state(&state, trace.as_mut())?;
-    let t_wake = trace.as_ref().map(|_| Instant::now());
-    inject_wake_packet(&mut machine, &wake)?;
-    machine
-        .devices
-        .force_sync_irqs(&machine.gic)
-        .map_err(io::Error::other)?;
-    if let Some(ref mut tr) = trace
-        && let Some(t) = t_wake
-    {
-        tr.restore_vtimer_uart_ms = elapsed_ms(t);
-    }
-
-    let code = run_machine_session(&mut machine, io_cfg.enable_stdin, deadline, trace.as_mut())?;
-    let t_drop = trace.as_ref().map(|_| Instant::now());
-    drop(machine);
-    if let Some(mut tr) = trace {
-        if let Some(t) = t_drop {
-            tr.teardown_ms = elapsed_ms(t);
-        }
-        if let Some(t0) = io_cfg.trace_startup {
-            tr.total_ms = elapsed_ms(t0);
-        }
-        tr.print_stderr("thaw");
+    let vm = PrewarmedVm::prepare(snapshot_dir, io_cfg.trace_startup)?;
+    let (code, trace_report) = vm.run_traced(wake, io_cfg, "thaw")?;
+    if let Some(report) = trace_report {
+        eprint!("{report}");
     }
     Ok(code)
 }
@@ -786,12 +874,16 @@ fn inject_wake_packet(machine: &mut Machine, wake: &WakePacket) -> io::Result<()
 fn run_machine_session(
     machine: &mut Machine,
     enable_stdin: bool,
+    stdin_fd: Option<RawFd>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
     let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
     let mut pump = if enable_stdin {
-        Some(StdinPump::start(&machine.vcpu)?)
+        Some(StdinPump::start(
+            &machine.vcpu,
+            stdin_fd.unwrap_or(libc::STDIN_FILENO),
+        )?)
     } else {
         None
     };
@@ -870,7 +962,7 @@ struct StdinPump {
 }
 
 impl StdinPump {
-    fn start(vcpu: &Vcpu) -> io::Result<Self> {
+    fn start(vcpu: &Vcpu, stdin_fd: RawFd) -> io::Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -882,7 +974,7 @@ impl StdinPump {
         let handle = thread::Builder::new()
             .name("cowsh-stdin".to_owned())
             .spawn(move || {
-                stdin_pump_loop(sender, vcpu_handle, shutdown_rd);
+                stdin_pump_loop(stdin_fd, sender, vcpu_handle, shutdown_rd);
                 unsafe {
                     libc::close(shutdown_rd);
                 }
@@ -917,11 +1009,16 @@ impl Drop for StdinPump {
     }
 }
 
-fn stdin_pump_loop(sender: SyncSender<Vec<u8>>, vcpu: cowsh_hv::VcpuHandle, shutdown_rd: RawFd) {
+fn stdin_pump_loop(
+    stdin_fd: RawFd,
+    sender: SyncSender<Vec<u8>>,
+    vcpu: cowsh_hv::VcpuHandle,
+    shutdown_rd: RawFd,
+) {
     let mut buffer = [0u8; 4096];
     let mut pollfds = [
         libc::pollfd {
-            fd: libc::STDIN_FILENO,
+            fd: stdin_fd,
             events: libc::POLLIN,
             revents: 0,
         },
@@ -947,8 +1044,7 @@ fn stdin_pump_loop(sender: SyncSender<Vec<u8>>, vcpu: cowsh_hv::VcpuHandle, shut
         if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP) == 0 {
             continue;
         }
-        let read =
-            unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
+        let read = unsafe { libc::read(stdin_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         if read > 0 {
             if sender.send(buffer[..read as usize].to_vec()).is_err() {
                 break;
@@ -978,6 +1074,13 @@ pub fn current_unix_time() -> io::Result<(i64, u32)> {
     Ok((ts.tv_sec, ts.tv_nsec as u32))
 }
 
+pub fn collect_safe_env() -> Vec<String> {
+    SAFE_FORWARDED_ENV
+        .iter()
+        .filter_map(|&key| std::env::var(key).ok().map(|val| format!("{key}={val}")))
+        .collect()
+}
+
 pub fn make_wake_packet(
     mode: WakeMode,
     command: String,
@@ -990,10 +1093,6 @@ pub fn make_wake_packet(
         return Err(io::Error::last_os_error());
     }
     let (unix_sec, unix_nsec) = current_unix_time()?;
-    let env = SAFE_FORWARDED_ENV
-        .iter()
-        .filter_map(|&key| std::env::var(key).ok().map(|val| format!("{key}={val}")))
-        .collect();
     Ok(WakePacket {
         entropy,
         unix_sec,
@@ -1002,6 +1101,6 @@ pub fn make_wake_packet(
         rows,
         cols,
         command,
-        env,
+        env: collect_safe_env(),
     })
 }

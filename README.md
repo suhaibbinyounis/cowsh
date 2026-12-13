@@ -4,7 +4,7 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, and run commands inside independent CoW-restored Linux VMs in ~15 ms on Apple M4.
+Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, and run commands inside independent CoW-restored Linux VMs in **~15 ms daemonless** (or **~5.7 ms** direct socket / **~9.9 ms** CLI with optional `cowsh pool`) on Apple M4.
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
@@ -17,10 +17,11 @@ Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, a
 
 <!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **12.7 ms** median / **19.6 ms** p95 / **54.5 ms** p99 (`n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **194.2 ms** median / **203.2 ms** p95 / **214.5 ms** p99 (`n=100`)
-> - **Speedup:** **15.3x** faster than cold boot
-> - **Initial snapshot freeze (`cowsh freeze`):** **367 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> - **Pooled direct socket (`cowsh pool` worker):** **5.7 ms** median / **8.0 ms** p95 / **10.6 ms** p99 (**33.7x** faster than cold boot, `n=100`, `99/100` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **9.9 ms** median / **15.1 ms** p95 / **16.4 ms** p99 (**19.6x** faster than cold boot, `n=100`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **15.2 ms** median / **17.5 ms** p95 / **18.1 ms** p99 (**12.7x** faster than cold boot, `n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **193.7 ms** median / **212.5 ms** p95 / **224.4 ms** p99 (`n=100`)
+> - **Initial snapshot freeze (`cowsh freeze`):** **368 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->
 
 ## What Is `cowsh`?
@@ -94,7 +95,10 @@ Running Linux workloads on macOS typically forces a trade-off between warm reuse
   - `scripts/install.sh` validates release tarball members, verifies SHA-256 checksums, signs with bundled/pinned `entitlements.plist`, and verifies `codesign` entitlement presence before moving the binary into place.
 - **Zero-boot CoW thaw & diagnostics:**
   - `cowsh` interactive shell and `cowsh -c "<cmd>"` with `MAP_PRIVATE` RAM mapping, optional `COWSHMB1` shared-memory control mailbox (`85` vs `384` MMIO exits on empty commands with automatic UART1 fallback), pre-opened `/dev/urandom` reseeding (`RNDADDENTROPY`), GP/SIMD/sysreg + GICv3 + `ICC_*` restore, `mach_absolute_time()` vTimer drift compensation, bounded stdin backpressure, optional execution timeout watchdog (`-T, --timeout`), and PSCI `SYSTEM_OFF` shutdown.
-  - `cowsh freeze [--force]`, `cowsh snapshot list|inspect|verify|rm`, `cowsh --cold`, `cowsh --trace-startup`, `cowsh doctor`, and `cowsh bench [-n ITERS]`.
+  - `cowsh freeze [--force]`, `cowsh snapshot list|inspect|verify|rm`, `cowsh pool start|status|stop`, `cowsh --cold`, `cowsh --trace-startup`, `cowsh doctor`, and `cowsh bench [-n ITERS] [--pool]`.
+- **Optional pre-warmed worker pool (`cowsh pool`):**
+  - Pre-spawns fresh disposable single-use worker processes parked at the restored snapshot point (`PrewarmedVm::prepare`), passing client `stdin`/`stdout` via `SCM_RIGHTS` Unix domain sockets (`$COWSH_HOME/run/pool-<name>.sock`) and syncing `vtimer_offset`, `CLOCK_REALTIME`, and fresh 64-byte CSPRNG entropy right at dispatch.
+  - Each invocation still runs in its own isolated VM process and exits immediately after completion; workers automatically reload on `freeze --force` or stale `manifest.json`, and seamlessly fall back to direct daemonless thaw when busy or stopped.
 
 ## Install
 
@@ -170,26 +174,39 @@ cowsh snapshot inspect default
 cowsh snapshot verify default          # Verify compatibility + full SHA-256 of base.mem & base.state
 cowsh snapshot rm my-snap
 
+# Optional pre-warmed worker pool (bypasses process launch + XNU GIC restore)
+cowsh pool start                       # Start 4 pre-warmed standby workers for `default`
+cowsh pool start --size 6              # Customize pool standby count (1..=32)
+cowsh pool status                      # Inspect ready / warming / busy worker counts
+cowsh -c "uname -a"                    # Auto-dispatches through the pool (falls back if busy)
+cowsh pool stop
+
 # Benchmark & profile startup phases (`cli`, `snapshot_open`, `vm_setup`, `state_restore`, `vcpu_run`, VM exits, `getrusage`)
 cowsh --cold -c "uname -r"
 cowsh --trace-startup -c "true"
 cowsh bench
-cowsh bench -n 200
+cowsh bench --pool -n 100
 ```
 
 ### Environment Variables
 
 - `COWSH_HOME`: Override runtime/snapshot storage directory (default `~/.cowsh`).
 - `COWSH_KERNEL` / `COWSH_INITRD`: Override kernel `Image` / initramfs paths during `freeze` or `--cold`.
+- `COWSH_POOL_SIZE`: Override default worker count for `cowsh pool start` and `cowsh bench --pool` (default `4`).
+- `COWSH_NO_POOL=1`: Force direct daemonless CoW thaw even when a pool is running.
 - `COWSH_BENCH_ITERS`: Override default iteration count for `cowsh bench` (default `100`).
 - `COWSH_TRACE_STARTUP=1`: Emit `--trace-startup` phase, VM exit, and `getrusage` telemetry to `stderr`.
 - `COWSH_DEBUG=1`: Print guest kernel boot console logs during `freeze` and `--cold`.
 
 ## Benchmarks
 
-`cowsh bench` measures full wall-clock time from host CLI process spawn to guest exit for identical commands (`--cold -c true` vs `-s default -c true`, `n=100` iterations each after snapshot preparation, Linux `7.3.8-0-virt`, 128 MiB guest RAM). These numbers establish `cowsh`'s own cold-boot vs CoW-thaw speedup on Apple M4; they are not cross-tool microbenchmarks against Docker, OrbStack, or `libkrun`.
+`cowsh bench` measures full wall-clock time for identical `-c true` commands after snapshot preparation (`Linux 7.3.8-0-virt`, 128 MiB guest RAM, `n=100` iterations per mode):
+- **Cold boot (`--cold -c true`)** and **Daemonless CoW thaw (`COWSH_NO_POOL=1 -s default -c true`)** measure full CLI process launch to guest shutdown.
+- **Pooled CLI (`cowsh -s default -c true`)** and **Pooled direct socket (`PoolClient`)** (with `cowsh bench --pool`) measure dispatch to an already-prewarmed single-use VM worker over `$COWSH_HOME/run/pool-default.sock` using `SCM_RIGHTS` fd passing.
 
-Use `--trace-startup` to inspect where time and memory go inside each run (separating the ~6.3 ms macOS process-spawn floor from ~8–9 ms of in-process restore/execution, `ru_minflt` CoW faults, and ~17.4 MiB peak host RSS).
+These numbers establish `cowsh`'s own cold-boot vs CoW-thaw vs pooled-worker speedups on Apple M4; they are not cross-tool microbenchmarks against Docker, OrbStack, or `libkrun`.
+
+Use `--trace-startup` to inspect where time and memory go inside each run (separating macOS process spawn and `hv_gic_set_state` restore from ~2.8 ms of guest `vcpu_run`, `ru_minflt` CoW faults, and ~17.5 MiB peak host RSS).
 
 Every commit updating the codebase refreshes the callout at the top of this README via:
 
@@ -232,12 +249,12 @@ See [DESIGN.md](DESIGN.md) for the technical architecture, IPA memory map, and s
 - [ ] Warm runtime snapshots (`cowsh freeze python-ml` after user/runtime initialization)
 - [ ] Filesystem diff inspection (`cowsh diff`) and commit/discard workflows
 - [ ] Library/SDK split separating `cowsh-vmm` engine execution APIs from CLI UX
-- [ ] Optional `cowsh pool` pre-spawned worker pool
+- [x] Optional `cowsh pool` pre-spawned worker pool (`SCM_RIGHTS` standby VMs with automatic fallback and `freeze --force` reload)
 
 ## Testing & CI Boundaries
 
-- **Unit CI (`unit-and-lint`):** Runs `rustfmt`, `clippy`, guest `/init` cross-build, and workspace library tests (`--lib`) on `macos-15`.
-- **Mandatory Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and `build/` guest artifacts (`COWSH_REQUIRE_E2E=1` fails fast if missing). Covers freeze + full SHA-256 `verify_snapshot`, exit codes, kernel CSPRNG randomness diversification, tmpfs CoW isolation, 8-way concurrent multi-process CoW stress, and 16x repeated restores. *(Note: virtualized GitHub hosted runners report `kern.hv_support=0` when nested hypervisor access is unavailable, so CI separates `unit-and-lint` from hardware E2E transparently.)*
+- **Unit CI (`unit-and-lint`):** Runs `rustfmt`, `clippy`, guest `/init` cross-build, and workspace library + binary unit tests (`--lib --bins`) on `macos-15`.
+- **Mandatory Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and guest artifacts (`COWSH_REQUIRE_E2E=1` fails fast if missing). Covers both direct snapshot lifecycle (`m1_thaw_e2e`) and pooled worker lifecycle (`pool_e2e`: `SCM_RIGHTS` I/O, burst fallback, entropy diversification, tmpfs isolation, timeout recovery, `freeze --force` reload, and clean teardown). *(Note: virtualized GitHub hosted runners report `kern.hv_support=0` when nested hypervisor access is unavailable, so CI separates `unit-and-lint` from hardware E2E transparently.)*
 
 ## License
 

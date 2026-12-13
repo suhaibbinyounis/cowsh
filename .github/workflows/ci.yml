@@ -26,8 +26,8 @@ jobs:
         run: |
           cd guest/cowsh-init
           cargo build --release --target aarch64-unknown-linux-musl
-      - name: Unit tests (serialization, FDT, protocol, snapshot)
-        run: cargo test --workspace --lib
+      - name: Unit tests (serialization, FDT, protocol, snapshot, CLI, pool)
+        run: cargo test --workspace --lib --bins
 
   guest-e2e:
     name: Hypervisor & Guest E2E (Apple Silicon)
@@ -55,4 +55,5 @@ jobs:
           fi
           cargo test -p cowsh-vmm --test m1_vcpu_smoke -- --nocapture
           COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
+          COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
           echo "Guest E2E passed with live Hypervisor.framework execution." >> "${GITHUB_STEP_SUMMARY}"

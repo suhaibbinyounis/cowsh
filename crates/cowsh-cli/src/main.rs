@@ -1,5 +1,6 @@
 mod args;
 mod fetch;
+mod pool;
 mod store;
 mod tty;
 
@@ -44,6 +45,34 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             doctor()?;
             Ok(0)
         }
+        Action::PoolStart {
+            snapshot,
+            size,
+            foreground,
+        } => {
+            pool_start(&snapshot, size, foreground)?;
+            Ok(0)
+        }
+        Action::PoolStatus { snapshot } => {
+            pool_status(&snapshot)?;
+            Ok(0)
+        }
+        Action::PoolStop { snapshot } => {
+            pool_stop(&snapshot)?;
+            Ok(0)
+        }
+        Action::PoolWorker { snapshot } => {
+            pool::run_worker_from_inherited_fd(&snapshot)?;
+            Ok(0)
+        }
+        Action::PoolCoordinator {
+            snapshot,
+            size,
+            ready_fd,
+        } => {
+            pool::run_coordinator(&snapshot, size, ready_fd)?;
+            Ok(0)
+        }
         Action::Freeze {
             name,
             kernel,
@@ -86,8 +115,8 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             trace_startup,
             process_start,
         ),
-        Action::Bench { iterations } => {
-            bench(iterations)?;
+        Action::Bench { iterations, pool } => {
+            bench(iterations, pool)?;
             Ok(0)
         }
     }
@@ -181,6 +210,9 @@ fn freeze(
             if_exists,
         },
     )?;
+    if force {
+        let _ = pool::reload_if_running(&store, name);
+    }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     if quiet_stdout {
         eprintln!("Frozen `{name}` in {elapsed_ms:.0} ms at {}", dir.display());
@@ -224,18 +256,21 @@ fn run_guest(
     } else {
         WakeMode::Exec
     };
-    let wake = make_wake_packet(mode, command.unwrap_or_default(), rows, cols)?;
-    let io_cfg = RunIo {
-        stdout: Box::new(io::stdout()),
-        enable_stdin: true,
-        timeout: timeout_secs.map(Duration::from_secs_f64),
-        trace_startup: trace_start,
-    };
+    let cmd_str = command.unwrap_or_default();
+    let timeout = timeout_secs.map(Duration::from_secs_f64);
     let result = if cold {
         let (kernel, initrd) = resolve_base_images(&store)?;
         let ram_size = ram_bytes_from_mb(memory_mb)?;
         let kernel_bytes = fs::read(kernel)?;
         let initrd_bytes = fs::read(initrd)?;
+        let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
+        let io_cfg = RunIo {
+            stdout: Box::new(io::stdout()),
+            enable_stdin: true,
+            stdin_fd: None,
+            timeout,
+            trace_startup: trace_start,
+        };
         cowsh_vmm::cold_boot_and_run_with_io(
             &kernel_bytes,
             Some(&initrd_bytes),
@@ -244,8 +279,57 @@ fn run_guest(
             io_cfg,
         )
     } else {
-        let dir = store.snapshot(name)?;
-        cowsh_vmm::thaw_and_run_with_io(&dir, wake, io_cfg)
+        let use_pool = std::env::var_os("COWSH_NO_POOL").is_none();
+        let pooled = if use_pool {
+            let env = cowsh_vmm::collect_safe_env();
+            match pool::try_exec(
+                &store,
+                name,
+                mode,
+                &cmd_str,
+                rows,
+                cols,
+                &env,
+                libc::STDIN_FILENO,
+                libc::STDOUT_FILENO,
+                true,
+                timeout,
+                trace_start.is_some(),
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if let Some(guard) = &mut raw_guard {
+                        let _ = guard.restore();
+                    }
+                    return Err(err.into());
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(outcome) = pooled {
+            if let Some(report) = outcome.trace_report {
+                eprint!("{report}");
+            }
+            if let Some(t0) = trace_start {
+                eprintln!(
+                    "  pool_client_e2e:     {:7.3} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Ok(outcome.exit_code)
+        } else {
+            let dir = store.snapshot(name)?;
+            let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
+            let io_cfg = RunIo {
+                stdout: Box::new(io::stdout()),
+                enable_stdin: true,
+                stdin_fd: None,
+                timeout,
+                trace_startup: trace_start,
+            };
+            cowsh_vmm::thaw_and_run_with_io(&dir, wake, io_cfg)
+        }
     };
     if let Some(guard) = &mut raw_guard {
         guard.restore()?;
@@ -284,7 +368,75 @@ fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-fn bench(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
+struct TempPoolGuard<'a> {
+    store: &'a Store,
+    snapshot: &'a str,
+    active: bool,
+}
+
+impl Drop for TempPoolGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = pool::stop_if_running(self.store, self.snapshot);
+        }
+    }
+}
+
+fn pool_start(
+    snapshot: &str,
+    size: usize,
+    foreground: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    store.ensure()?;
+    ensure_snapshot(snapshot, &store)?;
+    if foreground {
+        println!("Starting foreground pool for `{snapshot}` ({size} workers)...");
+        pool::run_coordinator(snapshot, size, None)?;
+        return Ok(());
+    }
+    let status = pool::start_daemon(&store, snapshot, size)?;
+    println!(
+        "Pool running for `{}` ({}/{} ready, pid {}, socket {})",
+        status.snapshot,
+        status.ready,
+        status.target_size,
+        status.pid,
+        status.socket.display()
+    );
+    Ok(())
+}
+
+fn pool_status(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    if let Some(status) = pool::query_status(&store, snapshot)? {
+        println!(
+            "Pool running for `{}` (ready: {}/{}, warming: {}, busy: {}, pid: {}, socket: {})",
+            status.snapshot,
+            status.ready,
+            status.target_size,
+            status.warming,
+            status.busy,
+            status.pid,
+            status.socket.display()
+        );
+    } else {
+        println!("Pool for `{snapshot}` is not running");
+    }
+    Ok(())
+}
+
+fn pool_stop(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    if pool::stop_if_running(&store, snapshot)? {
+        println!("Stopped pool for `{snapshot}`");
+    } else {
+        println!("Pool for `{snapshot}` is not running");
+    }
+    Ok(())
+}
+
+fn bench(iterations: usize, include_pool: bool) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
     let (kernel, initrd) = resolve_base_images(&store)?;
     let default_snapshot = store.snapshot("default")?;
@@ -301,6 +453,7 @@ fn bench(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
         for iteration in 1..=iterations {
             let start = Instant::now();
             let status = Command::new(&executable)
+                .env("COWSH_NO_POOL", "1")
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -317,9 +470,83 @@ fn bench(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
     print_benchmark("Cold boot", &mut cold_ms);
     print_benchmark("CoW thaw", &mut thaw_ms);
     println!(
-        "Median speedup: {:.1}x",
+        "Median speedup (CoW thaw vs cold): {:.1}x",
         median(&cold_ms) / median(&thaw_ms)
     );
+
+    if include_pool {
+        let already_running = pool::query_status(&store, "default")?.is_some();
+        let mut _pool_guard = TempPoolGuard {
+            store: &store,
+            snapshot: "default",
+            active: false,
+        };
+        if !already_running {
+            let pool_size = std::env::var("COWSH_POOL_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| (1..=pool::MAX_POOL_SIZE).contains(&n))
+                .unwrap_or(pool::DEFAULT_POOL_SIZE);
+            pool::start_daemon(&store, "default", pool_size)?;
+            _pool_guard.active = true;
+        }
+
+        let mut pool_cli_ms = Vec::with_capacity(iterations);
+        for iteration in 1..=iterations {
+            let start = Instant::now();
+            let status = Command::new(&executable)
+                .args(["-s", "default", "-c", "true"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "pool CLI benchmark iteration {iteration} failed with {status}"
+                ))
+                .into());
+            }
+            pool_cli_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let client = pool::PoolClient::connect(&store, "default", "true")?;
+        let mut pool_direct_ms = Vec::with_capacity(iterations);
+        let mut direct_hits = 0usize;
+        for iteration in 1..=iterations {
+            let start = Instant::now();
+            let code = match client.exec_once()? {
+                Some(code) => {
+                    direct_hits += 1;
+                    code
+                }
+                None => {
+                    let wake = make_wake_packet(WakeMode::Exec, "true".to_owned(), 24, 80)?;
+                    let io_cfg = RunIo {
+                        stdout: Box::new(io::sink()),
+                        enable_stdin: false,
+                        stdin_fd: None,
+                        timeout: None,
+                        trace_startup: None,
+                    };
+                    cowsh_vmm::thaw_and_run_with_io(&default_snapshot, wake, io_cfg)?
+                }
+            };
+            if code != 0 {
+                return Err(io::Error::other(format!(
+                    "pool direct benchmark iteration {iteration} exited {code}"
+                ))
+                .into());
+            }
+            pool_direct_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        print_benchmark("Pool (CLI)", &mut pool_cli_ms);
+        print_benchmark("Pool (direct socket)", &mut pool_direct_ms);
+        println!(
+            "Direct pool hits: {direct_hits}/{iterations}; median speedup vs cold: CLI {:.1}x, direct {:.1}x",
+            median(&cold_ms) / median(&pool_cli_ms),
+            median(&cold_ms) / median(&pool_direct_ms),
+        );
+    }
     Ok(())
 }
 
@@ -376,6 +603,7 @@ fn snapshot_list() -> io::Result<()> {
 
 fn snapshot_remove(name: &str) -> io::Result<()> {
     let store = Store::open()?;
+    let _ = pool::stop_if_running(&store, name);
     let dir = store.snapshot(name)?;
     snapshot::remove_snapshot_dir(&dir)
 }

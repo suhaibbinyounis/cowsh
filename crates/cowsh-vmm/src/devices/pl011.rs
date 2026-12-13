@@ -80,6 +80,12 @@ impl Pl011 {
         self.muted = muted;
     }
 
+    pub fn set_sink(&mut self, mut sink: Box<dyn Write + Send>) {
+        let _ = self.sink.flush();
+        let _ = sink.flush();
+        self.sink = sink;
+    }
+
     pub fn push_rx(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

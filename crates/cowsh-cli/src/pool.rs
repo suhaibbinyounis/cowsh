@@ -1,0 +1,1526 @@
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use cowsh_vmm::protocol::WakeMode;
+use cowsh_vmm::{PrewarmedVm, RunIo, current_unix_time};
+use serde_json::{Value, json};
+
+use crate::store::Store;
+
+pub const DEFAULT_POOL_SIZE: usize = 4;
+pub const MAX_POOL_SIZE: usize = 32;
+
+const POOL_MAGIC: &[u8; 4] = b"CWPL";
+const PROTOCOL_VERSION: u8 = 1;
+const WORKER_CHANNEL_FD: RawFd = 3;
+const READY_PIPE_FD: RawFd = 4;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_SCM_FDS: usize = 4;
+
+const OP_EXEC: u8 = 1;
+const OP_STATUS: u8 = 2;
+const OP_RELOAD: u8 = 3;
+const OP_STOP: u8 = 4;
+
+const WORKER_READY: u8 = b'R';
+const WORKER_ERR: u8 = b'E';
+
+const RESP_EXIT: u8 = 0;
+const RESP_BUSY: u8 = 1;
+const RESP_STALE: u8 = 2;
+const RESP_ERROR: u8 = 3;
+const RESP_STATUS: u8 = 4;
+const RESP_OK: u8 = 5;
+
+const ERR_KIND_OTHER: u8 = 0;
+const ERR_KIND_TIMED_OUT: u8 = 1;
+
+static STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
+static SIGPIPE_INIT: Once = Once::new();
+
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOP_SIGNALED.store(true, Ordering::SeqCst);
+}
+
+fn ignore_sigpipe() {
+    SIGPIPE_INIT.call_once(|| unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    });
+}
+
+fn install_stop_signals() {
+    STOP_SIGNALED.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_stop_signal as *const () as usize;
+        sa.sa_flags = 0; // Leave SA_RESTART clear so poll() wakes immediately with EINTR.
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolStatus {
+    pub snapshot: String,
+    pub pid: u32,
+    pub target_size: usize,
+    pub ready: usize,
+    pub warming: usize,
+    pub busy: usize,
+    pub socket: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub exit_code: i32,
+    pub trace_report: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecRequest {
+    mode: WakeMode,
+    rows: u16,
+    cols: u16,
+    enable_stdin: bool,
+    timeout: Option<Duration>,
+    trace_startup: bool,
+    command: String,
+    env: Vec<String>,
+}
+
+impl ExecRequest {
+    fn encode_frame(&self) -> io::Result<Vec<u8>> {
+        let cmd_bytes = self.command.as_bytes();
+        let cmd_len = u32::try_from(cmd_bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command too long"))?;
+        let env_count = u32::try_from(self.env.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many env vars"))?;
+        let timeout_ms: u64 = match self.timeout {
+            None => 0,
+            Some(d) => d.as_millis().clamp(1, u64::MAX as u128) as u64,
+        };
+        let mut out = Vec::with_capacity(64 + cmd_bytes.len());
+        out.extend_from_slice(POOL_MAGIC);
+        out.push(PROTOCOL_VERSION);
+        out.push(OP_EXEC);
+        out.push(self.mode as u8);
+        out.extend_from_slice(&self.rows.to_le_bytes());
+        out.extend_from_slice(&self.cols.to_le_bytes());
+        out.push(u8::from(self.enable_stdin));
+        out.extend_from_slice(&timeout_ms.to_le_bytes());
+        out.push(u8::from(self.trace_startup));
+        out.extend_from_slice(&cmd_len.to_le_bytes());
+        out.extend_from_slice(cmd_bytes);
+        out.extend_from_slice(&env_count.to_le_bytes());
+        for entry in &self.env {
+            let b = entry.as_bytes();
+            let len = u32::try_from(b.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "env var too long"))?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        if out.len() > MAX_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "exec request exceeds pool frame limit",
+            ));
+        }
+        Ok(out)
+    }
+
+    fn decode_payload(mut buf: &[u8]) -> io::Result<Self> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
+            if b.len() < n {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated pool exec request",
+                ));
+            }
+            let (head, tail) = b.split_at(n);
+            *b = tail;
+            Ok(head)
+        }
+        let mode = WakeMode::from_u8(take(&mut buf, 1)?[0])?;
+        let rows = u16::from_le_bytes(take(&mut buf, 2)?.try_into().unwrap());
+        let cols = u16::from_le_bytes(take(&mut buf, 2)?.try_into().unwrap());
+        let enable_stdin = take(&mut buf, 1)?[0] != 0;
+        let timeout_ms = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
+        let timeout = (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms));
+        let trace_startup = take(&mut buf, 1)?[0] != 0;
+        let cmd_len = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+        let cmd_bytes = take(&mut buf, cmd_len)?;
+        let command = String::from_utf8(cmd_bytes.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 pool command"))?;
+        let env_count = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+        let mut env = Vec::with_capacity(env_count.min(64));
+        for _ in 0..env_count {
+            let len = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+            let bytes = take(&mut buf, len)?;
+            let s = String::from_utf8(bytes.to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 pool env"))?;
+            env.push(s);
+        }
+        if !buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in pool exec request",
+            ));
+        }
+        Ok(Self {
+            mode,
+            rows,
+            cols,
+            enable_stdin,
+            timeout,
+            trace_startup,
+            command,
+            env,
+        })
+    }
+}
+
+fn encode_control_frame(op: u8) -> [u8; 6] {
+    [
+        POOL_MAGIC[0],
+        POOL_MAGIC[1],
+        POOL_MAGIC[2],
+        POOL_MAGIC[3],
+        PROTOCOL_VERSION,
+        op,
+    ]
+}
+
+fn decode_header(frame: &[u8]) -> io::Result<(u8, &[u8])> {
+    if frame.len() < 6 || &frame[0..4] != POOL_MAGIC || frame[4] != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pool protocol header",
+        ));
+    }
+    Ok((frame[5], &frame[6..]))
+}
+
+#[repr(C, align(8))]
+struct CmsgStorage([u8; 128]);
+
+fn send_frame_with_fds(sock: &UnixStream, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES || fds.len() > MAX_SCM_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid pool frame or fd count",
+        ));
+    }
+    let len_hdr = (payload.len() as u32).to_le_bytes();
+    let total_len = 4 + payload.len();
+
+    let mut iov = [
+        libc::iovec {
+            iov_base: len_hdr.as_ptr() as *mut libc::c_void,
+            iov_len: 4,
+        },
+        libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        },
+    ];
+
+    let mut cmsg_buf = CmsgStorage([0u8; 128]);
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = 2;
+
+    if !fds.is_empty() {
+        let data_len = std::mem::size_of_val(fds) as libc::c_uint;
+        let space = unsafe { libc::CMSG_SPACE(data_len) } as usize;
+        assert!(space <= cmsg_buf.0.len());
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        msg.msg_controllen = space as libc::socklen_t;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                data_len as usize,
+            );
+        }
+    }
+
+    let sent = loop {
+        let rc = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc as usize;
+    };
+
+    if sent == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "zero-byte sendmsg on pool stream",
+        ));
+    }
+
+    if sent < total_len {
+        let mut s = sock;
+        if sent < 4 {
+            s.write_all(&len_hdr[sent..])?;
+            s.write_all(payload)?;
+        } else {
+            s.write_all(&payload[sent - 4..])?;
+        }
+    }
+    Ok(())
+}
+
+fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+    let mut first = [0u8; 4096];
+    let mut iov = [libc::iovec {
+        iov_base: first.as_mut_ptr().cast(),
+        iov_len: first.len(),
+    }];
+    let mut cmsg_buf = CmsgStorage([0u8; 128]);
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov.as_mut_ptr();
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.0.len() as libc::socklen_t;
+
+    let n = loop {
+        let rc = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc as usize;
+    };
+
+    let mut received_fds = Vec::new();
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let total_len = (*cmsg).cmsg_len as usize;
+                if total_len >= hdr_len {
+                    let data_bytes = total_len - hdr_len;
+                    let fd_size = std::mem::size_of::<RawFd>();
+                    let count = data_bytes / fd_size;
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    for i in 0..count {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data_ptr.add(i * fd_size),
+                            (&mut fd as *mut RawFd).cast::<u8>(),
+                            fd_size,
+                        );
+                        if fd >= 0 {
+                            let owned = OwnedFd::from_raw_fd(fd);
+                            let _ = set_cloexec(owned.as_raw_fd());
+                            received_fds.push(owned);
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "pool peer closed socket",
+        ));
+    }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pool control message truncated",
+        ));
+    }
+
+    let mut hdr_and_head = Vec::with_capacity(n.max(4));
+    hdr_and_head.extend_from_slice(&first[..n]);
+    let mut s = sock;
+    if hdr_and_head.len() < 4 {
+        let need = 4 - hdr_and_head.len();
+        let old = hdr_and_head.len();
+        hdr_and_head.resize(4, 0);
+        s.read_exact(&mut hdr_and_head[old..4])?;
+        let _ = need;
+    }
+    let payload_len = u32::from_le_bytes(hdr_and_head[..4].try_into().unwrap()) as usize;
+    if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid pool frame length {payload_len}"),
+        ));
+    }
+    let mut payload = vec![0u8; payload_len];
+    let have = (hdr_and_head.len() - 4).min(payload_len);
+    payload[..have].copy_from_slice(&hdr_and_head[4..4 + have]);
+    if have < payload_len {
+        s.read_exact(&mut payload[have..])?;
+    }
+    Ok((payload, received_fds))
+}
+
+fn send_frame(sock: &UnixStream, payload: &[u8]) -> io::Result<()> {
+    send_frame_with_fds(sock, payload, &[])
+}
+
+fn recv_frame(sock: &UnixStream) -> io::Result<Vec<u8>> {
+    let (payload, fds) = recv_frame_with_fds(sock)?;
+    drop(fds);
+    Ok(payload)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ManifestStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl ManifestStamp {
+    fn capture(snapshot_dir: &Path) -> io::Result<Self> {
+        let meta = fs::metadata(snapshot_dir.join("manifest.json"))?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+}
+
+struct WarmingWorker {
+    child: Child,
+    sock: UnixStream,
+    generation: u64,
+}
+
+struct ReadyWorker {
+    child: Child,
+    sock: UnixStream,
+    generation: u64,
+}
+
+struct Coordinator {
+    snapshot: String,
+    snapshot_dir: PathBuf,
+    sock_path: PathBuf,
+    pid_path: PathBuf,
+    executable: PathBuf,
+    target_size: usize,
+    listener: UnixListener,
+    _lock_file: File,
+    stamp: Option<ManifestStamp>,
+    generation: u64,
+    warming: Vec<WarmingWorker>,
+    ready: VecDeque<ReadyWorker>,
+    busy: Vec<Child>,
+    reload_waiters: Vec<UnixStream>,
+    ready_pipe: Option<File>,
+    initial_failures: usize,
+}
+
+impl Coordinator {
+    fn spawn_worker(&mut self) -> io::Result<()> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let host_fd = fds[0];
+        let child_fd = fds[1];
+        if let Err(err) = set_cloexec(host_fd).and_then(|()| set_cloexec(child_fd)) {
+            unsafe {
+                libc::close(host_fd);
+                libc::close(child_fd);
+            }
+            return Err(err);
+        }
+
+        let mut cmd = Command::new(&self.executable);
+        cmd.arg("__pool-worker")
+            .arg("--snapshot")
+            .arg(&self.snapshot)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+
+        unsafe {
+            cmd.pre_exec(move || {
+                if child_fd != WORKER_CHANNEL_FD && libc::dup2(child_fd, WORKER_CHANNEL_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(WORKER_CHANNEL_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                unsafe {
+                    libc::close(host_fd);
+                    libc::close(child_fd);
+                }
+                return Err(err);
+            }
+        };
+        unsafe {
+            libc::close(child_fd);
+        }
+        let sock = unsafe { UnixStream::from_raw_fd(host_fd) };
+        self.warming.push(WarmingWorker {
+            child,
+            sock,
+            generation: self.generation,
+        });
+        Ok(())
+    }
+
+    fn refill(&mut self) {
+        let active_matching = self
+            .ready
+            .iter()
+            .filter(|w| w.generation == self.generation)
+            .count()
+            + self
+                .warming
+                .iter()
+                .filter(|w| w.generation == self.generation)
+                .count();
+        for _ in active_matching..self.target_size {
+            if let Err(err) = self.spawn_worker() {
+                eprintln!("cowsh pool: failed to spawn worker: {err}");
+                break;
+            }
+        }
+    }
+
+    fn reap_children(&mut self) {
+        self.busy
+            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+    }
+
+    fn discard_stale_workers(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        for w in self.ready.drain(..) {
+            drop(w.sock);
+            self.busy.push(w.child);
+        }
+        for mut w in self.warming.drain(..) {
+            drop(w.sock);
+            let _ = w.child.kill();
+            self.busy.push(w.child);
+        }
+    }
+
+    fn maybe_notify_ready(&mut self) {
+        if let Some(mut pipe) = self.ready_pipe.take() {
+            let ready_now = self
+                .ready
+                .iter()
+                .filter(|w| w.generation == self.generation)
+                .count();
+            if ready_now >= self.target_size {
+                let _ = pipe.write_all(b"OK\n");
+                let _ = pipe.flush();
+                return;
+            }
+            if self.warming.is_empty() && ready_now == 0 && self.initial_failures > 0 {
+                let _ = pipe.write_all(b"ERR:workers failed to warm snapshot\n");
+                let _ = pipe.flush();
+                STOP_SIGNALED.store(true, Ordering::SeqCst);
+                return;
+            }
+            self.ready_pipe = Some(pipe);
+        }
+
+        if !self.reload_waiters.is_empty()
+            && self.warming.iter().all(|w| w.generation != self.generation)
+        {
+            for waiter in self.reload_waiters.drain(..) {
+                let _ = send_frame(&waiter, &[RESP_OK]);
+            }
+        }
+    }
+
+    fn handle_warming_events(&mut self, ready_indices: Vec<usize>) {
+        // Process in reverse index order so swap_remove preserves earlier indices.
+        for idx in ready_indices.into_iter().rev() {
+            let mut w = self.warming.swap_remove(idx);
+            match recv_frame(&w.sock) {
+                Ok(frame) if frame.first() == Some(&WORKER_READY) => {
+                    if w.generation == self.generation {
+                        self.ready.push_back(ReadyWorker {
+                            child: w.child,
+                            sock: w.sock,
+                            generation: w.generation,
+                        });
+                    } else {
+                        drop(w.sock);
+                        let _ = w.child.kill();
+                        self.busy.push(w.child);
+                    }
+                }
+                Ok(frame) if frame.first() == Some(&WORKER_ERR) => {
+                    let msg = String::from_utf8_lossy(&frame[1..]);
+                    eprintln!(
+                        "cowsh pool: worker failed to warm `{}`: {msg}",
+                        self.snapshot
+                    );
+                    self.initial_failures += 1;
+                    drop(w.sock);
+                    self.busy.push(w.child);
+                }
+                Ok(_) | Err(_) => {
+                    self.initial_failures += 1;
+                    drop(w.sock);
+                    let _ = w.child.kill();
+                    self.busy.push(w.child);
+                }
+            }
+        }
+    }
+
+    fn handle_ready_hup(&mut self, hup_indices: Vec<usize>) {
+        for idx in hup_indices.into_iter().rev() {
+            if let Some(mut w) = self.ready.remove(idx) {
+                drop(w.sock);
+                let _ = w.child.kill();
+                self.busy.push(w.child);
+            }
+        }
+    }
+
+    fn handle_client(&mut self, client: UnixStream) {
+        let _ = client.set_nonblocking(false);
+        let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = client.set_write_timeout(Some(Duration::from_millis(250)));
+
+        let Ok((frame, fds)) = recv_frame_with_fds(&client) else {
+            return;
+        };
+        let Ok((op, body)) = decode_header(&frame) else {
+            let _ = send_frame(&client, &[RESP_ERROR]);
+            return;
+        };
+
+        match op {
+            OP_STATUS => {
+                drop(fds);
+                let payload = json!({
+                    "snapshot": self.snapshot,
+                    "pid": std::process::id(),
+                    "target_size": self.target_size,
+                    "ready": self.ready.len(),
+                    "warming": self.warming.len(),
+                    "busy": self.busy.len(),
+                });
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                let mut resp = Vec::with_capacity(1 + bytes.len());
+                resp.push(RESP_STATUS);
+                resp.extend_from_slice(&bytes);
+                let _ = send_frame(&client, &resp);
+            }
+            OP_STOP => {
+                drop(fds);
+                let _ = send_frame(&client, &[RESP_OK]);
+                STOP_SIGNALED.store(true, Ordering::SeqCst);
+            }
+            OP_RELOAD => {
+                drop(fds);
+                self.stamp = ManifestStamp::capture(&self.snapshot_dir).ok();
+                self.discard_stale_workers();
+                self.refill();
+                if self.warming.is_empty() {
+                    let _ = send_frame(&client, &[RESP_OK]);
+                } else {
+                    let _ = client.set_read_timeout(None);
+                    let _ = client.set_write_timeout(None);
+                    self.reload_waiters.push(client);
+                }
+            }
+            OP_EXEC => {
+                if fds.len() != 2 || ExecRequest::decode_payload(body).is_err() {
+                    let _ = send_frame(&client, &[RESP_ERROR]);
+                    return;
+                }
+                match ManifestStamp::capture(&self.snapshot_dir) {
+                    Ok(cur) if self.stamp.as_ref() == Some(&cur) => {}
+                    Ok(cur) => {
+                        self.stamp = Some(cur);
+                        self.discard_stale_workers();
+                        self.refill();
+                        let _ = send_frame(&client, &[RESP_STALE]);
+                        return;
+                    }
+                    Err(_) => {
+                        self.discard_stale_workers();
+                        let _ = send_frame(&client, &[RESP_STALE]);
+                        return;
+                    }
+                }
+
+                // Clear short coordinator timeout before transferring client_fd to worker, since
+                // guest commands may run indefinitely (subject to user --timeout).
+                let _ = client.set_read_timeout(None);
+                let _ = client.set_write_timeout(None);
+
+                let pass_fds = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), client.as_raw_fd()];
+                let mut dispatched = false;
+                while let Some(mut worker) = self.ready.pop_front() {
+                    if worker.generation != self.generation {
+                        drop(worker.sock);
+                        let _ = worker.child.kill();
+                        self.busy.push(worker.child);
+                        continue;
+                    }
+                    if send_frame_with_fds(&worker.sock, &frame, &pass_fds).is_ok() {
+                        drop(worker.sock);
+                        self.busy.push(worker.child);
+                        dispatched = true;
+                        break;
+                    }
+                    drop(worker.sock);
+                    let _ = worker.child.kill();
+                    self.busy.push(worker.child);
+                }
+                if dispatched {
+                    self.refill();
+                } else {
+                    let _ = send_frame(&client, &[RESP_BUSY]);
+                    self.refill();
+                }
+            }
+            _ => {
+                drop(fds);
+                let _ = send_frame(&client, &[RESP_ERROR]);
+            }
+        }
+    }
+
+    fn run(mut self) -> io::Result<()> {
+        self.refill();
+        while !STOP_SIGNALED.load(Ordering::SeqCst) {
+            self.reap_children();
+            self.maybe_notify_ready();
+            if STOP_SIGNALED.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let warming_start = 1usize;
+            let ready_start = warming_start + self.warming.len();
+            let mut pollfds = Vec::with_capacity(ready_start + self.ready.len());
+            pollfds.push(libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for w in &self.warming {
+                pollfds.push(libc::pollfd {
+                    fd: w.sock.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            for w in &self.ready {
+                pollfds.push(libc::pollfd {
+                    fd: w.sock.as_raw_fd(),
+                    events: 0,
+                    revents: 0,
+                });
+            }
+
+            let timeout_ms = if self.busy.is_empty() && self.warming.is_empty() {
+                -1
+            } else {
+                50
+            };
+            let rc = unsafe {
+                libc::poll(
+                    pollfds.as_mut_ptr(),
+                    pollfds.len() as libc::nfds_t,
+                    timeout_ms,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let ready_indices: Vec<usize> = (0..self.warming.len())
+                .filter(|&i| {
+                    pollfds[warming_start + i].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)
+                        != 0
+                })
+                .collect();
+            let hup_indices: Vec<usize> = (0..self.ready.len())
+                .filter(|&i| {
+                    pollfds[ready_start + i].revents
+                        & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0
+                })
+                .collect();
+
+            if !ready_indices.is_empty() {
+                self.handle_warming_events(ready_indices);
+            }
+            if !hup_indices.is_empty() {
+                self.handle_ready_hup(hup_indices);
+                self.refill();
+            }
+
+            if (pollfds[0].revents & libc::POLLIN) != 0 {
+                loop {
+                    match self.listener.accept() {
+                        Ok((stream, _)) => self.handle_client(stream),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                    if STOP_SIGNALED.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_file(&self.pid_path);
+        self.generation = self.generation.saturating_add(1);
+        for mut w in self.warming.drain(..) {
+            drop(w.sock);
+            let _ = w.child.kill();
+            let _ = w.child.wait();
+        }
+        for mut w in self.ready.drain(..) {
+            // Closing the channel socket tells idle standby workers to exit cleanly.
+            drop(w.sock);
+            let _ = w.child.wait();
+        }
+        for mut child in self.busy.drain(..) {
+            // Reap any already-exited workers without killing or blocking in-flight sessions.
+            let _ = child.try_wait();
+        }
+    }
+}
+
+pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
+    ignore_sigpipe();
+    if unsafe { libc::fcntl(WORKER_CHANNEL_FD, libc::F_GETFD) } < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing inherited pool worker channel fd",
+        ));
+    }
+    let _ = set_cloexec(WORKER_CHANNEL_FD);
+    let channel = unsafe { UnixStream::from_raw_fd(WORKER_CHANNEL_FD) };
+
+    let store = Store::open()?;
+    let snapshot_dir = store.snapshot(snapshot_name)?;
+    let vm = match PrewarmedVm::prepare(&snapshot_dir, None) {
+        Ok(vm) => vm,
+        Err(err) => {
+            let mut msg = Vec::new();
+            msg.push(WORKER_ERR);
+            msg.extend_from_slice(err.to_string().as_bytes());
+            let _ = send_frame(&channel, &msg);
+            return Err(err);
+        }
+    };
+
+    if send_frame(&channel, &[WORKER_READY]).is_err() {
+        return Ok(());
+    }
+
+    let Ok((frame, fds)) = recv_frame_with_fds(&channel) else {
+        // Coordinator stopped or reloaded cleanly before dispatching to this worker.
+        return Ok(());
+    };
+    drop(channel);
+
+    let Ok((op, body)) = decode_header(&frame) else {
+        return Ok(());
+    };
+    if op != OP_EXEC || fds.len() != 3 {
+        return Ok(());
+    }
+    let mut fds = fds.into_iter();
+    let stdin_owned = fds.next().unwrap();
+    let stdout_owned = fds.next().unwrap();
+    let client_owned = fds.next().unwrap();
+    let client_sock = UnixStream::from(client_owned);
+
+    let req = match ExecRequest::decode_payload(body) {
+        Ok(req) => req,
+        Err(err) => {
+            send_error_reply(&client_sock, &err);
+            return Err(err);
+        }
+    };
+
+    let mut entropy = [0u8; 64];
+    if unsafe { libc::getentropy(entropy.as_mut_ptr().cast(), entropy.len()) } != 0 {
+        let err = io::Error::last_os_error();
+        send_error_reply(&client_sock, &err);
+        return Err(err);
+    }
+    let (unix_sec, unix_nsec) = match current_unix_time() {
+        Ok(t) => t,
+        Err(err) => {
+            send_error_reply(&client_sock, &err);
+            return Err(err);
+        }
+    };
+    let wake = cowsh_vmm::protocol::WakePacket {
+        entropy,
+        unix_sec,
+        unix_nsec,
+        mode: req.mode,
+        rows: req.rows,
+        cols: req.cols,
+        command: req.command,
+        env: req.env,
+    };
+
+    let trace_start = req.trace_startup.then(Instant::now);
+    let stdout_file = File::from(stdout_owned);
+    let io_cfg = RunIo {
+        stdout: Box::new(stdout_file),
+        enable_stdin: req.enable_stdin,
+        stdin_fd: Some(stdin_owned.as_raw_fd()),
+        timeout: req.timeout,
+        trace_startup: trace_start,
+    };
+
+    match vm.run_traced(wake, io_cfg, "pool-thaw") {
+        Ok((code, trace_report)) => {
+            let mut reply = Vec::with_capacity(64);
+            reply.push(RESP_EXIT);
+            reply.extend_from_slice(&code.to_le_bytes());
+            if let Some(report) = trace_report {
+                reply.extend_from_slice(report.as_bytes());
+            }
+            let _ = send_frame(&client_sock, &reply);
+        }
+        Err(err) => {
+            send_error_reply(&client_sock, &err);
+        }
+    }
+    drop(stdin_owned);
+    Ok(())
+}
+
+fn send_error_reply(sock: &UnixStream, err: &io::Error) {
+    let mut reply = Vec::with_capacity(64);
+    reply.push(RESP_ERROR);
+    reply.push(if err.kind() == io::ErrorKind::TimedOut {
+        ERR_KIND_TIMED_OUT
+    } else {
+        ERR_KIND_OTHER
+    });
+    reply.extend_from_slice(err.to_string().as_bytes());
+    let _ = send_frame(sock, &reply);
+}
+
+pub fn run_coordinator(
+    snapshot_name: &str,
+    size: usize,
+    ready_fd: Option<RawFd>,
+) -> io::Result<()> {
+    ignore_sigpipe();
+    install_stop_signals();
+    if size == 0 || size > MAX_POOL_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pool size must be between 1 and {MAX_POOL_SIZE}"),
+        ));
+    }
+
+    let store = Store::open()?;
+    store.ensure_run_dir()?;
+    let snapshot_dir = store.snapshot(snapshot_name)?;
+    let sock_path = store.pool_socket(snapshot_name)?;
+    let pid_path = store.pool_pid(snapshot_name)?;
+    let lock_path = store.pool_lock(snapshot_name)?;
+
+    let ready_pipe = ready_fd.map(|fd| {
+        let _ = set_cloexec(fd);
+        unsafe { File::from_raw_fd(fd) }
+    });
+
+    let fail = |mut pipe: Option<File>, err: io::Error| -> io::Result<()> {
+        if let Some(ref mut p) = pipe {
+            let _ = writeln!(p, "ERR:{err}");
+            let _ = p.flush();
+        }
+        Err(err)
+    };
+
+    let lock_file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => return fail(ready_pipe, e),
+    };
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("pool coordinator for `{snapshot_name}` is already active"),
+        );
+        return fail(ready_pipe, err);
+    }
+
+    let stamp = match ManifestStamp::capture(&snapshot_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            return fail(
+                ready_pipe,
+                io::Error::new(
+                    e.kind(),
+                    format!("snapshot `{snapshot_name}` not ready: {e}"),
+                ),
+            );
+        }
+    };
+
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(e) => return fail(ready_pipe, e),
+    };
+    if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&sock_path);
+        return fail(ready_pipe, e);
+    }
+    if let Err(e) = listener.set_nonblocking(true) {
+        let _ = fs::remove_file(&sock_path);
+        return fail(ready_pipe, e);
+    }
+    let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
+    let _ = fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600));
+
+    let executable = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_file(&pid_path);
+            return fail(ready_pipe, e);
+        }
+    };
+
+    let coord = Coordinator {
+        snapshot: snapshot_name.to_owned(),
+        snapshot_dir,
+        sock_path,
+        pid_path,
+        executable,
+        target_size: size,
+        listener,
+        _lock_file: lock_file,
+        stamp: Some(stamp),
+        generation: 1,
+        warming: Vec::new(),
+        ready: VecDeque::with_capacity(size),
+        busy: Vec::new(),
+        reload_waiters: Vec::new(),
+        ready_pipe,
+        initial_failures: 0,
+    };
+    coord.run()
+}
+
+pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Result<PoolStatus> {
+    if size == 0 || size > MAX_POOL_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pool size must be between 1 and {MAX_POOL_SIZE}"),
+        ));
+    }
+    store.ensure_run_dir()?;
+    if let Some(status) = query_status(store, snapshot_name)? {
+        return Ok(status);
+    }
+
+    let mut pipe_fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ready_rd = pipe_fds[0];
+    let ready_wr = pipe_fds[1];
+    if let Err(err) = set_cloexec(ready_rd).and_then(|()| set_cloexec(ready_wr)) {
+        unsafe {
+            libc::close(ready_rd);
+            libc::close(ready_wr);
+        }
+        return Err(err);
+    }
+
+    let log_path = store.pool_log(snapshot_name)?;
+    let log_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&log_path)?;
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("__pool-coordinator")
+        .arg("--snapshot")
+        .arg(snapshot_name)
+        .arg("--size")
+        .arg(size.to_string())
+        .arg("--ready-fd")
+        .arg(READY_PIPE_FD.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log_file));
+
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = libc::setsid();
+            if ready_wr != READY_PIPE_FD && libc::dup2(ready_wr, READY_PIPE_FD) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(READY_PIPE_FD, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            unsafe {
+                libc::close(ready_rd);
+                libc::close(ready_wr);
+            }
+            return Err(err);
+        }
+    };
+    unsafe {
+        libc::close(ready_wr);
+    }
+    let mut pipe_file = unsafe { File::from_raw_fd(ready_rd) };
+    let mut status_line = String::new();
+    let _ = pipe_file.read_to_string(&mut status_line);
+
+    if status_line.trim() == "OK"
+        && let Some(status) = query_status(store, snapshot_name)?
+    {
+        return Ok(status);
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let msg = status_line
+        .trim()
+        .strip_prefix("ERR:")
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            fs::read_to_string(&log_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "pool coordinator exited before becoming ready".to_owned())
+        });
+    Err(io::Error::other(msg))
+}
+
+fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStream>> {
+    ignore_sigpipe();
+    let sock_path = store.pool_socket(snapshot_name)?;
+    match UnixStream::connect(&sock_path) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn query_status(store: &Store, snapshot_name: &str) -> io::Result<Option<PoolStatus>> {
+    let sock_path = store.pool_socket(snapshot_name)?;
+    let Some(stream) = connect_pool(store, snapshot_name)? else {
+        return Ok(None);
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if send_frame(&stream, &encode_control_frame(OP_STATUS)).is_err() {
+        return Ok(None);
+    }
+    let Ok(reply) = recv_frame(&stream) else {
+        return Ok(None);
+    };
+    if reply.first() != Some(&RESP_STATUS) {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_slice(&reply[1..])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(PoolStatus {
+        snapshot: v["snapshot"].as_str().unwrap_or(snapshot_name).to_owned(),
+        pid: v["pid"].as_u64().unwrap_or(0) as u32,
+        target_size: v["target_size"].as_u64().unwrap_or(0) as usize,
+        ready: v["ready"].as_u64().unwrap_or(0) as usize,
+        warming: v["warming"].as_u64().unwrap_or(0) as usize,
+        busy: v["busy"].as_u64().unwrap_or(0) as usize,
+        socket: sock_path,
+    }))
+}
+
+pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
+    let sock_path = store.pool_socket(snapshot_name)?;
+    let pid_path = store.pool_pid(snapshot_name)?;
+    let Some(stream) = connect_pool(store, snapshot_name)? else {
+        if sock_path.exists() {
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_file(&pid_path);
+        }
+        return Ok(false);
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    send_frame(&stream, &encode_control_frame(OP_STOP))?;
+    let _ = recv_frame(&stream);
+    for _ in 0..40 {
+        if !sock_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(true)
+}
+
+pub fn reload_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
+    let Some(stream) = connect_pool(store, snapshot_name)? else {
+        return Ok(false);
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    send_frame(&stream, &encode_control_frame(OP_RELOAD))?;
+    let _ = recv_frame(&stream);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_exec(
+    store: &Store,
+    snapshot_name: &str,
+    mode: WakeMode,
+    command: &str,
+    rows: u16,
+    cols: u16,
+    env: &[String],
+    stdin_fd: RawFd,
+    stdout_fd: RawFd,
+    enable_stdin: bool,
+    timeout: Option<Duration>,
+    trace_startup: bool,
+) -> io::Result<Option<ExecOutcome>> {
+    if unsafe { libc::fcntl(stdin_fd, libc::F_GETFD) } < 0
+        || unsafe { libc::fcntl(stdout_fd, libc::F_GETFD) } < 0
+    {
+        return Ok(None);
+    }
+    let sock_path = store.pool_socket(snapshot_name)?;
+    exec_via_socket(
+        &sock_path,
+        mode,
+        command,
+        rows,
+        cols,
+        env,
+        stdin_fd,
+        stdout_fd,
+        enable_stdin,
+        timeout,
+        trace_startup,
+    )
+}
+
+pub struct PoolClient {
+    sock_path: PathBuf,
+    frame: Vec<u8>,
+    null_fd: File,
+}
+
+impl PoolClient {
+    pub fn connect(store: &Store, snapshot_name: &str, command: &str) -> io::Result<Self> {
+        ignore_sigpipe();
+        let sock_path = store.pool_socket(snapshot_name)?;
+        if !sock_path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("pool socket not found at {}", sock_path.display()),
+            ));
+        }
+        let null_fd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
+        let frame = ExecRequest {
+            mode: WakeMode::Exec,
+            rows: 24,
+            cols: 80,
+            enable_stdin: false,
+            timeout: None,
+            trace_startup: false,
+            command: command.to_owned(),
+            env: Vec::new(),
+        }
+        .encode_frame()?;
+        Ok(Self {
+            sock_path,
+            frame,
+            null_fd,
+        })
+    }
+
+    /// Executes one fresh pooled VM over the Unix socket, returning `Some(exit_code)` on a
+    /// pool hit or `None` if the pool returned BUSY/STALE before executing.
+    pub fn exec_once(&self) -> io::Result<Option<i32>> {
+        let null_raw = self.null_fd.as_raw_fd();
+        exec_encoded_via_socket(&self.sock_path, &self.frame, null_raw, null_raw)
+            .map(|opt| opt.map(|o| o.exit_code))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_via_socket(
+    sock_path: &Path,
+    mode: WakeMode,
+    command: &str,
+    rows: u16,
+    cols: u16,
+    env: &[String],
+    stdin_fd: RawFd,
+    stdout_fd: RawFd,
+    enable_stdin: bool,
+    timeout: Option<Duration>,
+    trace_startup: bool,
+) -> io::Result<Option<ExecOutcome>> {
+    ignore_sigpipe();
+    let frame = ExecRequest {
+        mode,
+        rows,
+        cols,
+        enable_stdin,
+        timeout,
+        trace_startup,
+        command: command.to_owned(),
+        env: env.to_vec(),
+    }
+    .encode_frame()?;
+    exec_encoded_via_socket(sock_path, &frame, stdin_fd, stdout_fd)
+}
+
+fn exec_encoded_via_socket(
+    sock_path: &Path,
+    frame: &[u8],
+    stdin_fd: RawFd,
+    stdout_fd: RawFd,
+) -> io::Result<Option<ExecOutcome>> {
+    let stream = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+
+    if let Err(err) = send_frame_with_fds(&stream, frame, &[stdin_fd, stdout_fd]) {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+
+    let reply = match recv_frame(&stream) {
+        Ok(r) => r,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    match reply.first().copied() {
+        Some(RESP_BUSY | RESP_STALE) => Ok(None),
+        Some(RESP_EXIT) => {
+            if reply.len() < 5 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated pool exit packet",
+                ));
+            }
+            let exit_code = i32::from_le_bytes(reply[1..5].try_into().unwrap());
+            let trace_report =
+                (reply.len() > 5).then(|| String::from_utf8_lossy(&reply[5..]).into_owned());
+            Ok(Some(ExecOutcome {
+                exit_code,
+                trace_report,
+            }))
+        }
+        Some(RESP_ERROR) => {
+            let kind = match reply.get(1).copied() {
+                Some(ERR_KIND_TIMED_OUT) => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Other,
+            };
+            let msg = if reply.len() > 2 {
+                String::from_utf8_lossy(&reply[2..]).into_owned()
+            } else {
+                "pooled VM execution failed".to_owned()
+            };
+            Err(io::Error::new(kind, msg))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unknown response from pool",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_request_roundtrips() {
+        let req = ExecRequest {
+            mode: WakeMode::Exec,
+            rows: 40,
+            cols: 120,
+            enable_stdin: true,
+            timeout: Some(Duration::from_millis(2500)),
+            trace_startup: true,
+            command: "echo hi".to_owned(),
+            env: vec!["TERM=xterm-256color".to_owned(), "TZ=UTC".to_owned()],
+        };
+        let encoded = req.encode_frame().unwrap();
+        let (op, body) = decode_header(&encoded).unwrap();
+        assert_eq!(op, OP_EXEC);
+        assert_eq!(ExecRequest::decode_payload(body).unwrap(), req);
+    }
+
+    #[test]
+    fn scm_rights_passes_multiple_fds_and_preserves_data() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pipe_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let pipe_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let req = ExecRequest {
+            mode: WakeMode::Interactive,
+            rows: 24,
+            cols: 80,
+            enable_stdin: false,
+            timeout: None,
+            trace_startup: false,
+            command: String::new(),
+            env: Vec::new(),
+        }
+        .encode_frame()
+        .unwrap();
+
+        send_frame_with_fds(&a, &req, &[pipe_rd.as_raw_fd(), pipe_wr.as_raw_fd()]).unwrap();
+        drop(pipe_rd);
+        drop(pipe_wr);
+
+        let (received, fds) = recv_frame_with_fds(&b).unwrap();
+        assert_eq!(received, req);
+        assert_eq!(fds.len(), 2);
+
+        let mut fds = fds.into_iter();
+        let mut rd = File::from(fds.next().unwrap());
+        let mut wr = File::from(fds.next().unwrap());
+        wr.write_all(b"COWSH_SCM_OK").unwrap();
+        drop(wr);
+
+        let mut buf = Vec::new();
+        rd.read_to_end(&mut buf).unwrap();
+        assert_eq!(&buf, b"COWSH_SCM_OK");
+    }
+}

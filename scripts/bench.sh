@@ -38,7 +38,7 @@ fi
 
 FREEZE_OUT="$("${BIN}" freeze)"
 echo "${FREEZE_OUT}"
-BENCH_OUT="$("${BIN}" bench)"
+BENCH_OUT="$("${BIN}" bench --pool)"
 echo "${BENCH_OUT}"
 
 CHIP="$(sysctl -n machdep.cpu.brand_string)"
@@ -62,16 +62,29 @@ thaw_m = re.search(
     r"CoW thaw: median ([0-9.]+) ms, p95 ([0-9.]+) ms, p99 ([0-9.]+) ms \(min [0-9.]+ ms, max [0-9.]+ ms, n=(\d+)\)",
     bench_out,
 )
-speedup_m = re.search(r"Median speedup: ([0-9.]+)x", bench_out)
+thaw_speedup_m = re.search(r"Median speedup \(CoW thaw vs cold\): ([0-9.]+)x", bench_out)
+pool_cli_m = re.search(
+    r"Pool \(CLI\): median ([0-9.]+) ms, p95 ([0-9.]+) ms, p99 ([0-9.]+) ms \(min [0-9.]+ ms, max [0-9.]+ ms, n=(\d+)\)",
+    bench_out,
+)
+pool_direct_m = re.search(
+    r"Pool \(direct socket\): median ([0-9.]+) ms, p95 ([0-9.]+) ms, p99 ([0-9.]+) ms \(min [0-9.]+ ms, max [0-9.]+ ms, n=(\d+)\)",
+    bench_out,
+)
+pool_speedup_m = re.search(
+    r"Direct pool hits: (\d+)/(\d+); median speedup vs cold: CLI ([0-9.]+)x, direct ([0-9.]+)x",
+    bench_out,
+)
 
-if not (freeze_m and cold_m and thaw_m and speedup_m):
+if not (freeze_m and cold_m and thaw_m and thaw_speedup_m and pool_cli_m and pool_direct_m and pool_speedup_m):
     raise SystemExit(f"failed to parse freeze/bench output:\n{freeze_out}\n{bench_out}")
 
 block = f"""<!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v{pkg_ver}`, `{chip}`, macOS `{macos_ver}`, `{date_utc}`):
-> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **{thaw_m.group(1)} ms** median / **{thaw_m.group(2)} ms** p95 / **{thaw_m.group(3)} ms** p99 (`n={thaw_m.group(4)}`)
+> - **Pooled direct socket (`cowsh pool` worker):** **{pool_direct_m.group(1)} ms** median / **{pool_direct_m.group(2)} ms** p95 / **{pool_direct_m.group(3)} ms** p99 (**{pool_speedup_m.group(4)}x** faster than cold boot, `n={pool_direct_m.group(4)}`, `{pool_speedup_m.group(1)}/{pool_speedup_m.group(2)}` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **{pool_cli_m.group(1)} ms** median / **{pool_cli_m.group(2)} ms** p95 / **{pool_cli_m.group(3)} ms** p99 (**{pool_speedup_m.group(3)}x** faster than cold boot, `n={pool_cli_m.group(4)}`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **{thaw_m.group(1)} ms** median / **{thaw_m.group(2)} ms** p95 / **{thaw_m.group(3)} ms** p99 (**{thaw_speedup_m.group(1)}x** faster than cold boot, `n={thaw_m.group(4)}`)
 > - **Cold boot (`cowsh --cold -c true`):** **{cold_m.group(1)} ms** median / **{cold_m.group(2)} ms** p95 / **{cold_m.group(3)} ms** p99 (`n={cold_m.group(4)}`)
-> - **Speedup:** **{speedup_m.group(1)}x** faster than cold boot
 > - **Initial snapshot freeze (`cowsh freeze`):** **{freeze_m.group(1)} ms** one-time setup (sparse `base.mem`: `{mem_disk}` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->"""
 

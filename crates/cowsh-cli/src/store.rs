@@ -29,10 +29,40 @@ impl Store {
         validate_name(name)?;
         Ok(self.snapshots().join(name))
     }
+    pub fn run_dir(&self) -> PathBuf {
+        self.root.join("run")
+    }
+    pub fn pool_socket(&self, name: &str) -> io::Result<PathBuf> {
+        validate_name(name)?;
+        Ok(self.run_dir().join(format!("pool-{name}.sock")))
+    }
+    pub fn pool_pid(&self, name: &str) -> io::Result<PathBuf> {
+        validate_name(name)?;
+        Ok(self.run_dir().join(format!("pool-{name}.pid")))
+    }
+    pub fn pool_lock(&self, name: &str) -> io::Result<PathBuf> {
+        validate_name(name)?;
+        Ok(self.run_dir().join(format!("pool-{name}.lock")))
+    }
+    pub fn pool_log(&self, name: &str) -> io::Result<PathBuf> {
+        validate_name(name)?;
+        Ok(self.run_dir().join(format!("pool-{name}.log")))
+    }
     pub fn ensure(&self) -> io::Result<()> {
         fs::create_dir_all(self.snapshots())?;
         fs::create_dir_all(self.root.join("kernels"))?;
         fs::create_dir_all(self.root.join("tmp"))?;
+        self.ensure_run_dir()?;
+        Ok(())
+    }
+    pub fn ensure_run_dir(&self) -> io::Result<()> {
+        let dir = self.run_dir();
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
         Ok(())
     }
 
