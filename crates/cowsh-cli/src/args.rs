@@ -7,6 +7,7 @@ pub enum Action {
         command: Option<String>,
         cold: bool,
         memory_mb: usize,
+        timeout_secs: Option<f64>,
     },
     Freeze {
         name: String,
@@ -41,6 +42,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             command: None,
             cold: false,
             memory_mb: 128,
+            timeout_secs: None,
         }),
         Some("--help" | "-h" | "help") => Ok(Action::Help),
         Some("--version" | "-V") => Ok(Action::Version),
@@ -57,6 +59,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut command = None;
     let mut cold = false;
     let mut memory_mb = 128usize;
+    let mut timeout_secs = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
@@ -65,6 +68,11 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "-c" => command = Some(args.next().ok_or("missing command after -c")?),
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
+            }
+            "-T" | "--timeout" => {
+                timeout_secs = Some(parse_timeout_secs(
+                    args.next().ok_or("missing value for --timeout")?,
+                )?);
             }
             "--" => {
                 if args.next().is_some() {
@@ -80,6 +88,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         command,
         cold,
         memory_mb,
+        timeout_secs,
     })
 }
 
@@ -126,14 +135,28 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     })
 }
 
+const MAX_MEMORY_MB: usize = 16 * 1024;
+
 fn parse_memory_mb(raw: String) -> Result<usize, String> {
     let mb: usize = raw
         .parse()
         .map_err(|_| "--memory must be a positive integer in megabytes")?;
-    if mb == 0 {
-        return Err("--memory must be greater than zero".into());
+    if mb == 0 || mb > MAX_MEMORY_MB {
+        return Err(format!(
+            "--memory must be between 1 and {MAX_MEMORY_MB} MiB"
+        ));
     }
     Ok(mb)
+}
+
+fn parse_timeout_secs(raw: String) -> Result<f64, String> {
+    let secs: f64 = raw
+        .parse()
+        .map_err(|_| "--timeout must be a positive number of seconds")?;
+    if !secs.is_finite() || secs <= 0.0 || secs > 86_400.0 {
+        return Err("--timeout must be between 0 and 86400 seconds".into());
+    }
+    Ok(secs)
 }
 
 fn parse_snapshot(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
@@ -210,6 +233,7 @@ OPTIONS:
     -k, --kernel PATH     ARM64 Linux Image for freeze
     --initrd PATH         Initramfs for freeze
     -m, --memory MB       Guest RAM size in MiB (default: 128)
+    -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
     -f, --force           Replace an existing snapshot atomically during freeze
     -h, --help            Show this help
 
@@ -247,6 +271,11 @@ mod tests {
 
         match parse_vec(&["bench", "-n", "50"]).unwrap() {
             Action::Bench { iterations } => assert_eq!(iterations, 50),
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_vec(&["-T", "2.5", "-c", "true"]).unwrap() {
+            Action::Run { timeout_secs, .. } => assert_eq!(timeout_secs, Some(2.5)),
             other => panic!("unexpected action: {other:?}"),
         }
     }

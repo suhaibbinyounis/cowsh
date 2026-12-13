@@ -8,11 +8,11 @@ use std::io;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use args::Action;
 use cowsh_vmm::{
-    FreezeOptions, boot_and_freeze_with_options, make_wake_packet,
+    FreezeOptions, RunIo, boot_and_freeze_with_options, make_wake_packet,
     protocol::WakeMode,
     snapshot::{self, IfExists, SnapshotGicCompat},
 };
@@ -74,7 +74,8 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             command,
             cold,
             memory_mb,
-        } => run_guest(&name, command, cold, memory_mb),
+            timeout_secs,
+        } => run_guest(&name, command, cold, memory_mb, timeout_secs),
         Action::Bench { iterations } => {
             bench(iterations)?;
             Ok(0)
@@ -184,6 +185,7 @@ fn run_guest(
     command: Option<String>,
     cold: bool,
     memory_mb: usize,
+    timeout_secs: Option<f64>,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let store = Store::open()?;
     if !cold {
@@ -209,15 +211,26 @@ fn run_guest(
         WakeMode::Exec
     };
     let wake = make_wake_packet(mode, command.unwrap_or_default(), rows, cols)?;
+    let io_cfg = RunIo {
+        stdout: Box::new(io::stdout()),
+        enable_stdin: true,
+        timeout: timeout_secs.map(Duration::from_secs_f64),
+    };
     let result = if cold {
         let (kernel, initrd) = resolve_base_images(&store)?;
         let ram_size = ram_bytes_from_mb(memory_mb)?;
         let kernel_bytes = fs::read(kernel)?;
         let initrd_bytes = fs::read(initrd)?;
-        cowsh_vmm::cold_boot_and_run(&kernel_bytes, Some(&initrd_bytes), ram_size, wake)
+        cowsh_vmm::cold_boot_and_run_with_io(
+            &kernel_bytes,
+            Some(&initrd_bytes),
+            ram_size,
+            wake,
+            io_cfg,
+        )
     } else {
         let dir = store.snapshot(name)?;
-        cowsh_vmm::thaw_and_run(&dir, wake)
+        cowsh_vmm::thaw_and_run_with_io(&dir, wake, io_cfg)
     };
     if let Some(guard) = &mut raw_guard {
         guard.restore()?;
@@ -349,13 +362,7 @@ fn snapshot_list() -> io::Result<()> {
 fn snapshot_remove(name: &str) -> io::Result<()> {
     let store = Store::open()?;
     let dir = store.snapshot(name)?;
-    if !dir.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("snapshot `{name}` does not exist"),
-        ));
-    }
-    fs::remove_dir_all(dir)
+    snapshot::remove_snapshot_dir(&dir)
 }
 
 fn snapshot_inspect(name: &str) -> io::Result<()> {

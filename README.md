@@ -17,10 +17,10 @@ Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, a
 
 <!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **14.3 ms** median / **15.6 ms** p95 / **18.6 ms** p99 (`n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **195.7 ms** median / **206.0 ms** p95 / **788.9 ms** p99 (`n=100`)
-> - **Speedup:** **13.7x** faster than cold boot
-> - **Initial snapshot freeze (`cowsh freeze`):** **396 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **15.4 ms** median / **17.7 ms** p95 / **19.8 ms** p99 (`n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **196.1 ms** median / **205.5 ms** p95 / **698.5 ms** p99 (`n=100`)
+> - **Speedup:** **12.7x** faster than cold boot
+> - **Initial snapshot freeze (`cowsh freeze`):** **392 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->
 
 ## What Is `cowsh`?
@@ -86,14 +86,14 @@ Running Linux workloads on macOS typically forces a trade-off between warm reuse
 ## What `cowsh` Does Today (`v0.1.1`)
 
 - **Transactional snapshot engine (`COWSHST3`):**
-  - Advisory file locking (`.freeze-<name>.lock`) + atomic staging directory publication (`base.mem`, `base.state`, `manifest.json`) with rollback cleanup on failure.
+  - Reader/writer advisory locking (`LOCK_SH`/`LOCK_EX` on `.freeze-<name>.lock`) paired with macOS `RENAME_SWAP` atomic directory replacement (`--force`) and `dir_fd` + `openat(O_NOFOLLOW)` descriptor-bound `mmap` to close TOCTOU gaps between validation and restore.
   - SHA-256 integrity digests for `base.mem`, `base.state`, kernel `Image`, and `initramfs.cpio.gz` alongside `cowsh snapshot verify <name>`.
   - Compatibility fingerprint validation (`format_version`, `vmm_version`, `device_layout_version`, `memory_page_size`, `vcpu_count`, `gic_version`, and live Hypervisor.framework GIC topology).
 - **Hardened base bundle bootstrap & installer:**
   - `cowsh` auto-downloads and verifies the pinned ARM64 Linux `7.3.8-0-virt` + BusyBox `1.38.0` + `cowsh-init` archive (`cowsh-base-arm64.tar.gz`) with archive member traversal/symlink validation and atomic installation.
   - `scripts/install.sh` validates release tarball members, verifies SHA-256 checksums, signs with bundled/pinned `entitlements.plist`, and verifies `codesign` entitlement presence before moving the binary into place.
 - **Zero-boot CoW thaw & diagnostics:**
-  - `cowsh` interactive shell and `cowsh -c "<cmd>"` with `MAP_PRIVATE` RAM mapping, GP/SIMD/sysreg + GICv3 + `ICC_*` restore, `mach_absolute_time()` vTimer drift compensation, `RNDADDENTROPY` kernel CSPRNG reseeding, and PSCI `SYSTEM_OFF` shutdown.
+  - `cowsh` interactive shell and `cowsh -c "<cmd>"` with `MAP_PRIVATE` RAM mapping, GP/SIMD/sysreg + GICv3 + `ICC_*` restore, `mach_absolute_time()` vTimer drift compensation, `RNDADDENTROPY` kernel CSPRNG reseeding, bounded stdin backpressure, optional execution timeout watchdog (`-T, --timeout`), and PSCI `SYSTEM_OFF` shutdown.
   - `cowsh freeze [--force]`, `cowsh snapshot list|inspect|verify|rm`, `cowsh --cold`, `cowsh doctor`, and `cowsh bench [-n ITERS]`.
 
 ## Install
@@ -152,8 +152,9 @@ cowsh doctor
 # Drop into an isolated interactive Linux shell (auto-bootstraps default snapshot on first run)
 cowsh
 
-# Run a one-shot command and propagate its exact exit code
+# Run a one-shot command with optional wall-clock timeout and exact exit code propagation
 cowsh -c "uname -a"
+cowsh -T 5 -c "while :; do :; done"
 cowsh -c "exit 42" ; echo "exit=$?"
 
 # Compose with native macOS Unix pipes

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cowsh_vmm::sha256::sha256_file_hex;
+use cowsh_vmm::snapshot::atomic_publish_dir;
 
 use crate::store::Store;
 
@@ -308,18 +309,7 @@ fn parse_sha256sums(text: &str) -> io::Result<BTreeMap<String, String>> {
 }
 
 fn publish_bundle_dir(staged: &Path, dest: &Path, parent: &Path) -> io::Result<()> {
-    if dest.exists() {
-        let backup = parent.join(format!(".backup-linux-arm64-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&backup);
-        fs::rename(dest, &backup)?;
-        if let Err(err) = fs::rename(staged, dest) {
-            let _ = fs::rename(&backup, dest);
-            return Err(err);
-        }
-        let _ = fs::remove_dir_all(&backup);
-    } else {
-        fs::rename(staged, dest)?;
-    }
+    atomic_publish_dir(staged, dest, true)?;
     if let Ok(d) = File::open(parent) {
         let _ = d.sync_all();
     }

@@ -10,8 +10,12 @@ pub mod snapshot;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    mpsc::{self, Receiver, SyncSender},
+};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use cowsh_fdt::machine::{MachineFdtConfig, build_machine_fdt};
 use cowsh_hv::{Gic, MemoryFlags, Reg, Vcpu, VcpuExit, Vm, VmConfig, gic_icc_reg, sys_reg};
@@ -25,8 +29,11 @@ use crate::protocol::{WakeMode, WakePacket};
 use crate::sha256::sha256_hex;
 use crate::snapshot::{
     FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotLock, SnapshotManifest, SnapshotState,
-    VcpuSnapshot, read_snapshot_with_gic, write_snapshot_locked,
+    VcpuSnapshot, open_snapshot_for_thaw, open_snapshot_unlocked, write_snapshot_locked,
 };
+
+const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
+const STDIN_CHANNEL_SLOTS: usize = 64;
 
 const DEFAULT_BOOTARGS: &str =
     "console=ttyAMA0 earlycon=pl011,0x09000000 quiet loglevel=1 panic=-1 rdinit=/init";
@@ -44,6 +51,7 @@ pub fn host_ticks() -> u64 {
 pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
     pub enable_stdin: bool,
+    pub timeout: Option<Duration>,
 }
 
 impl Default for RunIo {
@@ -51,6 +59,7 @@ impl Default for RunIo {
         Self {
             stdout: Box::new(io::stdout()),
             enable_stdin: true,
+            timeout: None,
         }
     }
 }
@@ -165,11 +174,27 @@ impl Machine {
         Ok(())
     }
 
-    fn run(&mut self, input: Option<&Receiver<Vec<u8>>>) -> io::Result<RunExit> {
+    fn run(
+        &mut self,
+        input: Option<&Receiver<Vec<u8>>>,
+        deadline: Option<Instant>,
+    ) -> io::Result<RunExit> {
         let mut vtimer_pending_eoi = false;
         loop {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                self.devices.uart0.flush_tx();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "guest execution exceeded configured timeout",
+                ));
+            }
             if let Some(receiver) = input {
-                while let Ok(bytes) = receiver.try_recv() {
+                while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
+                    && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
+                    && let Ok(bytes) = receiver.try_recv()
+                {
                     self.devices.uart0.push_rx(&bytes);
                 }
             }
@@ -190,7 +215,10 @@ impl Machine {
             if exit == VcpuExit::Canceled
                 && let Some(receiver) = input
             {
-                while let Ok(bytes) = receiver.try_recv() {
+                while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
+                    && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
+                    && let Ok(bytes) = receiver.try_recv()
+                {
                     self.devices.uart0.push_rx(&bytes);
                 }
             }
@@ -280,8 +308,8 @@ pub fn boot_and_freeze_with_options(
                 ));
             }
             IfExists::KeepExisting => {
-                let (manifest, _) = read_snapshot_with_gic(snapshot_dir, Some(&gic_compat))?;
-                return Ok(manifest);
+                let opened = open_snapshot_unlocked(snapshot_dir, Some(&gic_compat))?;
+                return Ok(opened.manifest);
             }
             IfExists::Replace => {}
         }
@@ -301,7 +329,7 @@ pub fn boot_and_freeze_with_options(
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None)? {
+    match machine.run(None, None)? {
         RunExit::Freeze => {
             machine.devices.uart0.set_muted(false);
             let vcpu =
@@ -354,6 +382,7 @@ pub fn cold_boot_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
+    let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
     let (mut machine, loaded) = boot_machine(kernel_image, initrd, ram_size, io_cfg.stdout)?;
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
@@ -364,21 +393,24 @@ pub fn cold_boot_and_run_with_io(
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None)? {
-        RunExit::Freeze => {
-            machine.devices.uart0.set_muted(false);
-        }
-        RunExit::Shutdown(code) => {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("guest powered off before ready (exit code {code})"),
-            ));
-        }
-        RunExit::Reset => {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "guest requested reset before ready",
-            ));
+    {
+        let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
+        match machine.run(None, deadline)? {
+            RunExit::Freeze => {
+                machine.devices.uart0.set_muted(false);
+            }
+            RunExit::Shutdown(code) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("guest powered off before ready (exit code {code})"),
+                ));
+            }
+            RunExit::Reset => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "guest requested reset before ready",
+                ));
+            }
         }
     }
     machine.devices.uart1.uart.push_rx(&wake.encode());
@@ -387,25 +419,7 @@ pub fn cold_boot_and_run_with_io(
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
 
-    let pump = if io_cfg.enable_stdin {
-        Some(StdinPump::start(&machine.vcpu)?)
-    } else {
-        None
-    };
-    let rx = pump.as_ref().map(|p| &p.receiver);
-    let outcome = machine.run(rx);
-    drop(pump);
-    match outcome? {
-        RunExit::Shutdown(code) => Ok(code),
-        RunExit::Freeze => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "guest unexpectedly requested another freeze",
-        )),
-        RunExit::Reset => Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "guest requested reset",
-        )),
-    }
+    run_machine_session(&mut machine, io_cfg.enable_stdin, deadline)
 }
 
 fn boot_machine(
@@ -466,14 +480,20 @@ pub fn thaw_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
+    let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
     let params = Gic::parameters().map_err(io::Error::other)?;
     let gic_compat = SnapshotGicCompat::from(&params);
-    let (manifest, state) = read_snapshot_with_gic(snapshot_dir, Some(&gic_compat))?;
-    let memory = GuestMemory::map_cow_file(
-        RAM_BASE,
-        &snapshot_dir.join(&manifest.memory_file),
-        manifest.ram_size as usize,
-    )?;
+    let (state, memory) = {
+        let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
+        let memory = GuestMemory::map_cow_fd(
+            RAM_BASE,
+            &opened.memory_file,
+            opened.manifest.ram_size as usize,
+        )?;
+        // Release LOCK_SH once base.mem is mmap'd MAP_PRIVATE onto the validated file descriptor.
+        (opened.state, memory)
+    };
+
     let mut machine = Machine::new(memory, params, io_cfg.stdout)?;
     machine.restore_state(&state)?;
     machine.devices.uart1.uart.push_rx(&wake.encode());
@@ -482,14 +502,25 @@ pub fn thaw_and_run_with_io(
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
 
-    let pump = if io_cfg.enable_stdin {
+    run_machine_session(&mut machine, io_cfg.enable_stdin, deadline)
+}
+
+fn run_machine_session(
+    machine: &mut Machine,
+    enable_stdin: bool,
+    deadline: Option<Instant>,
+) -> io::Result<i32> {
+    let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
+    let mut pump = if enable_stdin {
         Some(StdinPump::start(&machine.vcpu)?)
     } else {
         None
     };
-    let rx = pump.as_ref().map(|p| &p.receiver);
-    let outcome = machine.run(rx);
-    drop(pump);
+    let rx = pump.as_ref().and_then(|p| p.receiver.as_ref());
+    let outcome = machine.run(rx, deadline);
+    if let Some(ref mut p) = pump {
+        p.stop_and_join();
+    }
     match outcome? {
         RunExit::Shutdown(code) => Ok(code),
         RunExit::Freeze => Err(io::Error::new(
@@ -503,8 +534,58 @@ pub fn thaw_and_run_with_io(
     }
 }
 
+struct RunWatchdog {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RunWatchdog {
+    fn start(vcpu: &Vcpu, deadline: Option<Instant>) -> io::Result<Option<Self>> {
+        let Some(deadline) = deadline else {
+            return Ok(None);
+        };
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let vcpu_handle = vcpu.handle();
+        let handle = thread::Builder::new()
+            .name("cowsh-watchdog".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, _) = cvar.wait_timeout(done, deadline - now).unwrap();
+                    done = guard;
+                }
+                while !*done {
+                    let _ = vcpu_handle.request_exit();
+                    let (guard, _) = cvar.wait_timeout(done, Duration::from_millis(2)).unwrap();
+                    done = guard;
+                }
+            })?;
+        Ok(Some(Self {
+            state,
+            handle: Some(handle),
+        }))
+    }
+}
+
+impl Drop for RunWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct StdinPump {
-    receiver: Receiver<Vec<u8>>,
+    receiver: Option<Receiver<Vec<u8>>>,
     shutdown_wr: RawFd,
     handle: Option<JoinHandle<()>>,
 }
@@ -517,7 +598,7 @@ impl StdinPump {
         }
         let shutdown_rd = fds[0];
         let shutdown_wr = fds[1];
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(STDIN_CHANNEL_SLOTS);
         let vcpu_handle = vcpu.handle();
         let handle = thread::Builder::new()
             .name("cowsh-stdin".to_owned())
@@ -528,19 +609,22 @@ impl StdinPump {
                 }
             })?;
         Ok(Self {
-            receiver,
+            receiver: Some(receiver),
             shutdown_wr,
             handle: Some(handle),
         })
     }
-}
 
-impl Drop for StdinPump {
-    fn drop(&mut self) {
-        let byte = [1u8];
-        unsafe {
-            let _ = libc::write(self.shutdown_wr, byte.as_ptr().cast(), 1);
-            libc::close(self.shutdown_wr);
+    fn stop_and_join(&mut self) {
+        // Disconnect receiver before joining so any blocked bounded `send()` unblocks immediately.
+        drop(self.receiver.take());
+        if self.shutdown_wr >= 0 {
+            let byte = [1u8];
+            unsafe {
+                let _ = libc::write(self.shutdown_wr, byte.as_ptr().cast(), 1);
+                libc::close(self.shutdown_wr);
+            }
+            self.shutdown_wr = -1;
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -548,7 +632,13 @@ impl Drop for StdinPump {
     }
 }
 
-fn stdin_pump_loop(sender: mpsc::Sender<Vec<u8>>, vcpu: cowsh_hv::VcpuHandle, shutdown_rd: RawFd) {
+impl Drop for StdinPump {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn stdin_pump_loop(sender: SyncSender<Vec<u8>>, vcpu: cowsh_hv::VcpuHandle, shutdown_rd: RawFd) {
     let mut buffer = [0u8; 4096];
     let mut pollfds = [
         libc::pollfd {

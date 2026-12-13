@@ -92,6 +92,14 @@ impl Pl011 {
         (self.state.ris & self.state.imsc) != 0
     }
 
+    pub fn rx_len(&self) -> usize {
+        self.rx_queue.len()
+    }
+
+    pub fn rx_irq_enabled(&self) -> bool {
+        (self.state.imsc & (INT_RX | INT_RT)) != 0
+    }
+
     pub fn snapshot(&self) -> Pl011State {
         self.state
     }

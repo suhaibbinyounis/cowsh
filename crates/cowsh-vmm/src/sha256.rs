@@ -71,10 +71,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
+    sha256_reader_hex(&mut file)
+}
+
+pub fn sha256_reader_hex<R: Read>(reader: &mut R) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let read = file.read(&mut buf)?;
+        let read = reader.read(&mut buf)?;
         if read == 0 {
             break;
         }

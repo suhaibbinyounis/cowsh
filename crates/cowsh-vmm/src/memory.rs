@@ -1,7 +1,7 @@
 use std::ffi::CString;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -48,15 +48,35 @@ impl GuestMemory {
     }
 
     pub fn map_cow_file(base_ipa: u64, path: &Path, size: usize) -> io::Result<Self> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        Self::map_cow_fd(base_ipa, &file, size)
+    }
+
+    pub fn map_cow_fd(base_ipa: u64, file: &File, size: usize) -> io::Result<Self> {
         validate_alignment(base_ipa, size)?;
-        let file = OpenOptions::new().read(true).open(path)?;
         let meta = file.metadata()?;
-        if (meta.len() as usize) < size {
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot memory backing is not a regular file",
+            ));
+        }
+        if meta.len() < size as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "snapshot memory {} is {} bytes, expected at least {} bytes",
-                    path.display(),
+                    "snapshot memory file is {} bytes, expected at least {} bytes",
                     meta.len(),
                     size
                 ),

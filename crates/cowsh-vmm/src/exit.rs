@@ -268,16 +268,27 @@ fn advance_pc(vcpu: &Vcpu, context: &str) -> io::Result<()> {
 }
 
 fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io::Result<()> {
-    let known = (crate::layout::UART0_BASE..crate::layout::UART0_BASE + crate::layout::UART0_SIZE)
+    let end_addr = access
+        .width
+        .checked_sub(1)
+        .and_then(|d| access.address.checked_add(d as u64))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid MMIO access bounds"))?;
+    let in_uart0 = (crate::layout::UART0_BASE
+        ..crate::layout::UART0_BASE + crate::layout::UART0_SIZE)
         .contains(&access.address)
-        || (crate::layout::UART1_BASE..crate::layout::UART1_BASE + crate::layout::UART1_SIZE)
-            .contains(&access.address);
-    if !known {
+        && (crate::layout::UART0_BASE..crate::layout::UART0_BASE + crate::layout::UART0_SIZE)
+            .contains(&end_addr);
+    let in_uart1 = (crate::layout::UART1_BASE
+        ..crate::layout::UART1_BASE + crate::layout::UART1_SIZE)
+        .contains(&access.address)
+        && (crate::layout::UART1_BASE..crate::layout::UART1_BASE + crate::layout::UART1_SIZE)
+            .contains(&end_addr);
+    if !in_uart0 && !in_uart1 {
         let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "unmapped guest MMIO at 0x{:x}, PC=0x{pc:x}, width={}, write={}",
+                "unmapped or boundary-crossing guest MMIO at 0x{:x}..=0x{end_addr:x}, PC=0x{pc:x}, width={}, write={}",
                 access.address, access.width, access.is_write
             ),
         ));
@@ -316,4 +327,26 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mmio_without_isv() {
+        let err = MmioAccess::decode(0, crate::layout::UART0_BASE).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("ISV=0"));
+    }
+
+    #[test]
+    fn decodes_valid_mmio_syndrome() {
+        // ISV=1 (bit 24), SAS=2 (4 bytes, bits 23:22=10), SRT=3 (bits 20:16), WNR=1 (bit 6)
+        let syndrome = (1u64 << 24) | (2u64 << 22) | (3u64 << 16) | (1u64 << 6);
+        let access = MmioAccess::decode(syndrome, crate::layout::UART0_BASE).unwrap();
+        assert_eq!(access.width, 4);
+        assert_eq!(access.target_register, 3);
+        assert!(access.is_write);
+    }
 }

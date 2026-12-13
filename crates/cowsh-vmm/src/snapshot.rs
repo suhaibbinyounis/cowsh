@@ -1,6 +1,8 @@
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +14,18 @@ use crate::devices::pl011::Pl011State;
 use crate::layout::HOST_PAGE_SIZE;
 use crate::memory::GuestMemory;
 use crate::protocol::crc32;
-use crate::sha256::{sha256_file_hex, sha256_hex};
+use crate::sha256::{sha256_hex, sha256_reader_hex};
+
+const RENAME_SWAP: libc::c_uint = 0x0000_0002;
+const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+
+unsafe extern "C" {
+    fn renamex_np(
+        from: *const libc::c_char,
+        to: *const libc::c_char,
+        flags: libc::c_uint,
+    ) -> libc::c_int;
+}
 
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 pub const DEVICE_LAYOUT_VERSION: u32 = 1;
@@ -382,13 +395,17 @@ impl SnapshotState {
     }
 }
 
-/// Exclusive advisory file lock serializing freeze operations on the same snapshot name.
+/// Advisory file lock serializing freeze/remove writers against shared snapshot readers.
 pub struct SnapshotLock {
     file: File,
 }
 
 impl SnapshotLock {
     pub fn acquire_for_dir(dir: &Path) -> io::Result<Self> {
+        Self::acquire_exclusive(dir)
+    }
+
+    pub fn acquire_exclusive(dir: &Path) -> io::Result<Self> {
         let (parent, snap_name) = split_snapshot_dir(dir)?;
         fs::create_dir_all(parent)?;
         let lock_path = parent.join(format!(".freeze-{snap_name}.lock"));
@@ -404,6 +421,36 @@ impl SnapshotLock {
         }
         Ok(Self { file })
     }
+
+    pub fn acquire_shared(dir: &Path) -> io::Result<Option<Self>> {
+        let (parent, snap_name) = split_snapshot_dir(dir)?;
+        let lock_path = parent.join(format!(".freeze-{snap_name}.lock"));
+        let file = match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(libc::EROFS) =>
+            {
+                match OpenOptions::new().read(true).open(&lock_path) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self { file }))
+    }
 }
 
 impl Drop for SnapshotLock {
@@ -414,26 +461,19 @@ impl Drop for SnapshotLock {
     }
 }
 
-struct StagingDirGuard {
-    path: PathBuf,
-    armed: bool,
+/// Validated snapshot handles bound via `dir_fd` + `openat(O_NOFOLLOW)` under `LOCK_SH`.
+pub struct OpenedSnapshot {
+    pub manifest: SnapshotManifest,
+    pub state: SnapshotState,
+    pub memory_file: File,
+    _lock: Option<SnapshotLock>,
 }
 
-impl StagingDirGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
+struct StagingDirGuard(PathBuf);
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
-        }
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -473,8 +513,8 @@ pub(crate) fn write_snapshot_locked(
                 ));
             }
             IfExists::KeepExisting => {
-                let (manifest, _) = read_snapshot_with_gic(dir, Some(&meta.gic))?;
-                return Ok(manifest);
+                let opened = open_snapshot_unlocked(dir, Some(&meta.gic))?;
+                return Ok(opened.manifest);
             }
             IfExists::Replace => {}
         }
@@ -482,7 +522,7 @@ pub(crate) fn write_snapshot_locked(
 
     let staging_dir = unique_sibling_dir(parent, snap_name, "staging");
     fs::create_dir(&staging_dir)?;
-    let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
+    let _staging_guard = StagingDirGuard(staging_dir.clone());
 
     let memory_path = staging_dir.join("base.mem");
     let state_path = staging_dir.join("base.state");
@@ -542,31 +582,53 @@ pub(crate) fn write_snapshot_locked(
     file.sync_all()?;
     drop(file);
 
-    // Validate the staged bundle before exposing it at the final path.
-    let _ = read_snapshot_with_gic(&staging_dir, Some(&meta.gic))?;
+    // Self-validate via O_DIRECTORY + openat before making the directory visible.
+    let _ = open_snapshot_unlocked(&staging_dir, Some(&meta.gic))?;
     sync_dir(&staging_dir)?;
 
-    if dir.exists() {
-        if meta.if_exists != IfExists::Replace {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("snapshot {} already exists", dir.display()),
-            ));
-        }
-        let backup_dir = unique_sibling_dir(parent, snap_name, "backup");
-        fs::rename(dir, &backup_dir)?;
-        if let Err(err) = fs::rename(&staging_dir, dir) {
-            let _ = fs::rename(&backup_dir, dir);
-            return Err(err);
-        }
-        staging_guard.disarm();
-        let _ = fs::remove_dir_all(&backup_dir);
-    } else {
-        fs::rename(&staging_dir, dir)?;
-        staging_guard.disarm();
-    }
+    atomic_publish_dir(&staging_dir, dir, meta.if_exists == IfExists::Replace)?;
     sync_dir(parent)?;
+    // If RENAME_SWAP ran, staging_dir now holds the superseded snapshot; _staging_guard cleans it up.
     Ok(manifest)
+}
+
+/// Atomically publishes a staged directory at `dest` without leaving an empty/missing window.
+/// When `replace` is true and `dest` exists, macOS `RENAME_SWAP` exchanges them in one syscall
+/// so `staged` receives the old directory for deferred cleanup.
+pub fn atomic_publish_dir(staged: &Path, dest: &Path, replace: bool) -> io::Result<()> {
+    let c_staged = path_to_cstring(staged)?;
+    let c_dest = path_to_cstring(dest)?;
+
+    let excl_rc = unsafe { renamex_np(c_staged.as_ptr(), c_dest.as_ptr(), RENAME_EXCL) };
+    if excl_rc == 0 {
+        return Ok(());
+    }
+    let excl_err = io::Error::last_os_error();
+    if excl_err.kind() != io::ErrorKind::AlreadyExists || !replace {
+        return Err(excl_err);
+    }
+
+    let swap_rc = unsafe { renamex_np(c_staged.as_ptr(), c_dest.as_ptr(), RENAME_SWAP) };
+    if swap_rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically unpublishes and removes a snapshot directory under its exclusive advisory lock.
+pub fn remove_snapshot_dir(dir: &Path) -> io::Result<()> {
+    let _lock = SnapshotLock::acquire_exclusive(dir)?;
+    if !dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("snapshot {} does not exist", dir.display()),
+        ));
+    }
+    let (parent, snap_name) = split_snapshot_dir(dir)?;
+    let trash_dir = unique_sibling_dir(parent, snap_name, "trash");
+    fs::rename(dir, &trash_dir)?;
+    sync_dir(parent)?;
+    fs::remove_dir_all(&trash_dir)
 }
 
 /// Writes guest RAM as a sparse APFS file by skipping all-zero 16 KB host pages.
@@ -616,7 +678,29 @@ pub fn read_snapshot_with_gic(
     dir: &Path,
     expected_gic: Option<&SnapshotGicCompat>,
 ) -> io::Result<(SnapshotManifest, SnapshotState)> {
-    let manifest_bytes = fs::read(dir.join("manifest.json"))?;
+    let opened = open_snapshot_for_thaw(dir, expected_gic)?;
+    Ok((opened.manifest, opened.state))
+}
+
+/// Acquires `LOCK_SH`, opens `dir` via `O_DIRECTORY | O_NOFOLLOW`, opens `manifest.json`,
+/// `base.state`, and `base.mem` from that directory fd with `O_NOFOLLOW`, validates state and
+/// compatibility, and keeps `memory_file` open so `mmap` uses the exact validated descriptor.
+pub fn open_snapshot_for_thaw(
+    dir: &Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+) -> io::Result<OpenedSnapshot> {
+    let lock = SnapshotLock::acquire_shared(dir)?;
+    let mut opened = open_snapshot_unlocked(dir, expected_gic)?;
+    opened._lock = lock;
+    Ok(opened)
+}
+
+pub(crate) fn open_snapshot_unlocked(
+    dir: &Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+) -> io::Result<OpenedSnapshot> {
+    let dir_fd = open_dir_nofollow(dir)?;
+    let manifest_bytes = read_bounded_at(&dir_fd, "manifest.json", 256 * 1024)?;
     let raw_value: serde_json::Value =
         serde_json::from_slice(&manifest_bytes).map_err(io::Error::other)?;
     if let Some(version) = raw_value.get("format_version").and_then(|v| v.as_u64())
@@ -631,10 +715,7 @@ pub fn read_snapshot_with_gic(
 
     validate_manifest_compat(&manifest, expected_gic)?;
 
-    let state_bytes = fs::read(dir.join(&manifest.state_file))?;
-    if state_bytes.len() > MAX_STATE_BYTES {
-        return Err(invalid("snapshot state exceeds maximum supported size"));
-    }
+    let state_bytes = read_bounded_at(&dir_fd, &manifest.state_file, MAX_STATE_BYTES)?;
     let actual_state_sha = sha256_hex(&state_bytes);
     if !actual_state_sha.eq_ignore_ascii_case(&manifest.state_sha256) {
         return Err(invalid(format!(
@@ -647,7 +728,9 @@ pub fn read_snapshot_with_gic(
     if state.ram_size != manifest.ram_size {
         return Err(invalid("manifest and state RAM sizes differ"));
     }
-    let memory_meta = fs::metadata(dir.join(&manifest.memory_file))?;
+
+    let memory_file = openat_regular_file(&dir_fd, &manifest.memory_file)?;
+    let memory_meta = memory_file.metadata()?;
     if memory_meta.len() != manifest.ram_size {
         return Err(invalid(format!(
             "snapshot RAM file has length {}, expected {}",
@@ -655,7 +738,12 @@ pub fn read_snapshot_with_gic(
             manifest.ram_size
         )));
     }
-    Ok((manifest, state))
+    Ok(OpenedSnapshot {
+        manifest,
+        state,
+        memory_file,
+        _lock: None,
+    })
 }
 
 /// Validates manifest metadata plus full SHA-256 digests of `base.state` and `base.mem`.
@@ -663,15 +751,71 @@ pub fn verify_snapshot(
     dir: &Path,
     expected_gic: Option<&SnapshotGicCompat>,
 ) -> io::Result<SnapshotManifest> {
-    let (manifest, _) = read_snapshot_with_gic(dir, expected_gic)?;
-    let actual_mem_sha = sha256_file_hex(&dir.join(&manifest.memory_file))?;
-    if !actual_mem_sha.eq_ignore_ascii_case(&manifest.memory_sha256) {
+    let mut opened = open_snapshot_for_thaw(dir, expected_gic)?;
+    let actual_mem_sha = sha256_reader_hex(&mut opened.memory_file)?;
+    if !actual_mem_sha.eq_ignore_ascii_case(&opened.manifest.memory_sha256) {
         return Err(invalid(format!(
             "snapshot memory SHA-256 mismatch (expected {}, got {actual_mem_sha})",
-            manifest.memory_sha256
+            opened.manifest.memory_sha256
         )));
     }
-    Ok(manifest)
+    Ok(opened.manifest)
+}
+
+fn open_dir_nofollow(dir: &Path) -> io::Result<File> {
+    let c_dir = path_to_cstring(dir)?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn openat_regular_file(dir_fd: &File, name: &str) -> io::Result<File> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(invalid(format!("invalid snapshot component `{name}`")));
+    }
+    let c_name = CString::new(name).map_err(|e| invalid(e.to_string()))?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(invalid(format!(
+            "snapshot component `{name}` is not a regular file"
+        )));
+    }
+    Ok(file)
+}
+
+fn read_bounded_at(dir_fd: &File, name: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut file = openat_regular_file(dir_fd, name)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes as u64 {
+        return Err(invalid(format!(
+            "snapshot component `{name}` exceeds maximum supported size ({max_bytes} bytes)"
+        )));
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn path_to_cstring(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|e| invalid(e.to_string()))
 }
 
 pub fn validate_manifest_compat(
@@ -990,6 +1134,129 @@ mod tests {
         .unwrap();
         let legacy_err = read_snapshot(&legacy_dir).unwrap_err().to_string();
         assert!(legacy_err.contains("format version 2"), "{legacy_err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_symlinks_in_snapshot_dir_and_files() {
+        let root = std::env::temp_dir().join(format!("cowsh-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap_dir = root.join("demo");
+        let ram_size = HOST_PAGE_SIZE * 4;
+        let mem = GuestMemory::allocate_anonymous(RAM_BASE, ram_size).unwrap();
+        let state = dummy_state(ram_size);
+        let gic = test_gic();
+        let meta = FreezeMetadata {
+            gic,
+            kernel_sha256: None,
+            initramfs_sha256: None,
+            kernel_file: None,
+            initrd_file: None,
+            if_exists: IfExists::Error,
+        };
+        write_snapshot(&snap_dir, &mem, &state, &meta).unwrap();
+
+        // 1. Symlinked snapshot directory basename must be rejected by O_NOFOLLOW.
+        let link_dir = root.join("demo-link");
+        std::os::unix::fs::symlink(&snap_dir, &link_dir).unwrap();
+        assert!(open_snapshot_for_thaw(&link_dir, Some(&gic)).is_err());
+
+        // 2. Symlinked base.mem component inside snapshot directory must be rejected.
+        let real_mem = root.join("real.mem");
+        fs::rename(snap_dir.join("base.mem"), &real_mem).unwrap();
+        std::os::unix::fs::symlink(&real_mem, snap_dir.join("base.mem")).unwrap();
+        assert!(open_snapshot_for_thaw(&snap_dir, Some(&gic)).is_err());
+
+        // Restore real file and replace manifest.json with symlink -> must also fail.
+        fs::remove_file(snap_dir.join("base.mem")).unwrap();
+        fs::rename(&real_mem, snap_dir.join("base.mem")).unwrap();
+        let real_manifest = root.join("real.manifest.json");
+        fs::rename(snap_dir.join("manifest.json"), &real_manifest).unwrap();
+        std::os::unix::fs::symlink(&real_manifest, snap_dir.join("manifest.json")).unwrap();
+        assert!(open_snapshot_for_thaw(&snap_dir, Some(&gic)).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_replace_and_readers_have_no_gap_or_cow_leak() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let root = std::env::temp_dir().join(format!("cowsh-race-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap_dir = root.join("live");
+        let ram_size = HOST_PAGE_SIZE * 4;
+        let gic = test_gic();
+        let state = dummy_state(ram_size);
+
+        let mut mem_a = GuestMemory::allocate_anonymous(RAM_BASE, ram_size).unwrap();
+        mem_a.as_mut_slice()[HOST_PAGE_SIZE + 5] = 0x11;
+        let sha_a = sha256_hex(mem_a.as_slice());
+
+        let mut mem_b = GuestMemory::allocate_anonymous(RAM_BASE, ram_size).unwrap();
+        mem_b.as_mut_slice()[HOST_PAGE_SIZE + 5] = 0x22;
+        let sha_b = sha256_hex(mem_b.as_slice());
+
+        let meta_replace = FreezeMetadata {
+            gic,
+            kernel_sha256: None,
+            initramfs_sha256: None,
+            kernel_file: None,
+            initrd_file: None,
+            if_exists: IfExists::Replace,
+        };
+        write_snapshot(&snap_dir, &mem_a, &state, &meta_replace).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let snap_dir = snap_dir.clone();
+                let stop = Arc::clone(&stop);
+                let sha_a = sha_a.clone();
+                let sha_b = sha_b.clone();
+                thread::spawn(move || {
+                    let mut observed = 0usize;
+                    while !stop.load(Ordering::Relaxed) || observed < 10 {
+                        let opened = open_snapshot_for_thaw(&snap_dir, Some(&gic))
+                            .expect("concurrent reader observed snapshot gap or error");
+                        let mut cow = GuestMemory::map_cow_fd(
+                            RAM_BASE,
+                            &opened.memory_file,
+                            opened.manifest.ram_size as usize,
+                        )
+                        .expect("map_cow_fd failed");
+                        let expected_marker = if opened.manifest.memory_sha256 == sha_a {
+                            0x11u8
+                        } else if opened.manifest.memory_sha256 == sha_b {
+                            0x22u8
+                        } else {
+                            panic!("unexpected memory digest {}", opened.manifest.memory_sha256);
+                        };
+                        let expected_sha = opened.manifest.memory_sha256.clone();
+                        let mut f = opened.memory_file;
+                        f.seek(SeekFrom::Start(0)).unwrap();
+                        assert_eq!(sha256_reader_hex(&mut f).unwrap(), expected_sha);
+                        // Mutate CoW page locally; backing snapshot must stay untouched.
+                        assert_eq!(cow.as_slice()[HOST_PAGE_SIZE + 5], expected_marker);
+                        cow.as_mut_slice()[HOST_PAGE_SIZE + 5] = 0x99;
+                        observed += 1;
+                    }
+                })
+            })
+            .collect();
+
+        for i in 0..16 {
+            let mem = if i % 2 == 0 { &mem_b } else { &mem_a };
+            write_snapshot(&snap_dir, mem, &state, &meta_replace).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("reader thread panicked");
+        }
+        verify_snapshot(&snap_dir, Some(&gic)).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

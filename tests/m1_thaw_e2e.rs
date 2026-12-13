@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use cowsh_hv::Gic;
 use cowsh_vmm::layout::DEFAULT_RAM_SIZE;
@@ -56,6 +57,7 @@ fn run_captured_thaw(snap_dir: &Path, cmd: &str) -> (i32, String) {
         RunIo {
             stdout: Box::new(SharedBuffer(Arc::clone(&out))),
             enable_stdin: false,
+            timeout: None,
         },
     )
     .expect("thaw_and_run_with_io failed");
@@ -175,16 +177,17 @@ fn m1_freeze_and_cow_thaw_end_to_end() {
     assert_ne!(lines1[1], lines2[1], "cloned /dev/random outputs matched");
     assert_ne!(lines1[2], lines2[2], "cloned UUIDs matched");
 
-    // 5. Verify CoW RAM + initramfs/tmpfs isolation across sequential and parallel thaws.
+    // 5. Verify CoW RAM + initramfs/tmpfs isolation across sequential and parallel thaws,
+    // including heavier guest RAM allocation + write checks.
     let (dirty_code, _) = run_captured_thaw(
         &snap_dir,
-        "echo dirty > /tmp/cowsh-isolation-probe && test -f /tmp/cowsh-isolation-probe",
+        "dd if=/dev/urandom of=/tmp/cowsh-isolation-probe bs=1M count=8 2>/dev/null && test -f /tmp/cowsh-isolation-probe",
     );
     assert_eq!(dirty_code, 0);
     let (clean_code, _) = run_captured_thaw(&snap_dir, "test ! -e /tmp/cowsh-isolation-probe");
     assert_eq!(
         clean_code, 0,
-        "guest tmpfs write leaked into subsequent thaw"
+        "guest tmpfs/RAM allocation leaked into subsequent thaw"
     );
 
     // 6. Parallel multi-process stress test: 8 concurrent CoW VMs from the same base.mem.
@@ -262,4 +265,22 @@ fn m1_freeze_and_cow_thaw_end_to_end() {
         guest_sec.abs_diff(host_sec) <= 5,
         "guest clock drifted too far: guest={guest_sec}, host={host_sec}"
     );
+
+    // 9. Verify host watchdog terminates a runaway infinite guest loop at timeout cleanly,
+    // and backing snapshot integrity remains untouched after all dirty/aborted runs.
+    let timeout_wake =
+        make_wake_packet(WakeMode::Exec, "while :; do :; done".to_owned(), 24, 80).unwrap();
+    let timeout_err = thaw_and_run_with_io(
+        &snap_dir,
+        timeout_wake,
+        RunIo {
+            stdout: Box::new(io::sink()),
+            enable_stdin: false,
+            timeout: Some(Duration::from_millis(200)),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+    verify_snapshot(&snap_dir, Some(&gic_compat))
+        .expect("backing snapshot modified or corrupted after thaws");
 }
