@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,75 @@ impl PoolTestEnv {
         }
         panic!("pool did not reach {target} ready workers in time");
     }
+
+    fn wait_idle(&self, target: u64) {
+        for _ in 0..120 {
+            let status = self.status_json();
+            if status["ready"].as_u64().unwrap_or(0) >= target
+                && status["warming"].as_u64().unwrap_or(0) == 0
+                && status["busy"].as_u64().unwrap_or(0) == 0
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pool did not return to {target} ready, idle workers");
+    }
+
+    fn wait_busy_pid(&self) -> libc::pid_t {
+        for _ in 0..120 {
+            let status = self.status_json();
+            if let Some(pid) = status["busy_pids"].as_array().and_then(|pids| pids.first())
+                && let Some(pid) = pid.as_u64()
+            {
+                return pid as libc::pid_t;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pool did not report a busy worker");
+    }
+}
+
+fn spawn_until_marker(env: &PoolTestEnv, marker: &str) -> (Child, BufReader<ChildStdout>, String) {
+    let command = format!("echo {marker}; sleep 10; echo FINISHED");
+    let mut child = env
+        .base_cmd()
+        .args(["-c", command.as_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn long-running guest command");
+    let mut stdout = BufReader::new(child.stdout.take().expect("guest stdout"));
+    let mut first_line = String::new();
+    stdout
+        .read_line(&mut first_line)
+        .expect("read guest marker");
+    assert_eq!(first_line.trim(), marker);
+    (child, stdout, first_line)
+}
+
+fn collect_guest_output(
+    mut child: Child,
+    mut stdout: BufReader<ChildStdout>,
+    mut output: String,
+) -> (ExitStatus, String) {
+    stdout
+        .read_to_string(&mut output)
+        .expect("read guest stdout");
+    let status = child.wait().expect("wait for guest command");
+    (status, output)
+}
+
+fn wait_pid_gone(pid: libc::pid_t) {
+    for _ in 0..200 {
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("worker process {pid} survived teardown");
 }
 
 impl Drop for PoolTestEnv {
@@ -325,6 +394,39 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     ]);
     assert_eq!(post_crash.trim(), "AFTER_WORKER_CRASH");
 
+    // A dispatched worker crash must fail the caller without re-running the command via fallback.
+    env.wait_idle(2);
+    let (active_worker_client, active_worker_stdout, active_worker_output) =
+        spawn_until_marker(&env, "ONCE_AFTER_DISPATCH");
+    let active_worker_pid = env.wait_busy_pid();
+    assert_eq!(unsafe { libc::kill(active_worker_pid, libc::SIGKILL) }, 0);
+    let (active_worker_status, active_worker_output) = collect_guest_output(
+        active_worker_client,
+        active_worker_stdout,
+        active_worker_output,
+    );
+    assert!(!active_worker_status.success());
+    assert_eq!(active_worker_output, "ONCE_AFTER_DISPATCH\n");
+    env.wait_idle(2);
+    wait_pid_gone(active_worker_pid);
+
+    // Dropping a client mid-command cancels its VM and releases the worker for replacement.
+    let (mut disconnected_client, disconnected_stdout, disconnected_output) =
+        spawn_until_marker(&env, "CLIENT_DISCONNECTED");
+    let disconnected_worker_pid = env.wait_busy_pid();
+    disconnected_client.kill().expect("kill pooled client");
+    let _ = disconnected_client.wait().expect("reap pooled client");
+    let mut disconnected_output = disconnected_output;
+    let mut remaining = String::new();
+    let mut disconnected_stdout = disconnected_stdout;
+    disconnected_stdout
+        .read_to_string(&mut remaining)
+        .expect("read disconnected guest output");
+    disconnected_output.push_str(&remaining);
+    assert_eq!(disconnected_output, "CLIENT_DISCONNECTED\n");
+    env.wait_idle(2);
+    wait_pid_gone(disconnected_worker_pid);
+
     // 7. Burst concurrency exceeding pool capacity (8 parallel runs against 2-worker pool).
     let handles: Vec<_> = (0..8)
         .map(|_| {
@@ -392,22 +494,10 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     let after_reload = env.run_ok(&["-c", "echo AFTER_RELOAD"]);
     assert_eq!(after_reload.trim(), "AFTER_RELOAD");
 
-    // 10. Shutdown (`pool stop`) while a guest is busy: `pool stop` must return promptly while the
-    // already-dispatched guest finishes cleanly, AND stale files must be removed.
+    // 10. Shutdown during active work cancels the guest, reaps its worker, and removes pool files.
     env.wait_ready(2);
-    let busy_on_stop = env
-        .base_cmd()
-        .args([
-            "pool",
-            "exec",
-            "--no-fallback",
-            "-c",
-            "sleep 0.35; echo BUSY_DURING_STOP",
-        ])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    thread::sleep(Duration::from_millis(40));
+    let (busy_on_stop, stop_stdout, stop_output) = spawn_until_marker(&env, "BUSY_DURING_STOP");
+    let stop_worker_pid = env.wait_busy_pid();
     let t_stop = Instant::now();
     let stop_out = env.run_ok(&["pool", "stop"]);
     assert!(stop_out.contains("Stopped pool"), "{stop_out}");
@@ -416,12 +506,11 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
         "pool stop hung waiting for busy worker: {:?}",
         t_stop.elapsed()
     );
-    let stop_busy_res = busy_on_stop.wait_with_output().unwrap();
-    assert!(stop_busy_res.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&stop_busy_res.stdout).trim(),
-        "BUSY_DURING_STOP"
-    );
+    let (stop_busy_status, stop_output) =
+        collect_guest_output(busy_on_stop, stop_stdout, stop_output);
+    assert!(!stop_busy_status.success());
+    assert_eq!(stop_output, "BUSY_DURING_STOP\n");
+    wait_pid_gone(stop_worker_pid);
     assert!(!sock_path.exists());
     assert!(!home.join("run/pool-default.pid").exists());
 
@@ -435,11 +524,19 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     let fallback = env.run_ok(&["-c", "echo FALLBACK_OK"]);
     assert_eq!(fallback.trim(), "FALLBACK_OK");
 
-    // 11. Coordinator SIGKILL + stale socket/PID recovery:
-    // start pool, SIGKILL coordinator leaving stale socket behind, confirm fallback & clean restart.
+    // 11. Coordinator SIGKILL cancels active guests; stale socket/PID recovery still works.
     env.run_ok(&["pool", "start", "--size", "2"]);
+    env.wait_idle(2);
+    let (active_on_crash, crash_stdout, crash_output) =
+        spawn_until_marker(&env, "COORDINATOR_DIED");
+    let crash_worker_pid = env.wait_busy_pid();
     let coord_pid = env.status_json()["pid"].as_u64().unwrap() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(coord_pid, libc::SIGKILL) }, 0);
+    let (crash_status, crash_output) =
+        collect_guest_output(active_on_crash, crash_stdout, crash_output);
+    assert!(!crash_status.success());
+    assert_eq!(crash_output, "COORDINATOR_DIED\n");
+    wait_pid_gone(crash_worker_pid);
     // Briefly wait for kernel to tear down listening fd.
     thread::sleep(Duration::from_millis(50));
     let fb_stale = env.run_ok(&["-c", "echo FALLBACK_WITH_STALE_SOCK"]);

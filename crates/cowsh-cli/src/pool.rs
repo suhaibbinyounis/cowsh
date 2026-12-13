@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use crate::store::Store;
 
 pub const DEFAULT_POOL_SIZE: usize = 4;
-pub const MAX_POOL_SIZE: usize = 32;
+pub const MAX_POOL_SIZE: usize = 64;
 
 const POOL_MAGIC: &[u8; 4] = b"CWPL";
-const PROTOCOL_VERSION: u8 = 2;
+const PROTOCOL_VERSION: u8 = 3;
 const WORKER_CHANNEL_FD: RawFd = 3;
 const READY_PIPE_FD: RawFd = 4;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -48,9 +48,11 @@ const RESP_STALE: u8 = 2;
 const RESP_ERROR: u8 = 3;
 const RESP_STATUS: u8 = 4;
 const RESP_OK: u8 = 5;
+const RESP_DISPATCHED: u8 = 6;
 
 const ERR_KIND_OTHER: u8 = 0;
 const ERR_KIND_TIMED_OUT: u8 = 1;
+const ERR_KIND_CANCELED: u8 = 2;
 
 static STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
 static SIGPIPE_INIT: Once = Once::new();
@@ -123,6 +125,9 @@ pub struct PoolStatus {
     pub last_replenish_ms: Option<f64>,
     pub max_replenish_ms: Option<f64>,
     pub replenish_samples: u64,
+    pub replenish_total_ms: f64,
+    pub window_min_ready: usize,
+    pub window_max_replenish_ms: f64,
     pub hits: u64,
     pub busy_rejects: u64,
     pub stale_rejects: u64,
@@ -270,6 +275,34 @@ fn encode_control_frame(op: u8) -> [u8; 6] {
         PROTOCOL_VERSION,
         op,
     ]
+}
+
+fn encode_status_frame(reset_window: bool) -> [u8; 7] {
+    [
+        POOL_MAGIC[0],
+        POOL_MAGIC[1],
+        POOL_MAGIC[2],
+        POOL_MAGIC[3],
+        PROTOCOL_VERSION,
+        OP_STATUS,
+        u8::from(reset_window),
+    ]
+}
+
+fn raise_nofile_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
+        let target = lim.rlim_max.min(4096);
+        if lim.rlim_cur < target {
+            lim.rlim_cur = target;
+            unsafe {
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim);
+            }
+        }
+    }
 }
 
 fn decode_header(frame: &[u8]) -> io::Result<(u8, &[u8])> {
@@ -472,6 +505,21 @@ fn send_frame(sock: &UnixStream, payload: &[u8]) -> io::Result<()> {
     send_frame_with_fds(sock, payload, &[])
 }
 
+fn create_cancel_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Err(err) = set_cloexec(fds[0]).and_then(|()| set_cloexec(fds[1])) {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(err);
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
 fn recv_frame(sock: &UnixStream) -> io::Result<Vec<u8>> {
     let (payload, fds) = recv_frame_with_fds(sock)?;
     drop(fds);
@@ -512,6 +560,12 @@ struct ReadyWorker {
     child: Child,
     sock: UnixStream,
     generation: u64,
+}
+
+struct BusyWorker {
+    child: Child,
+    // Kept open for the duration of execution so coordinator death can cancel the guest.
+    supervisor: Option<UnixStream>,
 }
 
 enum ClientReadState {
@@ -614,7 +668,7 @@ struct Coordinator {
     generation: u64,
     warming: Vec<WarmingWorker>,
     ready: VecDeque<ReadyWorker>,
-    busy: Vec<Child>,
+    busy: Vec<BusyWorker>,
     pending: Vec<PendingClient>,
     reload_waiters: Vec<UnixStream>,
     ready_pipe: Option<File>,
@@ -626,6 +680,8 @@ struct Coordinator {
     replenish_total_ms: f64,
     last_replenish_ms: Option<f64>,
     max_replenish_ms: f64,
+    window_min_ready: usize,
+    window_max_replenish_ms: f64,
     hits: u64,
     busy_rejects: u64,
     stale_rejects: u64,
@@ -708,26 +764,51 @@ impl Coordinator {
         for _ in active_matching..self.target_size {
             if let Err(err) = self.spawn_worker(is_initial) {
                 eprintln!("cowsh pool: failed to spawn worker: {err}");
+                self.worker_failures += 1;
+                if is_initial {
+                    self.initial_failures += 1;
+                }
                 break;
             }
         }
     }
 
     fn reap_children(&mut self) {
+        let mut failures = 0;
         self.busy
-            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+            .retain_mut(|worker| match worker.child.try_wait() {
+                Ok(Some(status)) => {
+                    failures += usize::from(!status.success());
+                    worker.supervisor.take();
+                    false
+                }
+                Err(_) => {
+                    failures += 1;
+                    worker.supervisor.take();
+                    false
+                }
+                Ok(None) => true,
+            });
+        self.worker_failures += failures as u64;
     }
 
     fn discard_stale_workers(&mut self) {
         self.generation = self.generation.saturating_add(1);
         for w in self.ready.drain(..) {
             drop(w.sock);
-            self.busy.push(w.child);
+            self.busy.push(BusyWorker {
+                child: w.child,
+                supervisor: None,
+            });
         }
+        self.window_min_ready = self.window_min_ready.min(self.ready.len());
         for mut w in self.warming.drain(..) {
             drop(w.sock);
             let _ = w.child.kill();
-            self.busy.push(w.child);
+            self.busy.push(BusyWorker {
+                child: w.child,
+                supervisor: None,
+            });
         }
     }
 
@@ -741,14 +822,25 @@ impl Coordinator {
             self.full_ready_ms = Some(elapsed_ms(self.started_at));
         }
 
+        if self.ready_pipe.is_some()
+            && ready_now < self.target_size
+            && self.warming.is_empty()
+            && self.initial_failures < self.target_size
+        {
+            self.refill(true);
+        }
+
         if let Some(mut pipe) = self.ready_pipe.take() {
             if ready_now >= self.target_size {
                 let _ = pipe.write_all(b"OK\n");
                 let _ = pipe.flush();
                 return;
             }
-            if self.warming.is_empty() && ready_now == 0 && self.initial_failures > 0 {
-                let _ = pipe.write_all(b"ERR:workers failed to warm snapshot\n");
+            if self.warming.is_empty()
+                && ready_now < self.target_size
+                && self.initial_failures >= self.target_size
+            {
+                let _ = pipe.write_all(b"ERR:could not start requested pool size\n");
                 let _ = pipe.flush();
                 STOP_SIGNALED.store(true, Ordering::SeqCst);
                 return;
@@ -759,8 +851,13 @@ impl Coordinator {
         if !self.reload_waiters.is_empty()
             && self.warming.iter().all(|w| w.generation != self.generation)
         {
+            let reply = if ready_now >= self.target_size {
+                RESP_OK
+            } else {
+                RESP_ERROR
+            };
             for waiter in self.reload_waiters.drain(..) {
-                let _ = send_frame(&waiter, &[RESP_OK]);
+                let _ = send_frame(&waiter, &[reply]);
             }
         }
     }
@@ -783,6 +880,9 @@ impl Coordinator {
                             if warm_ms > self.max_replenish_ms {
                                 self.max_replenish_ms = warm_ms;
                             }
+                            if warm_ms > self.window_max_replenish_ms {
+                                self.window_max_replenish_ms = warm_ms;
+                            }
                         }
                         self.ready.push_back(ReadyWorker {
                             child: w.child,
@@ -792,7 +892,10 @@ impl Coordinator {
                     } else {
                         drop(w.sock);
                         let _ = w.child.kill();
-                        self.busy.push(w.child);
+                        self.busy.push(BusyWorker {
+                            child: w.child,
+                            supervisor: None,
+                        });
                     }
                 }
                 Ok(frame) if frame.first() == Some(&WORKER_ERR) => {
@@ -801,17 +904,25 @@ impl Coordinator {
                         "cowsh pool: worker failed to warm `{}`: {msg}",
                         self.snapshot
                     );
-                    self.initial_failures += 1;
-                    self.worker_failures += 1;
+                    if w.is_initial {
+                        self.initial_failures += 1;
+                    }
                     drop(w.sock);
-                    self.busy.push(w.child);
+                    self.busy.push(BusyWorker {
+                        child: w.child,
+                        supervisor: None,
+                    });
                 }
                 Ok(_) | Err(_) => {
-                    self.initial_failures += 1;
-                    self.worker_failures += 1;
+                    if w.is_initial {
+                        self.initial_failures += 1;
+                    }
                     drop(w.sock);
                     let _ = w.child.kill();
-                    self.busy.push(w.child);
+                    self.busy.push(BusyWorker {
+                        child: w.child,
+                        supervisor: None,
+                    });
                 }
             }
         }
@@ -820,12 +931,15 @@ impl Coordinator {
     fn handle_ready_hup(&mut self, hup_indices: Vec<usize>) {
         for idx in hup_indices.into_iter().rev() {
             if let Some(mut w) = self.ready.remove(idx) {
-                self.worker_failures += 1;
                 drop(w.sock);
                 let _ = w.child.kill();
-                self.busy.push(w.child);
+                self.busy.push(BusyWorker {
+                    child: w.child,
+                    supervisor: None,
+                });
             }
         }
+        self.window_min_ready = self.window_min_ready.min(self.ready.len());
     }
 
     fn collect_memory_metrics(&self) -> (u64, u64, u64, u64, Option<u64>, Option<u64>) {
@@ -852,7 +966,7 @@ impl Coordinator {
             }
         }
         for c in &self.busy {
-            if let Some((phys, rss)) = read_pid_rusage(c.id()) {
+            if let Some((phys, rss)) = read_pid_rusage(c.child.id()) {
                 workers_phys = workers_phys.saturating_add(phys);
                 workers_rss = workers_rss.saturating_add(rss);
             }
@@ -882,6 +996,8 @@ impl Coordinator {
         match op {
             OP_STATUS => {
                 drop(fds);
+                self.reap_children();
+                let reset_window = body.first().copied() == Some(1);
                 let (coord_phys, coord_rss, workers_phys, workers_rss, idle_phys_avg, idle_rss_avg) =
                     self.collect_memory_metrics();
                 let avg_replenish_ms = (self.replenish_count > 0)
@@ -893,6 +1009,7 @@ impl Coordinator {
                     "target_size": self.target_size,
                     "ready": self.ready.len(),
                     "ready_pids": self.ready.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
+                    "busy_pids": self.busy.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
                     "warming": self.warming.len(),
                     "busy": self.busy.len(),
                     "first_ready_ms": self.first_ready_ms,
@@ -901,6 +1018,9 @@ impl Coordinator {
                     "last_replenish_ms": self.last_replenish_ms,
                     "max_replenish_ms": max_replenish_ms,
                     "replenish_samples": self.replenish_count,
+                    "replenish_total_ms": self.replenish_total_ms,
+                    "window_min_ready": self.window_min_ready,
+                    "window_max_replenish_ms": self.window_max_replenish_ms,
                     "hits": self.hits,
                     "busy_rejects": self.busy_rejects,
                     "stale_rejects": self.stale_rejects,
@@ -913,6 +1033,10 @@ impl Coordinator {
                     "idle_worker_phys_avg_bytes": idle_phys_avg,
                     "idle_worker_rss_avg_bytes": idle_rss_avg,
                 });
+                if reset_window {
+                    self.window_min_ready = self.ready.len();
+                    self.window_max_replenish_ms = 0.0;
+                }
                 let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
                 let mut resp = Vec::with_capacity(1 + bytes.len());
                 resp.push(RESP_STATUS);
@@ -930,14 +1054,19 @@ impl Coordinator {
                 self.discard_stale_workers();
                 self.refill(false);
                 if self.warming.is_empty() {
-                    let _ = send_frame(&client, &[RESP_OK]);
+                    let reply = if self.ready.len() >= self.target_size {
+                        RESP_OK
+                    } else {
+                        RESP_ERROR
+                    };
+                    let _ = send_frame(&client, &[reply]);
                 } else {
                     let _ = client.set_write_timeout(None);
                     self.reload_waiters.push(client);
                 }
             }
             OP_EXEC => {
-                if fds.len() != 2 || ExecRequest::decode_payload(body).is_err() {
+                if fds.len() != 3 || ExecRequest::decode_payload(body).is_err() {
                     let _ = send_frame(&client, &[RESP_ERROR]);
                     return;
                 }
@@ -969,13 +1098,21 @@ impl Coordinator {
                         .copy_from_slice(&coord_recv_ticks.to_le_bytes());
                 }
 
-                let pass_fds = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), client.as_raw_fd()];
+                let pass_fds = [
+                    fds[0].as_raw_fd(),
+                    fds[1].as_raw_fd(),
+                    client.as_raw_fd(),
+                    fds[2].as_raw_fd(),
+                ];
                 let mut dispatched = false;
                 while let Some(mut worker) = self.ready.pop_front() {
                     if worker.generation != self.generation {
                         drop(worker.sock);
                         let _ = worker.child.kill();
-                        self.busy.push(worker.child);
+                        self.busy.push(BusyWorker {
+                            child: worker.child,
+                            supervisor: None,
+                        });
                         continue;
                     }
                     if trace_enabled && frame.len() >= TRACE_COORD_DISPATCH_TICKS_OFFSET + 8 {
@@ -985,17 +1122,22 @@ impl Coordinator {
                             .copy_from_slice(&dispatch_ticks.to_le_bytes());
                     }
                     if send_frame_with_fds(&worker.sock, &frame, &pass_fds).is_ok() {
-                        drop(worker.sock);
-                        self.busy.push(worker.child);
+                        self.busy.push(BusyWorker {
+                            child: worker.child,
+                            supervisor: Some(worker.sock),
+                        });
                         self.hits += 1;
                         dispatched = true;
                         break;
                     }
-                    self.worker_failures += 1;
                     drop(worker.sock);
                     let _ = worker.child.kill();
-                    self.busy.push(worker.child);
+                    self.busy.push(BusyWorker {
+                        child: worker.child,
+                        supervisor: None,
+                    });
                 }
+                self.window_min_ready = self.window_min_ready.min(self.ready.len());
                 if dispatched {
                     self.refill(false);
                 } else {
@@ -1071,7 +1213,8 @@ impl Coordinator {
             let timeout_ms = if let Some(min_dl) = self.pending.iter().map(|p| p.deadline).min() {
                 let rem = min_dl.saturating_duration_since(Instant::now());
                 (rem.as_millis() as i32).clamp(1, 50)
-            } else if !self.busy.is_empty() || !self.warming.is_empty() {
+            } else if self.ready_pipe.is_some() || !self.busy.is_empty() || !self.warming.is_empty()
+            {
                 50
             } else {
                 -1
@@ -1168,8 +1311,6 @@ impl Coordinator {
 
 impl Drop for Coordinator {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.sock_path);
-        let _ = fs::remove_file(&self.pid_path);
         self.pending.clear();
         self.generation = self.generation.saturating_add(1);
         for mut w in self.warming.drain(..) {
@@ -1182,10 +1323,16 @@ impl Drop for Coordinator {
             drop(w.sock);
             let _ = w.child.wait();
         }
-        for mut child in self.busy.drain(..) {
-            // Reap any already-exited workers without killing or blocking in-flight sessions.
-            let _ = child.try_wait();
+        for worker in &mut self.busy {
+            // Signal the worker's I/O watcher before forcing termination below.
+            worker.supervisor.take();
         }
+        for mut worker in self.busy.drain(..) {
+            let _ = worker.child.kill();
+            let _ = worker.child.wait();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_file(&self.pid_path);
     }
 }
 
@@ -1222,19 +1369,19 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         return Ok(());
     };
     let worker_recv_ticks = host_ticks();
-    // Single-use guarantee: sever control channel immediately before executing any guest command.
-    drop(channel);
+    // Keep the control channel open for the run so coordinator death becomes guest cancellation.
 
     let Ok((op, body)) = decode_header(&frame) else {
         return Ok(());
     };
-    if op != OP_EXEC || fds.len() != 3 {
+    if op != OP_EXEC || fds.len() != 4 {
         return Ok(());
     }
     let mut fds = fds.into_iter();
     let stdin_owned = fds.next().unwrap();
     let stdout_owned = fds.next().unwrap();
     let client_owned = fds.next().unwrap();
+    let cancel_owned = fds.next().unwrap();
     let client_sock = UnixStream::from(client_owned);
 
     let req = match ExecRequest::decode_payload(body) {
@@ -1271,10 +1418,15 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 
     let trace_start = req.trace_startup.then(Instant::now);
     let stdout_file = File::from(stdout_owned);
+    if send_frame(&client_sock, &[RESP_DISPATCHED]).is_err() {
+        // Client already disconnected before execution began; exit cleanly without starting guest.
+        return Ok(());
+    }
     let io_cfg = RunIo {
         stdout: Box::new(stdout_file),
         enable_stdin: req.enable_stdin,
         stdin_fd: Some(stdin_owned.as_raw_fd()),
+        cancel_fds: vec![cancel_owned.as_raw_fd(), channel.as_raw_fd()],
         timeout: req.timeout,
         trace_startup: trace_start,
     };
@@ -1302,6 +1454,9 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         }
         Err(err) => {
             send_error_reply(&client_sock, &err);
+            if err.kind() != io::ErrorKind::ConnectionAborted {
+                return Err(err);
+            }
         }
     }
     drop(stdin_owned);
@@ -1311,10 +1466,10 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 fn send_error_reply(sock: &UnixStream, err: &io::Error) {
     let mut reply = Vec::with_capacity(64);
     reply.push(RESP_ERROR);
-    reply.push(if err.kind() == io::ErrorKind::TimedOut {
-        ERR_KIND_TIMED_OUT
-    } else {
-        ERR_KIND_OTHER
+    reply.push(match err.kind() {
+        io::ErrorKind::TimedOut => ERR_KIND_TIMED_OUT,
+        io::ErrorKind::ConnectionAborted => ERR_KIND_CANCELED,
+        _ => ERR_KIND_OTHER,
     });
     reply.extend_from_slice(err.to_string().as_bytes());
     let _ = send_frame(sock, &reply);
@@ -1327,6 +1482,7 @@ pub fn run_coordinator(
 ) -> io::Result<()> {
     ignore_sigpipe();
     install_stop_signals();
+    raise_nofile_limit();
     if size == 0 || size > MAX_POOL_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1439,6 +1595,8 @@ pub fn run_coordinator(
         replenish_total_ms: 0.0,
         last_replenish_ms: None,
         max_replenish_ms: 0.0,
+        window_min_ready: size,
+        window_max_replenish_ms: 0.0,
         hits: 0,
         busy_rejects: 0,
         stale_rejects: 0,
@@ -1608,13 +1766,21 @@ fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStr
 }
 
 pub fn query_status(store: &Store, snapshot_name: &str) -> io::Result<Option<PoolStatus>> {
+    query_status_with_reset(store, snapshot_name, false)
+}
+
+pub fn query_status_with_reset(
+    store: &Store,
+    snapshot_name: &str,
+    reset_window: bool,
+) -> io::Result<Option<PoolStatus>> {
     let sock_path = store.pool_socket(snapshot_name)?;
     let Some(stream) = connect_pool(store, snapshot_name)? else {
         return Ok(None);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    if send_frame(&stream, &encode_control_frame(OP_STATUS)).is_err() {
+    if send_frame(&stream, &encode_status_frame(reset_window)).is_err() {
         return Ok(None);
     }
     let Ok(reply) = recv_frame(&stream) else {
@@ -1639,6 +1805,9 @@ pub fn query_status(store: &Store, snapshot_name: &str) -> io::Result<Option<Poo
         last_replenish_ms: v["last_replenish_ms"].as_f64(),
         max_replenish_ms: v["max_replenish_ms"].as_f64(),
         replenish_samples: v["replenish_samples"].as_u64().unwrap_or(0),
+        replenish_total_ms: v["replenish_total_ms"].as_f64().unwrap_or(0.0),
+        window_min_ready: v["window_min_ready"].as_u64().unwrap_or(0) as usize,
+        window_max_replenish_ms: v["window_max_replenish_ms"].as_f64().unwrap_or(0.0),
         hits: v["hits"].as_u64().unwrap_or(0),
         busy_rejects: v["busy_rejects"].as_u64().unwrap_or(0),
         stale_rejects: v["stale_rejects"].as_u64().unwrap_or(0),
@@ -1680,8 +1849,16 @@ pub fn reload_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool>
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     send_frame(&stream, &encode_control_frame(OP_RELOAD))?;
-    let _ = recv_frame(&stream);
-    Ok(true)
+    match recv_frame(&stream)?.first().copied() {
+        Some(RESP_OK) => Ok(true),
+        Some(RESP_ERROR) => Err(io::Error::other(
+            "pool reload failed to warm the requested worker capacity",
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid response to pool reload",
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1890,7 +2067,12 @@ fn exec_encoded_via_socket(
         Err(e) => return Err(e),
     };
 
-    if let Err(err) = send_frame_with_fds(&stream, frame, &[stdin_fd, stdout_fd]) {
+    let (cancel_read, _cancel_write) = create_cancel_pipe()?;
+    if let Err(err) = send_frame_with_fds(
+        &stream,
+        frame,
+        &[stdin_fd, stdout_fd, cancel_read.as_raw_fd()],
+    ) {
         if matches!(
             err.kind(),
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
@@ -1900,19 +2082,33 @@ fn exec_encoded_via_socket(
         return Err(err);
     }
 
-    let reply = match recv_frame(&stream) {
-        Ok(r) => r,
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            return Ok(None);
+    let mut dispatched = false;
+    let reply = loop {
+        match recv_frame(&stream) {
+            Ok(frame) if frame.first().copied() == Some(RESP_DISPATCHED) => {
+                dispatched = true;
+                continue;
+            }
+            Ok(frame) => break frame,
+            Err(err)
+                if !dispatched
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) if dispatched => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("pooled worker terminated while executing guest command: {err}"),
+                ));
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => return Err(err),
     };
     let client_recv_ticks = if trace_startup { host_ticks() } else { 0 };
 
@@ -1954,6 +2150,7 @@ fn exec_encoded_via_socket(
         Some(RESP_ERROR) => {
             let kind = match reply.get(1).copied() {
                 Some(ERR_KIND_TIMED_OUT) => io::ErrorKind::TimedOut,
+                Some(ERR_KIND_CANCELED) => io::ErrorKind::ConnectionAborted,
                 _ => io::ErrorKind::Other,
             };
             let msg = if reply.len() > 2 {
@@ -2090,5 +2287,27 @@ mod tests {
 
         drop(c);
         assert!(matches!(pending.try_read_step(), ClientReadState::Closed));
+    }
+
+    #[test]
+    fn poll_reports_half_close_as_readable_and_full_close_as_hangup() {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut pfd = libc::pollfd {
+            fd: b.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 50) }, 1);
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+        drop(a);
+        pfd.revents = 0;
+        assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 50) }, 1);
+        assert_ne!(
+            pfd.revents & libc::POLLHUP,
+            0,
+            "full peer drop must set POLLHUP"
+        );
     }
 }

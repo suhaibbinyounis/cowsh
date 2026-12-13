@@ -239,7 +239,7 @@ fn freeze(
         },
     )?;
     if force {
-        let _ = pool::reload_if_running(&store, name);
+        pool::reload_if_running(&store, name)?;
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     if quiet_stdout {
@@ -296,6 +296,7 @@ fn run_guest(
             stdout: Box::new(io::stdout()),
             enable_stdin: true,
             stdin_fd: None,
+            cancel_fds: Vec::new(),
             timeout,
             trace_startup: trace_start,
         };
@@ -353,6 +354,7 @@ fn run_guest(
                 stdout: Box::new(io::stdout()),
                 enable_stdin: true,
                 stdin_fd: None,
+                cancel_fds: Vec::new(),
                 timeout,
                 trace_startup: trace_start,
             };
@@ -626,6 +628,7 @@ fn pool_exec(
                             stdout: Box::new(io::stdout()),
                             enable_stdin: false,
                             stdin_fd: None,
+                            cancel_fds: Vec::new(),
                             timeout,
                             trace_startup: trace_enabled.then_some(cmd_start),
                         },
@@ -641,6 +644,7 @@ fn pool_exec(
                     stdout: Box::new(io::stdout()),
                     enable_stdin: false,
                     stdin_fd: None,
+                    cancel_fds: Vec::new(),
                     timeout,
                     trace_startup: trace_enabled.then_some(cmd_start),
                 },
@@ -751,6 +755,7 @@ fn bench(iterations: usize, include_pool: bool) -> Result<(), Box<dyn std::error
                         stdout: Box::new(io::sink()),
                         enable_stdin: false,
                         stdin_fd: None,
+                        cancel_fds: Vec::new(),
                         timeout: None,
                         trace_startup: None,
                     };
@@ -788,6 +793,32 @@ fn wait_for_pool_idle(store: &Store, snapshot: &str, target_size: usize) {
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+struct PoolMatrixResult {
+    size: usize,
+    concurrency: usize,
+    total: usize,
+    hits: usize,
+    fallbacks: usize,
+    busy_rejects: u64,
+    worker_failures: u64,
+    combined_ops_sec: f64,
+    pool_ops_sec: f64,
+    combined_p50: f64,
+    combined_p95: f64,
+    combined_p99: f64,
+    pool_p50: Option<f64>,
+    pool_p95: Option<f64>,
+    fallback_p50: Option<f64>,
+    fallback_p95: Option<f64>,
+    min_ready: usize,
+    avg_replenish_ms: Option<f64>,
+    max_replenish_ms: Option<f64>,
+}
+
+fn optional_percentile(values: &[f64], pct: usize) -> Option<f64> {
+    (!values.is_empty()).then(|| percentile(values, pct))
 }
 
 fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -835,8 +866,13 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
             let total_reqs = iterations.max(conc * 4);
             let counter = Arc::new(AtomicUsize::new(0));
             let hits = Arc::new(AtomicUsize::new(0));
+            let fallbacks = Arc::new(AtomicUsize::new(0));
             let barrier = Arc::new(Barrier::new(conc + 1));
             let all_latencies = Arc::new(Mutex::new(Vec::with_capacity(total_reqs)));
+            let pool_latencies = Arc::new(Mutex::new(Vec::with_capacity(total_reqs)));
+            let fallback_latencies = Arc::new(Mutex::new(Vec::with_capacity(total_reqs)));
+            let before = pool::query_status_with_reset(&store, "default", true)?
+                .ok_or_else(|| io::Error::other("pool disappeared before benchmark window"))?;
 
             let mut clients = Vec::with_capacity(conc);
             for _ in 0..conc {
@@ -847,11 +883,16 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
             for client in clients {
                 let counter = Arc::clone(&counter);
                 let hits = Arc::clone(&hits);
+                let fallbacks = Arc::clone(&fallbacks);
                 let barrier = Arc::clone(&barrier);
                 let all_latencies = Arc::clone(&all_latencies);
+                let pool_latencies = Arc::clone(&pool_latencies);
+                let fallback_latencies = Arc::clone(&fallback_latencies);
                 let exe = executable.clone();
                 handles.push(thread::spawn(move || -> io::Result<()> {
                     let mut local_lat = Vec::new();
+                    let mut local_pool_lat = Vec::new();
+                    let mut local_fallback_lat = Vec::new();
                     barrier.wait();
                     while counter.fetch_add(1, Ordering::Relaxed) < total_reqs {
                         let t0 = Instant::now();
@@ -863,6 +904,7 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
                                     )));
                                 }
                                 hits.fetch_add(1, Ordering::Relaxed);
+                                local_pool_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
                             }
                             None => {
                                 let status = Command::new(&exe)
@@ -876,11 +918,21 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
                                         "fallback guest failed with {status}"
                                     )));
                                 }
+                                fallbacks.fetch_add(1, Ordering::Relaxed);
+                                local_fallback_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
                             }
                         }
                         local_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
                     }
                     all_latencies.lock().unwrap().extend_from_slice(&local_lat);
+                    pool_latencies
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&local_pool_lat);
+                    fallback_latencies
+                        .lock()
+                        .unwrap()
+                        .extend_from_slice(&local_fallback_lat);
                     Ok(())
                 }));
             }
@@ -894,23 +946,45 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
             let wall_secs = wall_start.elapsed().as_secs_f64();
 
             wait_for_pool_idle(&store, "default", pool_size);
-            let after = pool::query_status(&store, "default")?;
+            let after = pool::query_status_with_reset(&store, "default", false)?
+                .ok_or_else(|| io::Error::other("pool disappeared during benchmark window"))?;
             let mut vals = std::mem::take(&mut *all_latencies.lock().unwrap());
             vals.sort_by(f64::total_cmp);
             let hit_count = hits.load(Ordering::Relaxed);
-            let throughput = (total_reqs as f64) / wall_secs;
-            matrix_rows.push((
-                pool_size,
-                conc,
-                total_reqs,
-                hit_count,
-                throughput,
-                median_sorted(&vals),
-                percentile(&vals, 95),
-                percentile(&vals, 99),
-                after.as_ref().and_then(|s| s.avg_replenish_ms),
-                after.as_ref().and_then(|s| s.max_replenish_ms),
-            ));
+            let fallback_count = fallbacks.load(Ordering::Relaxed);
+            let mut pool_vals = std::mem::take(&mut *pool_latencies.lock().unwrap());
+            let mut fallback_vals = std::mem::take(&mut *fallback_latencies.lock().unwrap());
+            pool_vals.sort_by(f64::total_cmp);
+            fallback_vals.sort_by(f64::total_cmp);
+            let replenish_samples = after
+                .replenish_samples
+                .saturating_sub(before.replenish_samples);
+            let replenish_total_ms =
+                after.replenish_total_ms.max(before.replenish_total_ms) - before.replenish_total_ms;
+            let avg_replenish_ms =
+                (replenish_samples > 0).then(|| replenish_total_ms / replenish_samples as f64);
+            matrix_rows.push(PoolMatrixResult {
+                size: pool_size,
+                concurrency: conc,
+                total: total_reqs,
+                hits: hit_count,
+                fallbacks: fallback_count,
+                busy_rejects: after.busy_rejects.saturating_sub(before.busy_rejects),
+                worker_failures: after.worker_failures.saturating_sub(before.worker_failures),
+                combined_ops_sec: total_reqs as f64 / wall_secs,
+                pool_ops_sec: hit_count as f64 / wall_secs,
+                combined_p50: median_sorted(&vals),
+                combined_p95: percentile(&vals, 95),
+                combined_p99: percentile(&vals, 99),
+                pool_p50: optional_percentile(&pool_vals, 50),
+                pool_p95: optional_percentile(&pool_vals, 95),
+                fallback_p50: optional_percentile(&fallback_vals, 50),
+                fallback_p95: optional_percentile(&fallback_vals, 95),
+                min_ready: after.window_min_ready,
+                avg_replenish_ms,
+                max_replenish_ms: (after.window_max_replenish_ms > 0.0)
+                    .then_some(after.window_max_replenish_ms),
+            });
         }
         guard.active = false;
         pool::stop_if_running(&store, "default")?;
@@ -930,22 +1004,62 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
         "AvgRepl(ms)",
         "MaxRepl(ms)"
     );
-    for (size, conc, n, h, tput, p50, p95, p99, avg_r, max_r) in matrix_rows {
-        let hit_pct = (h as f64) * 100.0 / (n as f64);
+    for row in &matrix_rows {
+        let hit_pct = (row.hits as f64) * 100.0 / (row.total as f64);
         println!(
             "{:<5} {:<5} {:<5} {:>4}/{:<4}({:>3.0}%) {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>11.1} {:>11.1}",
-            size,
-            conc,
-            n,
-            h,
-            n,
+            row.size,
+            row.concurrency,
+            row.total,
+            row.hits,
+            row.total,
             hit_pct,
-            tput,
-            p50,
-            p95,
-            p99,
-            avg_r.unwrap_or(0.0),
-            max_r.unwrap_or(0.0),
+            row.combined_ops_sec,
+            row.combined_p50,
+            row.combined_p95,
+            row.combined_p99,
+            row.avg_replenish_ms.unwrap_or(0.0),
+            row.max_replenish_ms.unwrap_or(0.0),
+        );
+    }
+
+    println!("\n=== Pool Hits vs Fallbacks (same workload windows) ===");
+    println!(
+        "{:<5} {:<5} {:>10} {:>9} {:>8} {:>10} {:>9} {:>10} {:>9} {:>9} {:>10} {:>10} {:>9}",
+        "Size",
+        "Conc",
+        "PoolOps/s",
+        "Hits",
+        "Fallback",
+        "BUSY",
+        "Pool p50",
+        "Pool p95",
+        "FB p50",
+        "FB p95",
+        "MinReady",
+        "ReplMax",
+        "Failures"
+    );
+    for row in &matrix_rows {
+        println!(
+            "{:<5} {:<5} {:>10.1} {:>9} {:>8} {:>10} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10.1} {:>9}",
+            row.size,
+            row.concurrency,
+            row.pool_ops_sec,
+            row.hits,
+            row.fallbacks,
+            row.busy_rejects,
+            row.pool_p50
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
+            row.pool_p95
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
+            row.fallback_p50
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
+            row.fallback_p95
+                .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}")),
+            row.min_ready,
+            row.max_replenish_ms.unwrap_or(0.0),
+            row.worker_failures,
         );
     }
     Ok(())

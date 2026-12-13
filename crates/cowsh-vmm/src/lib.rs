@@ -13,6 +13,7 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
 use std::thread::{self, JoinHandle};
@@ -77,6 +78,7 @@ pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
     pub enable_stdin: bool,
     pub stdin_fd: Option<RawFd>,
+    pub cancel_fds: Vec<RawFd>,
     pub timeout: Option<Duration>,
     pub trace_startup: Option<Instant>,
 }
@@ -87,6 +89,7 @@ impl Default for RunIo {
             stdout: Box::new(io::stdout()),
             enable_stdin: true,
             stdin_fd: None,
+            cancel_fds: Vec::new(),
             timeout: None,
             trace_startup: None,
         }
@@ -372,6 +375,7 @@ impl Machine {
         &mut self,
         input: Option<&Receiver<Vec<u8>>>,
         deadline: Option<Instant>,
+        canceled: Option<&AtomicBool>,
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<RunExit> {
         let t_run = trace.as_ref().map(|_| Instant::now());
@@ -384,6 +388,13 @@ impl Machine {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "guest execution exceeded configured timeout",
+                ));
+            }
+            if canceled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                self.devices.uart0.flush_tx();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "guest execution canceled after its client or coordinator disconnected",
                 ));
             }
             if let Some(receiver) = input {
@@ -554,7 +565,7 @@ pub fn boot_and_freeze_with_options(
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None, None, None)? {
+    match machine.run(None, None, None, None)? {
         RunExit::Freeze => {
             machine.devices.uart0.set_muted(false);
             let vcpu =
@@ -623,7 +634,7 @@ pub fn cold_boot_and_run_with_io(
         .map_err(io::Error::other)?;
     {
         let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
-        match machine.run(None, deadline, None)? {
+        match machine.run(None, deadline, None, None)? {
             RunExit::Freeze => {
                 machine.devices.uart0.set_muted(false);
                 machine.mailbox_ipa =
@@ -653,6 +664,7 @@ pub fn cold_boot_and_run_with_io(
         &mut machine,
         io_cfg.enable_stdin,
         io_cfg.stdin_fd,
+        io_cfg.cancel_fds,
         deadline,
         None,
     )
@@ -820,6 +832,7 @@ impl PrewarmedVm {
             &mut self.machine,
             io_cfg.enable_stdin,
             io_cfg.stdin_fd,
+            io_cfg.cancel_fds,
             deadline,
             self.trace.as_mut(),
         )?;
@@ -896,20 +909,30 @@ fn run_machine_session(
     machine: &mut Machine,
     enable_stdin: bool,
     stdin_fd: Option<RawFd>,
+    cancel_fds: Vec<RawFd>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
     let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
-    let mut pump = if enable_stdin {
+    let canceled = Arc::new(AtomicBool::new(false));
+    let has_cancel_fds = !cancel_fds.is_empty();
+    let mut pump = if enable_stdin || has_cancel_fds {
         Some(StdinPump::start(
             &machine.vcpu,
-            stdin_fd.unwrap_or(libc::STDIN_FILENO),
+            enable_stdin.then(|| stdin_fd.unwrap_or(libc::STDIN_FILENO)),
+            cancel_fds,
+            Arc::clone(&canceled),
         )?)
     } else {
         None
     };
     let rx = pump.as_ref().and_then(|p| p.receiver.as_ref());
-    let outcome = machine.run(rx, deadline, trace);
+    let outcome = machine.run(
+        rx,
+        deadline,
+        has_cancel_fds.then_some(canceled.as_ref()),
+        trace,
+    );
     if let Some(ref mut p) = pump {
         p.stop_and_join();
     }
@@ -983,25 +1006,51 @@ struct StdinPump {
 }
 
 impl StdinPump {
-    fn start(vcpu: &Vcpu, stdin_fd: RawFd) -> io::Result<Self> {
+    fn start(
+        vcpu: &Vcpu,
+        stdin_fd: Option<RawFd>,
+        cancel_fds: Vec<RawFd>,
+        canceled: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let shutdown_rd = fds[0];
         let shutdown_wr = fds[1];
-        let (sender, receiver) = mpsc::sync_channel(STDIN_CHANNEL_SLOTS);
+        let (sender, receiver) = if stdin_fd.is_some() {
+            let (s, r) = mpsc::sync_channel(STDIN_CHANNEL_SLOTS);
+            (Some(s), Some(r))
+        } else {
+            (None, None)
+        };
         let vcpu_handle = vcpu.handle();
-        let handle = thread::Builder::new()
-            .name("cowsh-stdin".to_owned())
+        let handle = match thread::Builder::new()
+            .name("cowsh-io-watch".to_owned())
             .spawn(move || {
-                stdin_pump_loop(stdin_fd, sender, vcpu_handle, shutdown_rd);
+                stdin_and_cancel_loop(
+                    stdin_fd,
+                    cancel_fds,
+                    canceled,
+                    sender,
+                    vcpu_handle,
+                    shutdown_rd,
+                );
                 unsafe {
                     libc::close(shutdown_rd);
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                unsafe {
+                    libc::close(shutdown_rd);
+                    libc::close(shutdown_wr);
+                }
+                return Err(err);
+            }
+        };
         Ok(Self {
-            receiver: Some(receiver),
+            receiver,
             shutdown_wr,
             handle: Some(handle),
         })
@@ -1030,56 +1079,97 @@ impl Drop for StdinPump {
     }
 }
 
-fn stdin_pump_loop(
-    stdin_fd: RawFd,
-    sender: SyncSender<Vec<u8>>,
+fn stdin_and_cancel_loop(
+    stdin_fd: Option<RawFd>,
+    cancel_fds: Vec<RawFd>,
+    canceled: Arc<AtomicBool>,
+    sender: Option<SyncSender<Vec<u8>>>,
     vcpu: cowsh_hv::VcpuHandle,
     shutdown_rd: RawFd,
 ) {
     let mut buffer = [0u8; 4096];
-    let mut pollfds = [
-        libc::pollfd {
-            fd: stdin_fd,
+    let mut pollfds = Vec::with_capacity(2 + cancel_fds.len());
+    pollfds.push(libc::pollfd {
+        fd: shutdown_rd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pollfds.push(libc::pollfd {
+        fd: stdin_fd.unwrap_or(-1),
+        events: if stdin_fd.is_some() { libc::POLLIN } else { 0 },
+        revents: 0,
+    });
+    for fd in cancel_fds {
+        pollfds.push(libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
-        },
-        libc::pollfd {
-            fd: shutdown_rd,
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
+        });
+    }
     loop {
-        pollfds[0].revents = 0;
-        pollfds[1].revents = 0;
-        let result = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, -1) };
+        for p in &mut pollfds {
+            p.revents = 0;
+        }
+        let result = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
         if result < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if pollfds[1].revents != 0 {
+        if pollfds[0].revents != 0 {
             break;
         }
-        if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP) == 0 {
-            continue;
-        }
-        let read = unsafe { libc::read(stdin_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if read > 0 {
-            if sender.send(buffer[..read as usize].to_vec()).is_err() {
-                break;
-            }
-            let _ = vcpu.request_exit();
-        } else if read == 0 {
-            // Send two VEOF (0x04) bytes so both empty and non-newline-terminated
-            // canonical serial inputs flush cleanly to EOF.
-            if sender.send(vec![0x04, 0x04]).is_ok() {
+        let cancel_start = 2;
+        if pollfds[cancel_start..].iter().any(|p| {
+            p.fd >= 0
+                && p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        }) {
+            canceled.store(true, Ordering::SeqCst);
+            let mut wake = [libc::pollfd {
+                fd: shutdown_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            loop {
                 let _ = vcpu.request_exit();
+                wake[0].revents = 0;
+                if unsafe { libc::poll(&raw mut wake[0], 1, 2) } > 0 && wake[0].revents != 0 {
+                    break;
+                }
             }
             break;
-        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            break;
+        }
+        if pollfds[1].fd >= 0 && pollfds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let sfd = pollfds[1].fd;
+            let read = unsafe { libc::read(sfd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read > 0 {
+                if let Some(ref tx) = sender
+                    && tx.send(buffer[..read as usize].to_vec()).is_err()
+                {
+                    break;
+                }
+                let _ = vcpu.request_exit();
+            } else if read == 0 {
+                // Send two VEOF (0x04) bytes so both empty and non-newline-terminated
+                // canonical serial inputs flush cleanly to EOF.
+                if let Some(ref tx) = sender
+                    && tx.send(vec![0x04, 0x04]).is_ok()
+                {
+                    let _ = vcpu.request_exit();
+                }
+                pollfds[1].fd = -1;
+                pollfds[1].events = 0;
+                if pollfds[cancel_start..].iter().all(|p| p.events == 0) {
+                    break;
+                }
+            } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                pollfds[1].fd = -1;
+                pollfds[1].events = 0;
+                if pollfds[cancel_start..].iter().all(|p| p.events == 0) {
+                    break;
+                }
+            }
         }
     }
 }
