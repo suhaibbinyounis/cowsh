@@ -16,12 +16,14 @@ Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, a
 ---
 
 <!-- BENCHMARKS:START -->
-> **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **Pooled direct socket (`cowsh pool` worker):** **2.3 ms** median / **2.8 ms** p95 / **3.3 ms** p99 (**41.9x** faster than cold boot, `n=100`, `100/100` pool hits)
-> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **4.8 ms** median / **5.8 ms** p95 / **6.0 ms** p99 (**19.5x** faster than cold boot, `n=100`)
-> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **6.7 ms** median / **7.6 ms** p95 / **8.1 ms** p99 (**14.1x** faster than cold boot, `n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **94.5 ms** median / **96.8 ms** p95 / **97.6 ms** p99 (`n=100`)
-> - **Initial snapshot freeze (`cowsh freeze`):** **243 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`; 100 interleaved cold/thaw pairs):
+> - **Pooled direct socket (`cowsh pool` worker):** **2.2 ms** median / **2.8 ms** p95 / **2.9 ms** p99 (**41.3x** faster than cold boot, `n=100`, `100/100` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **4.6 ms** median / **5.3 ms** p95 / **5.5 ms** p99 (**19.9x** faster than cold boot, `n=100`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **7.7 ms** median / **8.6 ms** p95 / **8.9 ms** p99 (**12.0x** faster than cold boot, `n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **92.2 ms** median / **94.6 ms** p95 / **96.6 ms** p99 (`n=100`)
+> - **Initial snapshot freeze (`cowsh freeze`):** **235 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+>
+> Raw cold/thaw samples: [`benchmarks/interleaved-2026-12-13.csv`](benchmarks/interleaved-2026-12-13.csv).
 <!-- BENCHMARKS:END -->
 
 ## What Is `cowsh`?
@@ -188,6 +190,7 @@ cowsh pool stop
 cowsh --cold -c "uname -r"
 cowsh --trace-startup -c "true"        # Shows VM timings + cross-process IPC hop breakdown when pooled
 cowsh bench --pool -n 100
+cowsh bench --pool --raw-csv benchmarks/run.csv -n 100  # Interleaved cold/thaw samples plus pool timings
 cowsh bench --pool-matrix -n 60
 ```
 
@@ -203,7 +206,7 @@ cowsh bench --pool-matrix -n 60
 
 ## Benchmarks
 
-`cowsh bench` measures full wall-clock time for identical `-c true` commands after snapshot preparation (`Linux 7.3.8-0-virt`, 128 MiB guest RAM, `n=100` iterations per mode):
+`cowsh bench` measures full wall-clock time for identical `-c true` commands after snapshot preparation (`Linux 7.3.8-0-virt`, 128 MiB guest RAM, `n=100` iterations per mode). Cold boot and daemonless thaw run as adjacent pairs; the first mode alternates on each pair to reduce ordering bias. `--raw-csv PATH` records each sample with its iteration, position in the pair, mode, and duration in milliseconds. `make bench-update` also saves the raw samples to `benchmarks/latest-interleaved.csv`.
 - **Cold boot (`--cold -c true`)** and **Daemonless CoW thaw (`COWSH_NO_POOL=1 -s default -c true`)** measure full CLI process launch to guest shutdown.
 - **Pooled CLI (`cowsh -s default -c true`)** and **Pooled direct socket (`PoolClient` / `cowsh pool exec --batch`)** measure dispatch to an already-prewarmed single-use VM worker over `$COWSH_HOME/run/pool-default.sock` using `SCM_RIGHTS` fd passing ([protocol spec](docs/pool-protocol.md)).
 

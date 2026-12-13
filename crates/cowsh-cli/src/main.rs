@@ -5,7 +5,7 @@ mod store;
 mod tty;
 
 use std::fs;
-use std::io::{self, BufRead, IsTerminal};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{
@@ -139,11 +139,12 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             iterations,
             pool,
             pool_matrix,
+            raw_csv,
         } => {
             if pool_matrix {
                 bench_pool_matrix(iterations)?;
             } else {
-                bench(iterations, pool)?;
+                bench(iterations, pool, raw_csv.as_deref())?;
             }
             Ok(0)
         }
@@ -667,7 +668,11 @@ fn pool_stop(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn bench(iterations: usize, include_pool: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn bench(
+    iterations: usize,
+    include_pool: bool,
+    raw_csv: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
     let (kernel, initrd) = resolve_base_images(&store)?;
     let default_snapshot = store.snapshot("default")?;
@@ -677,11 +682,26 @@ fn bench(iterations: usize, include_pool: bool) -> Result<(), Box<dyn std::error
     let executable = std::env::current_exe()?;
     let mut cold_ms = Vec::with_capacity(iterations);
     let mut thaw_ms = Vec::with_capacity(iterations);
-    for (label, timings, args) in [
-        ("cold", &mut cold_ms, vec!["--cold", "-c", "true"]),
-        ("thaw", &mut thaw_ms, vec!["-s", "default", "-c", "true"]),
-    ] {
-        for iteration in 1..=iterations {
+    let mut raw_writer = raw_csv
+        .map(|path| -> io::Result<_> {
+            let mut writer = io::BufWriter::new(fs::File::create(path)?);
+            writeln!(writer, "iteration,order,mode,duration_ms")?;
+            writer.flush()?;
+            Ok(writer)
+        })
+        .transpose()?;
+    for iteration in 1..=iterations {
+        let modes = if iteration.is_multiple_of(2) {
+            ["thaw", "cold"]
+        } else {
+            ["cold", "thaw"]
+        };
+        for (order, label) in modes.into_iter().enumerate() {
+            let args = if label == "cold" {
+                vec!["--cold", "-c", "true"]
+            } else {
+                vec!["-s", "default", "-c", "true"]
+            };
             let start = Instant::now();
             let status = Command::new(&executable)
                 .env("COWSH_NO_POOL", "1")
@@ -695,7 +715,16 @@ fn bench(iterations: usize, include_pool: bool) -> Result<(), Box<dyn std::error
                 ))
                 .into());
             }
-            timings.push(start.elapsed().as_secs_f64() * 1000.0);
+            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if label == "cold" {
+                cold_ms.push(duration_ms);
+            } else {
+                thaw_ms.push(duration_ms);
+            }
+            if let Some(writer) = raw_writer.as_mut() {
+                writeln!(writer, "{iteration},{},{label},{duration_ms:.6}", order + 1)?;
+                writer.flush()?;
+            }
         }
     }
     print_benchmark("Cold boot", &mut cold_ms);

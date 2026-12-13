@@ -4,12 +4,21 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${COWSH_BIN:-${ROOT_DIR}/target/release/cowsh}"
 UPDATE_README=0
+RAW_CSV=""
 
-for arg in "$@"; do
-    case "${arg}" in
-        --update-readme) UPDATE_README=1 ;;
+while (($#)); do
+    case "$1" in
+        --update-readme) UPDATE_README=1; shift ;;
+        --raw-csv)
+            if (($# < 2)); then
+                echo "error: --raw-csv requires a path" >&2
+                exit 1
+            fi
+            RAW_CSV="$2"
+            shift 2
+            ;;
         *)
-            echo "usage: $0 [--update-readme]" >&2
+            echo "usage: $0 [--update-readme] [--raw-csv PATH]" >&2
             exit 1
             ;;
     esac
@@ -22,6 +31,9 @@ if [[ ! -x "${BIN}" ]]; then
 fi
 
 if [[ "${UPDATE_README}" -eq 0 ]]; then
+    if [[ -n "${RAW_CSV}" ]]; then
+        exec "${BIN}" bench --raw-csv "${RAW_CSV}"
+    fi
     exec "${BIN}" bench
 fi
 
@@ -38,8 +50,13 @@ fi
 
 FREEZE_OUT="$("${BIN}" freeze)"
 echo "${FREEZE_OUT}"
-BENCH_OUT="$("${BIN}" bench --pool)"
+if [[ -z "${RAW_CSV}" ]]; then
+    RAW_CSV="${ROOT_DIR}/benchmarks/latest-interleaved.csv"
+fi
+mkdir -p "$(dirname "${RAW_CSV}")"
+BENCH_OUT="$("${BIN}" bench --pool --raw-csv "${RAW_CSV}")"
 echo "${BENCH_OUT}"
+echo "Raw interleaved samples saved to ${RAW_CSV}"
 
 CHIP="$(sysctl -n machdep.cpu.brand_string)"
 MACOS_VER="$(sw_vers -productVersion)"

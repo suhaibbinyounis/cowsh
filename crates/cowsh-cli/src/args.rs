@@ -60,6 +60,7 @@ pub enum Action {
         iterations: usize,
         pool: bool,
         pool_matrix: bool,
+        raw_csv: Option<PathBuf>,
     },
     Help,
     Version,
@@ -231,11 +232,17 @@ fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String>
         .unwrap_or(100);
     let mut pool = false;
     let mut pool_matrix = false;
+    let mut raw_csv = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "--pool" => pool = true,
             "--pool-matrix" => pool_matrix = true,
+            "--raw-csv" => {
+                raw_csv = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --raw-csv")?,
+                ));
+            }
             "-n" | "--iters" => {
                 let raw = args.next().ok_or("missing value for --iters")?;
                 iterations = raw
@@ -247,10 +254,14 @@ fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String>
             other => return Err(format!("unknown bench option `{other}`")),
         }
     }
+    if pool_matrix && raw_csv.is_some() {
+        return Err("--raw-csv is supported with the standard bench, not --pool-matrix".into());
+    }
     Ok(Action::Bench {
         iterations,
         pool,
         pool_matrix,
+        raw_csv,
     })
 }
 
@@ -461,7 +472,7 @@ USAGE:
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh doctor
-    cowsh bench [-n ITERS] [--pool] [--pool-matrix]
+    cowsh bench [-n ITERS] [--pool] [--pool-matrix] [--raw-csv PATH]
 
 OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
@@ -480,6 +491,7 @@ OPTIONS:
     --no-fallback         Fail instead of falling back to direct thaw if the pool is unavailable/busy
     --pool                Include pooled warm execution measurements in `cowsh bench`
     --pool-matrix         Benchmark concurrency (1..16) across pool sizes (1..8) and report economics
+    --raw-csv PATH        Write interleaved cold/thaw samples to a CSV file
     -h, --help            Show this help
 
 Snapshots live under $COWSH_HOME or ~/.cowsh."#
@@ -519,13 +531,23 @@ mod tests {
                 iterations,
                 pool,
                 pool_matrix,
+                raw_csv,
             } => {
                 assert_eq!(iterations, 50);
                 assert!(pool);
                 assert!(pool_matrix);
+                assert!(raw_csv.is_none());
             }
             other => panic!("unexpected action: {other:?}"),
         }
+
+        match parse_vec(&["bench", "--raw-csv", "samples.csv"]).unwrap() {
+            Action::Bench { raw_csv, .. } => {
+                assert_eq!(raw_csv, Some(PathBuf::from("samples.csv")));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["bench", "--pool-matrix", "--raw-csv", "samples.csv"]).is_err());
 
         match parse_vec(&["pool", "start", "demo", "--size", "6", "--foreground"]).unwrap() {
             Action::PoolStart {

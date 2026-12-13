@@ -128,13 +128,46 @@ impl PoolTestEnv {
         }
         panic!("pool did not report a busy worker");
     }
+
+    fn wait_busy_pids(&self, target: usize) -> Vec<libc::pid_t> {
+        for _ in 0..120 {
+            let status = self.status_json();
+            let pids = status["busy_pids"]
+                .as_array()
+                .map(|pids| {
+                    pids.iter()
+                        .filter_map(|pid| pid.as_u64().map(|pid| pid as libc::pid_t))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if pids.len() >= target {
+                return pids;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pool did not report {target} busy workers");
+    }
+}
+
+fn disconnect_guest_client(mut child: Child, stdout: BufReader<ChildStdout>) {
+    let _ = child.kill();
+    drop(stdout);
+    let _ = child.wait();
 }
 
 fn spawn_until_marker(env: &PoolTestEnv, marker: &str) -> (Child, BufReader<ChildStdout>, String) {
     let command = format!("echo {marker}; sleep 10; echo FINISHED");
+    spawn_guest_command_until_marker(env, marker, &command)
+}
+
+fn spawn_guest_command_until_marker(
+    env: &PoolTestEnv,
+    marker: &str,
+    command: &str,
+) -> (Child, BufReader<ChildStdout>, String) {
     let mut child = env
         .base_cmd()
-        .args(["-c", command.as_str()])
+        .args(["-c", command])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -210,6 +243,100 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
 
     // 1. Freeze default snapshot once.
     env.run_ok(&["freeze", "default"]);
+
+    // Debug-only coordinator fault injection exercises startup and reload recovery deterministically.
+    #[cfg(debug_assertions)]
+    {
+        let spawn_retry = env
+            .base_cmd()
+            .env("COWSH_TEST_POOL_SPAWN_FAILURES", "1")
+            .args(["pool", "start", "--size", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            spawn_retry.status.success(),
+            "single spawn failure should retry: {}",
+            String::from_utf8_lossy(&spawn_retry.stderr)
+        );
+        env.wait_idle(2);
+        let spawn_status = env.status_json();
+        assert!(spawn_status["worker_failures"].as_u64().unwrap_or(0) >= 1);
+        env.run_ok(&["pool", "stop"]);
+
+        let warm_retry = env
+            .base_cmd()
+            .env("COWSH_TEST_POOL_WARM_FAILURES", "1")
+            .args(["pool", "start", "--size", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            warm_retry.status.success(),
+            "partial snapshot preparation failure should retry: {}",
+            String::from_utf8_lossy(&warm_retry.stderr)
+        );
+        env.wait_idle(2);
+        let warm_status = env.status_json();
+        assert!(warm_status["worker_failures"].as_u64().unwrap_or(0) >= 1);
+        env.run_ok(&["pool", "stop"]);
+
+        let give_up = env
+            .base_cmd()
+            .env("COWSH_TEST_POOL_WARM_FAILURES", "2")
+            .args(["pool", "start", "--size", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            !give_up.status.success(),
+            "all failed workers must abort startup"
+        );
+        let recovered_start = env
+            .base_cmd()
+            .args(["pool", "start", "--size", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            recovered_start.status.success(),
+            "startup should recover after the injected preparation problem is removed: {}",
+            String::from_utf8_lossy(&recovered_start.stderr)
+        );
+        env.wait_idle(2);
+        env.run_ok(&["pool", "stop"]);
+
+        let reload_start = env
+            .base_cmd()
+            .env("COWSH_TEST_POOL_RELOAD_FAILURES", "1")
+            .args(["pool", "start", "--size", "2"])
+            .output()
+            .unwrap();
+        assert!(reload_start.status.success());
+        env.wait_idle(2);
+        let failed_reload = env
+            .base_cmd()
+            .args(["freeze", "default", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            !failed_reload.status.success(),
+            "reload must report incomplete capacity"
+        );
+        assert!(
+            String::from_utf8_lossy(&failed_reload.stderr).contains("pool reload failed"),
+            "unexpected reload error: {}",
+            String::from_utf8_lossy(&failed_reload.stderr)
+        );
+        let recovered_reload = env
+            .base_cmd()
+            .args(["freeze", "default", "--force"])
+            .output()
+            .unwrap();
+        assert!(
+            recovered_reload.status.success(),
+            "reload should recover after the one-shot failure: {}",
+            String::from_utf8_lossy(&recovered_reload.stderr)
+        );
+        env.wait_idle(2);
+        env.run_ok(&["pool", "stop"]);
+    }
 
     // 2. Concurrent `cowsh pool start` race: two simultaneous starts must both converge cleanly.
     let s1 = {
@@ -427,6 +554,60 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     env.wait_idle(2);
     wait_pid_gone(disconnected_worker_pid);
 
+    // Cancellation must interrupt CPU work, sleeping I/O, and a guest flooding serial output.
+    for (marker, command) in [
+        (
+            "CANCEL_CPU_LOOP",
+            "echo CANCEL_CPU_LOOP; while :; do :; done",
+        ),
+        ("CANCEL_SLEEP_IO", "echo CANCEL_SLEEP_IO; sleep 10"),
+        (
+            "CANCEL_SERIAL_FLOOD",
+            "echo CANCEL_SERIAL_FLOOD; while :; do echo SERIAL_FLOOD; done",
+        ),
+    ] {
+        let (client, stdout, _) = spawn_guest_command_until_marker(&env, marker, command);
+        let worker_pid = env.wait_busy_pid();
+        disconnect_guest_client(client, stdout);
+        env.wait_idle(2);
+        wait_pid_gone(worker_pid);
+    }
+
+    // Repeatedly cancel both occupied workers together to stress supervisor and replenishment races.
+    for round in 0..3 {
+        let first_marker = format!("CANCEL_PAIR_{round}_A");
+        let second_marker = format!("CANCEL_PAIR_{round}_B");
+        let first_command = format!("echo {first_marker}; while :; do :; done");
+        let second_command = format!("echo {second_marker}; sleep 10");
+        let (first_client, first_stdout, _) =
+            spawn_guest_command_until_marker(&env, &first_marker, &first_command);
+        let (second_client, second_stdout, _) =
+            spawn_guest_command_until_marker(&env, &second_marker, &second_command);
+        let worker_pids = env.wait_busy_pids(2);
+        disconnect_guest_client(first_client, first_stdout);
+        disconnect_guest_client(second_client, second_stdout);
+        env.wait_idle(2);
+        for pid in worker_pids {
+            wait_pid_gone(pid);
+        }
+    }
+
+    // Race cancellation against a guest nearing normal exit; either path must replenish cleanly.
+    for round in 0..5 {
+        let marker = format!("CANCEL_NEAR_EXIT_{round}");
+        let command = format!("echo {marker}; sleep 0.02; echo FINISHED");
+        let (mut client, stdout, _) = spawn_guest_command_until_marker(&env, &marker, &command);
+        let worker_pid = env.wait_busy_pid();
+        thread::sleep(Duration::from_millis(15));
+        if matches!(client.try_wait(), Ok(None)) {
+            let _ = client.kill();
+        }
+        drop(stdout);
+        let _ = client.wait();
+        env.wait_idle(2);
+        wait_pid_gone(worker_pid);
+    }
+
     // 7. Burst concurrency exceeding pool capacity (8 parallel runs against 2-worker pool).
     let handles: Vec<_> = (0..8)
         .map(|_| {
@@ -502,7 +683,7 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     let stop_out = env.run_ok(&["pool", "stop"]);
     assert!(stop_out.contains("Stopped pool"), "{stop_out}");
     assert!(
-        t_stop.elapsed() < Duration::from_millis(250),
+        t_stop.elapsed() < Duration::from_secs(1),
         "pool stop hung waiting for busy worker: {:?}",
         t_stop.elapsed()
     );

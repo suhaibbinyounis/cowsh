@@ -37,6 +37,8 @@ const TRACE_COORD_DISPATCH_TICKS_OFFSET: usize = 37;
 const OP_EXEC: u8 = 1;
 const OP_STATUS: u8 = 2;
 const OP_RELOAD: u8 = 3;
+const BUSY_CANCEL_GRACE: Duration = Duration::from_millis(250);
+const BUSY_TERM_GRACE: Duration = Duration::from_millis(250);
 const OP_STOP: u8 = 4;
 
 const WORKER_READY: u8 = b'R';
@@ -687,10 +689,47 @@ struct Coordinator {
     stale_rejects: u64,
     worker_failures: u64,
     client_timeouts: u64,
+    #[cfg(debug_assertions)]
+    injected_spawn_failures: usize,
+    #[cfg(debug_assertions)]
+    injected_warm_failures: usize,
+    #[cfg(debug_assertions)]
+    injected_reload_failures: usize,
+}
+
+#[cfg(debug_assertions)]
+fn test_failure_count(name: &str) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
 }
 
 impl Coordinator {
     fn spawn_worker(&mut self, is_initial: bool) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        if self.injected_spawn_failures > 0
+            && (self
+                .ready
+                .iter()
+                .any(|worker| worker.generation == self.generation)
+                || self
+                    .warming
+                    .iter()
+                    .any(|worker| worker.generation == self.generation))
+        {
+            self.injected_spawn_failures -= 1;
+            return Err(io::Error::other("injected test worker spawn failure"));
+        }
+
+        #[cfg(debug_assertions)]
+        let inject_warm_failure = if self.injected_warm_failures > 0 {
+            self.injected_warm_failures -= 1;
+            true
+        } else {
+            false
+        };
+
         let mut fds = [-1 as libc::c_int; 2];
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -713,6 +752,10 @@ impl Coordinator {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
+        #[cfg(debug_assertions)]
+        if inject_warm_failure {
+            cmd.env("COWSH_TEST_POOL_FAIL_WORKER_WARMUP", "1");
+        }
 
         unsafe {
             cmd.pre_exec(move || {
@@ -1052,6 +1095,11 @@ impl Coordinator {
                 drop(fds);
                 self.stamp = ManifestStamp::capture(&self.snapshot_dir).ok();
                 self.discard_stale_workers();
+                #[cfg(debug_assertions)]
+                if self.injected_reload_failures > 0 {
+                    self.injected_reload_failures -= 1;
+                    self.injected_spawn_failures = 1;
+                }
                 self.refill(false);
                 if self.warming.is_empty() {
                     let reply = if self.ready.len() >= self.target_size {
@@ -1324,15 +1372,41 @@ impl Drop for Coordinator {
             let _ = w.child.wait();
         }
         for worker in &mut self.busy {
-            // Signal the worker's I/O watcher before forcing termination below.
+            // Closing the supervisor channel asks the worker to cancel its guest.
             worker.supervisor.take();
         }
+        wait_for_busy_workers(&mut self.busy, BUSY_CANCEL_GRACE);
+        signal_busy_workers(&mut self.busy, libc::SIGTERM);
+        wait_for_busy_workers(&mut self.busy, BUSY_TERM_GRACE);
+        signal_busy_workers(&mut self.busy, libc::SIGKILL);
         for mut worker in self.busy.drain(..) {
-            let _ = worker.child.kill();
             let _ = worker.child.wait();
         }
         let _ = fs::remove_file(&self.sock_path);
         let _ = fs::remove_file(&self.pid_path);
+    }
+}
+
+fn wait_for_busy_workers(workers: &mut [BusyWorker], grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        let still_running = workers
+            .iter_mut()
+            .any(|worker| matches!(worker.child.try_wait(), Ok(None)));
+        if !still_running || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn signal_busy_workers(workers: &mut [BusyWorker], signal: libc::c_int) {
+    for worker in workers {
+        if !matches!(worker.child.try_wait(), Ok(Some(_))) {
+            unsafe {
+                libc::kill(worker.child.id() as libc::pid_t, signal);
+            }
+        }
     }
 }
 
@@ -1346,6 +1420,16 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
     }
     let _ = set_cloexec(WORKER_CHANNEL_FD);
     let channel = unsafe { UnixStream::from_raw_fd(WORKER_CHANNEL_FD) };
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("COWSH_TEST_POOL_FAIL_WORKER_WARMUP").is_some() {
+        let mut msg = vec![WORKER_ERR];
+        msg.extend_from_slice(b"injected test snapshot preparation failure");
+        let _ = send_frame(&channel, &msg);
+        return Err(io::Error::other(
+            "injected test snapshot preparation failure",
+        ));
+    }
 
     let store = Store::open()?;
     let snapshot_dir = store.snapshot(snapshot_name)?;
@@ -1602,6 +1686,12 @@ pub fn run_coordinator(
         stale_rejects: 0,
         worker_failures: 0,
         client_timeouts: 0,
+        #[cfg(debug_assertions)]
+        injected_spawn_failures: test_failure_count("COWSH_TEST_POOL_SPAWN_FAILURES"),
+        #[cfg(debug_assertions)]
+        injected_warm_failures: test_failure_count("COWSH_TEST_POOL_WARM_FAILURES"),
+        #[cfg(debug_assertions)]
+        injected_reload_failures: test_failure_count("COWSH_TEST_POOL_RELOAD_FAILURES"),
     };
     coord.run()
 }
@@ -1833,7 +1923,7 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     send_frame(&stream, &encode_control_frame(OP_STOP))?;
     let _ = recv_frame(&stream);
-    for _ in 0..40 {
+    for _ in 0..120 {
         if !sock_path.exists() {
             break;
         }
