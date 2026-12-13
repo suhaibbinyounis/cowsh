@@ -1,0 +1,14 @@
+/target/
+**/target/
+*.mem
+*.state
+*.ext4
+*.dtb
+*.img
+build/
+dist/
+.DS_Store
+*.swp
+*.swo
+*~
+plan.md

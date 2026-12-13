@@ -1,0 +1,48 @@
+name: Build Base Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Linux kernel version"
+        required: false
+        default: "6.12.11"
+  push:
+    tags:
+      - "base-*"
+
+jobs:
+  build-base:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev cpio zstd curl xz-utils busybox-static
+      - name: Build kernel Image
+        run: ./guest/kernel/build-kernel.sh "${{ github.event.inputs.kernel_version || '6.12.11' }}"
+      - name: Build cowsh-init
+        run: |
+          cd guest/cowsh-init
+          cargo build --release --target aarch64-unknown-linux-musl
+      - name: Build initramfs
+        run: COWSH_BUSYBOX=/bin/busybox ./guest/rootfs/build-initramfs.sh
+      - name: Package cowsh-base-arm64.tar.zst
+        run: |
+          mkdir -p dist/base
+          cp build/Image dist/base/Image
+          cp build/initramfs.cpio.gz dist/base/initramfs.cpio.gz
+          (cd dist/base && sha256sum Image initramfs.cpio.gz > SHA256SUMS)
+          tar -C dist/base -I 'zstd -19' -cf dist/cowsh-base-arm64.tar.zst Image initramfs.cpio.gz SHA256SUMS
+          sha256sum dist/cowsh-base-arm64.tar.zst > dist/cowsh-base-arm64.tar.zst.sha256
+      - name: Upload base image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cowsh-base-arm64
+          path: dist/cowsh-base-arm64.tar.zst*

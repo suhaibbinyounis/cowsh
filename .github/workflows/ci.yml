@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: |
+          cargo fmt --all --check
+          (cd guest/cowsh-init && cargo fmt --check)
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build guest init
+        run: |
+          cd guest/cowsh-init
+          cargo build --release --target aarch64-unknown-linux-musl
+      - name: Unit tests (no hypervisor)
+        run: cargo test --workspace --lib

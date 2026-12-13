@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-darwin-arm64:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and sign cowsh
+        run: |
+          cargo build --release -p cowsh-cli
+          ./scripts/sign.sh target/release/cowsh
+      - name: Package release tarball
+        run: |
+          mkdir -p dist
+          tar -C target/release -czf dist/cowsh-darwin-arm64.tar.gz cowsh
+          shasum -a 256 dist/cowsh-darwin-arm64.tar.gz > dist/cowsh-darwin-arm64.tar.gz.sha256
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/cowsh-darwin-arm64.tar.gz
+            dist/cowsh-darwin-arm64.tar.gz.sha256

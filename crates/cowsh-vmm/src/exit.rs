@@ -1,0 +1,319 @@
+use std::io;
+use std::time::Duration;
+
+use cowsh_hv::{Gic, Reg, Vcpu, VcpuExit, ffi, sys_reg};
+
+use crate::devices::DeviceBus;
+use crate::host_ticks;
+
+const EC_WFX: u8 = 0x01;
+const EC_HVC64: u8 = 0x16;
+const EC_MSR_MRS: u8 = 0x18;
+const EC_DABORT_LOWER: u8 = 0x24;
+const EC_DABORT_SAME: u8 = 0x25;
+const ESR_EC_SHIFT: u32 = 26;
+const ESR_ISV: u64 = 1 << 24;
+
+const SMCCC_VERSION: u64 = 0x8000_0000;
+const SMCCC_ARCH_FEATURES: u64 = 0x8000_0001;
+const PSCI_VERSION: u64 = 0x8400_0000;
+const PSCI_CPU_SUSPEND_32: u64 = 0x8400_0001;
+const PSCI_CPU_SUSPEND_64: u64 = 0xc400_0001;
+const PSCI_CPU_OFF: u64 = 0x8400_0002;
+const PSCI_CPU_ON_32: u64 = 0x8400_0003;
+const PSCI_CPU_ON_64: u64 = 0xc400_0003;
+const PSCI_AFFINITY_INFO_32: u64 = 0x8400_0004;
+const PSCI_AFFINITY_INFO_64: u64 = 0xc400_0004;
+const PSCI_MIGRATE_INFO_TYPE: u64 = 0x8400_0006;
+const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+const PSCI_FEATURES: u64 = 0x8400_000a;
+const PSCI_NOT_SUPPORTED: u64 = u64::MAX;
+
+const VTIMER_PPI_BIT: u64 = 1 << 27;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmioAccess {
+    pub address: u64,
+    pub width: usize,
+    pub target_register: u8,
+    pub is_write: bool,
+    pub sign_extend: bool,
+}
+
+impl MmioAccess {
+    pub fn decode(syndrome: u64, address: u64) -> io::Result<Self> {
+        if syndrome & ESR_ISV == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MMIO abort at 0x{address:x} has ISV=0; instruction emulation is unsupported"
+                ),
+            ));
+        }
+        let sas = ((syndrome >> 22) & 0x3) as u32;
+        Ok(Self {
+            address,
+            width: 1usize << sas,
+            target_register: ((syndrome >> 16) & 0x1f) as u8,
+            is_write: syndrome & (1 << 6) != 0,
+            sign_extend: syndrome & (1 << 21) != 0,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunExit {
+    Freeze,
+    Shutdown(i32),
+    Reset,
+}
+
+/// Handles one Hypervisor.framework exit. Returns `Some` when guest execution ended.
+pub fn handle_exit(
+    exit: VcpuExit,
+    vcpu: &Vcpu,
+    gic: &Gic,
+    devices: &mut DeviceBus,
+    vtimer_pending_eoi: &mut bool,
+) -> io::Result<Option<RunExit>> {
+    if *vtimer_pending_eoi {
+        maybe_unmask_vtimer(vcpu, gic, vtimer_pending_eoi)?;
+    }
+
+    match exit {
+        VcpuExit::Exception {
+            syndrome,
+            physical_address,
+            ..
+        } => {
+            let ec = ((syndrome >> ESR_EC_SHIFT) & 0x3f) as u8;
+            match ec {
+                EC_DABORT_LOWER | EC_DABORT_SAME => {
+                    let access = MmioAccess::decode(syndrome, physical_address)?;
+                    emulate_mmio(access, vcpu, devices)?;
+                    advance_pc(vcpu, "MMIO")?;
+                    if devices.uart1.take_freeze_requested() {
+                        return Ok(Some(RunExit::Freeze));
+                    }
+                    if devices.uart1.exit_code().is_some() {
+                        devices.uart0.set_muted(true);
+                    }
+                }
+                EC_HVC64 => {
+                    let function_id = vcpu.get_reg(Reg::X0).map_err(io::Error::other)?;
+                    match function_id {
+                        SMCCC_VERSION => vcpu
+                            .set_reg(Reg::X0, 0x0001_0001)
+                            .map_err(io::Error::other)?,
+                        SMCCC_ARCH_FEATURES => vcpu
+                            .set_reg(Reg::X0, PSCI_NOT_SUPPORTED)
+                            .map_err(io::Error::other)?,
+                        PSCI_VERSION => vcpu
+                            .set_reg(Reg::X0, 0x0001_0000)
+                            .map_err(io::Error::other)?,
+                        PSCI_CPU_SUSPEND_32 | PSCI_CPU_SUSPEND_64 | PSCI_CPU_OFF => {
+                            vcpu.set_reg(Reg::X0, 0).map_err(io::Error::other)?
+                        }
+                        PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
+                            let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
+                            let ret = if target == 0 {
+                                (-4i64) as u64 // ALREADY_ON
+                            } else {
+                                (-2i64) as u64 // INVALID_PARAMETERS
+                            };
+                            vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
+                        }
+                        PSCI_AFFINITY_INFO_32 | PSCI_AFFINITY_INFO_64 => {
+                            let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
+                            let ret = if target == 0 { 0 } else { 1 };
+                            vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
+                        }
+                        PSCI_MIGRATE_INFO_TYPE => {
+                            vcpu.set_reg(Reg::X0, 2).map_err(io::Error::other)?
+                        }
+                        PSCI_FEATURES => {
+                            let feature = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
+                            let result = if matches!(
+                                feature,
+                                SMCCC_VERSION
+                                    | PSCI_VERSION
+                                    | PSCI_SYSTEM_OFF
+                                    | PSCI_SYSTEM_RESET
+                                    | PSCI_FEATURES
+                                    | PSCI_CPU_SUSPEND_32
+                                    | PSCI_CPU_SUSPEND_64
+                                    | PSCI_CPU_OFF
+                                    | PSCI_CPU_ON_32
+                                    | PSCI_CPU_ON_64
+                                    | PSCI_AFFINITY_INFO_32
+                                    | PSCI_AFFINITY_INFO_64
+                                    | PSCI_MIGRATE_INFO_TYPE
+                            ) {
+                                0
+                            } else {
+                                PSCI_NOT_SUPPORTED
+                            };
+                            vcpu.set_reg(Reg::X0, result).map_err(io::Error::other)?;
+                        }
+                        PSCI_SYSTEM_OFF => {
+                            let code = devices.uart1.exit_code().ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "guest powered off without sending an ExitPacket",
+                                )
+                            })?;
+                            return Ok(Some(RunExit::Shutdown(code)));
+                        }
+                        PSCI_SYSTEM_RESET => return Ok(Some(RunExit::Reset)),
+                        _ => vcpu
+                            .set_reg(Reg::X0, PSCI_NOT_SUPPORTED)
+                            .map_err(io::Error::other)?,
+                    }
+                }
+                EC_MSR_MRS => {
+                    let is_read = (syndrome & 1) != 0;
+                    if is_read {
+                        let rt = ((syndrome >> 5) & 0x1f) as u8;
+                        if let Some(reg) = Reg::from_gpr_index(rt) {
+                            vcpu.set_reg(reg, 0).map_err(io::Error::other)?;
+                        }
+                    }
+                    advance_pc(vcpu, "MSR/MRS")?;
+                }
+                EC_WFX => {
+                    advance_pc(vcpu, "WFI/WFE")?;
+                    let is_wfe = (syndrome & 1) != 0;
+                    if !is_wfe && !devices.any_irq_pending() {
+                        wait_for_wfi_or_timer(vcpu);
+                    }
+                }
+                other => {
+                    let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unhandled guest exception EC=0x{other:02x} at PC=0x{pc:x}, ESR=0x{syndrome:x}, FAR=0x{physical_address:x}"
+                        ),
+                    ));
+                }
+            }
+        }
+        VcpuExit::VtimerActivated => {
+            gic.set_redistributor_reg(
+                vcpu,
+                ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0,
+                VTIMER_PPI_BIT,
+            )
+            .map_err(io::Error::other)?;
+            *vtimer_pending_eoi = true;
+        }
+        VcpuExit::Canceled => {}
+        VcpuExit::Unknown(reason) => {
+            return Err(io::Error::other(format!(
+                "unknown Hypervisor.framework vCPU exit reason {reason}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn maybe_unmask_vtimer(vcpu: &Vcpu, gic: &Gic, vtimer_pending_eoi: &mut bool) -> io::Result<()> {
+    let pending = gic
+        .get_redistributor_reg(vcpu, ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0)
+        .map_err(io::Error::other)?;
+    let active = gic
+        .get_redistributor_reg(vcpu, ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISACTIVER0)
+        .map_err(io::Error::other)?;
+    if ((pending | active) & VTIMER_PPI_BIT) == 0 {
+        vcpu.set_vtimer_mask(false).map_err(io::Error::other)?;
+        *vtimer_pending_eoi = false;
+    }
+    Ok(())
+}
+
+fn wait_for_wfi_or_timer(vcpu: &Vcpu) {
+    let ctl = vcpu.get_sys_reg(sys_reg::CNTV_CTL_EL0).unwrap_or(0);
+    if (ctl & 0x3) == 0x1 {
+        let cval = vcpu.get_sys_reg(sys_reg::CNTV_CVAL_EL0).unwrap_or(0);
+        let offset = vcpu.get_vtimer_offset().unwrap_or(0);
+        let guest_now = host_ticks().saturating_sub(offset);
+        if guest_now >= cval {
+            return;
+        }
+        let freq = vcpu
+            .get_sys_reg(sys_reg::CNTFRQ_EL0)
+            .unwrap_or(24_000_000)
+            .max(1);
+        let remaining_ns =
+            ((cval - guest_now) as u128).saturating_mul(1_000_000_000) / (freq as u128);
+        let wait = Duration::from_nanos(remaining_ns.min(1_000_000) as u64);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    } else {
+        std::thread::sleep(Duration::from_micros(250));
+    }
+}
+
+fn advance_pc(vcpu: &Vcpu, context: &str) -> io::Result<()> {
+    let pc = vcpu.get_reg(Reg::Pc).map_err(io::Error::other)?;
+    let next = pc.checked_add(4).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("guest PC overflow after {context}"),
+        )
+    })?;
+    vcpu.set_reg(Reg::Pc, next).map_err(io::Error::other)
+}
+
+fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io::Result<()> {
+    let known = (crate::layout::UART0_BASE..crate::layout::UART0_BASE + crate::layout::UART0_SIZE)
+        .contains(&access.address)
+        || (crate::layout::UART1_BASE..crate::layout::UART1_BASE + crate::layout::UART1_SIZE)
+            .contains(&access.address);
+    if !known {
+        let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unmapped guest MMIO at 0x{:x}, PC=0x{pc:x}, width={}, write={}",
+                access.address, access.width, access.is_write
+            ),
+        ));
+    }
+    let reg = Reg::from_gpr_index(access.target_register);
+    if access.is_write {
+        let value = match reg {
+            Some(r) => vcpu.get_reg(r).map_err(io::Error::other)?,
+            None => 0, // XZR
+        };
+        let mask = match access.width {
+            1 => 0xff,
+            2 => 0xffff,
+            4 => 0xffff_ffff,
+            8 => u64::MAX,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid MMIO store width",
+                ));
+            }
+        };
+        devices.write(access.address, access.width, value & mask);
+    } else {
+        let value = devices.read(access.address, access.width);
+        if let Some(reg) = reg {
+            let value = if access.sign_extend && access.width < 8 {
+                let shift = 64 - access.width * 8;
+                (((value << shift) as i64) >> shift) as u64
+            } else if access.width < 8 {
+                value & ((1u64 << (access.width * 8)) - 1)
+            } else {
+                value
+            };
+            vcpu.set_reg(reg, value).map_err(io::Error::other)?;
+        }
+    }
+    Ok(())
+}

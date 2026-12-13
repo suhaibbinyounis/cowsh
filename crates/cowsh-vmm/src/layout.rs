@@ -1,0 +1,53 @@
+/// Apple Silicon host page size (16 KB). Every `hv_vm_map` region must be aligned to this.
+pub const HOST_PAGE_SIZE: usize = 16 * 1024;
+
+/// GICv3 Distributor IPA base & typical size.
+pub const GICD_BASE: u64 = 0x0800_0000;
+
+/// GICv3 Redistributor IPA base.
+pub const GICR_BASE: u64 = 0x080A_0000;
+
+/// PL011 UART 0 (ttyAMA0): user interactive I/O and console.
+pub const UART0_BASE: u64 = 0x0900_0000;
+pub const UART0_SIZE: u64 = 0x4000; // 16 KB host-aligned window; active regs in first 4 KB
+pub const UART0_SPI: u32 = 1;
+pub const UART0_INTID: u32 = 32 + UART0_SPI; // 33
+
+/// PL011 UART 1 (ttyAMA1): dedicated guest-host control channel (M1).
+pub const UART1_BASE: u64 = 0x0901_0000;
+pub const UART1_SIZE: u64 = 0x4000;
+pub const UART1_SPI: u32 = 2;
+pub const UART1_INTID: u32 = 32 + UART1_SPI; // 34
+
+/// VirtIO-MMIO slots reserved for Milestone 002+.
+pub const VIRTIO_MMIO_BASE: u64 = 0x0A00_0000;
+pub const VIRTIO_MMIO_SLOT_SIZE: u64 = 0x4000;
+pub const VIRTIO_MMIO_SLOTS: usize = 8;
+pub const VIRTIO_MMIO_SPI_BASE: u32 = 16;
+
+/// Guest RAM base IPA and default size (128 MB).
+pub const RAM_BASE: u64 = 0x4000_0000;
+pub const DEFAULT_RAM_SIZE: usize = 128 * 1024 * 1024;
+
+/// Default offsets inside guest RAM for 128 MB layout.
+pub const DEFAULT_INITRD_OFFSET: usize = 0x0600_0000; // 96 MB
+pub const FDT_MAX_SIZE: usize = 0x0020_0000; // 2 MB
+
+pub fn fdt_offset_for_ram(ram_size: usize) -> usize {
+    ram_size - FDT_MAX_SIZE
+}
+
+pub fn initrd_offset_for_ram(ram_size: usize, initrd_len: usize) -> usize {
+    let fdt_off = fdt_offset_for_ram(ram_size);
+    if ram_size >= DEFAULT_RAM_SIZE && DEFAULT_INITRD_OFFSET + initrd_len <= fdt_off {
+        DEFAULT_INITRD_OFFSET
+    } else {
+        // Place immediately before the 2 MB FDT window, aligned down to 16 KB.
+        (fdt_off - initrd_len) & !(HOST_PAGE_SIZE - 1)
+    }
+}
+
+pub fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
