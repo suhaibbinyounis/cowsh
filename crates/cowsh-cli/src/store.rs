@@ -44,6 +44,10 @@ impl Store {
         validate_name(name)?;
         Ok(self.run_dir().join(format!("pool-{name}.lock")))
     }
+    pub fn pool_start_lock(&self, name: &str) -> io::Result<PathBuf> {
+        validate_name(name)?;
+        Ok(self.run_dir().join(format!("pool-{name}.start.lock")))
+    }
     pub fn pool_log(&self, name: &str) -> io::Result<PathBuf> {
         validate_name(name)?;
         Ok(self.run_dir().join(format!("pool-{name}.log")))

@@ -4,7 +4,7 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, and run commands inside independent CoW-restored Linux VMs in **~15 ms daemonless** (or **~5.7 ms** direct socket / **~9.9 ms** CLI with optional `cowsh pool`) on Apple M4.
+Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, and run commands inside independent CoW-restored Linux VMs in **~13.3 ms daemonless** (or **~3.1 ms** direct socket / **~7.9 ms** CLI with optional `cowsh pool`) on Apple M4.
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
@@ -17,11 +17,11 @@ Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, a
 
 <!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **Pooled direct socket (`cowsh pool` worker):** **5.7 ms** median / **8.0 ms** p95 / **10.6 ms** p99 (**33.7x** faster than cold boot, `n=100`, `99/100` pool hits)
-> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **9.9 ms** median / **15.1 ms** p95 / **16.4 ms** p99 (**19.6x** faster than cold boot, `n=100`)
-> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **15.2 ms** median / **17.5 ms** p95 / **18.1 ms** p99 (**12.7x** faster than cold boot, `n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **193.7 ms** median / **212.5 ms** p95 / **224.4 ms** p99 (`n=100`)
-> - **Initial snapshot freeze (`cowsh freeze`):** **368 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> - **Pooled direct socket (`cowsh pool` worker):** **3.1 ms** median / **3.4 ms** p95 / **3.6 ms** p99 (**62.6x** faster than cold boot, `n=100`, `100/100` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **7.9 ms** median / **8.5 ms** p95 / **8.6 ms** p99 (**25.0x** faster than cold boot, `n=100`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **13.3 ms** median / **17.1 ms** p95 / **28.7 ms** p99 (**14.8x** faster than cold boot, `n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **196.5 ms** median / **206.2 ms** p95 / **252.1 ms** p99 (`n=100`)
+> - **Initial snapshot freeze (`cowsh freeze`):** **382 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->
 
 ## What Is `cowsh`?
@@ -68,7 +68,7 @@ Running Linux workloads on macOS typically forces a trade-off between warm reuse
 
 ## Key Advantages
 
-- **Fast snapshot-restored execution:** Skips kernel decompression, hardware probing, and init setup once a snapshot exists (`cowsh freeze` once; thaw in ~15 ms on M4).
+- **Fast snapshot-restored execution:** Skips kernel decompression, hardware probing, and init setup once a snapshot exists (`cowsh freeze` once; thaw in ~13–15 ms daemonless, or ~3.1 ms direct / ~7.9 ms CLI via `cowsh pool` on M4).
 - **Zero idle overhead:** No daemon, no menu-bar app, and zero resident memory consumed between invocations.
 - **Per-command hardware virtualization:** Every invocation runs in its own ARM64 VM via `Hypervisor.framework`. On exit, private Copy-on-Write guest RAM and `tmpfs` mutations are discarded cleanly.
 - **Page-cache RAM sharing across concurrent instances:** Multiple parallel `cowsh` processes map the same `base.mem` with `MAP_PRIVATE`; untouched 16 KiB host pages stay shared in the macOS page cache while writes fault private pages per VM.
@@ -177,15 +177,18 @@ cowsh snapshot rm my-snap
 # Optional pre-warmed worker pool (bypasses process launch + XNU GIC restore)
 cowsh pool start                       # Start 4 pre-warmed standby workers for `default`
 cowsh pool start --size 6              # Customize pool standby count (1..=32)
-cowsh pool status                      # Inspect ready / warming / busy worker counts
+cowsh pool status                      # Inspect ready/warming/busy counts, replenish time & phys RAM
+cowsh pool status --json               # Machine-readable pool telemetry
 cowsh -c "uname -a"                    # Auto-dispatches through the pool (falls back if busy)
+cowsh pool exec --no-fallback -c "id"  # Explicitly require a pooled worker (error if busy/stopped)
+printf 'uname -r\necho isolated\n' | cowsh pool exec --batch  # Persistent CLI client over one socket session
 cowsh pool stop
 
-# Benchmark & profile startup phases (`cli`, `snapshot_open`, `vm_setup`, `state_restore`, `vcpu_run`, VM exits, `getrusage`)
+# Benchmark & profile startup phases, pool economics, and concurrency scaling
 cowsh --cold -c "uname -r"
-cowsh --trace-startup -c "true"
-cowsh bench
+cowsh --trace-startup -c "true"        # Shows VM timings + cross-process IPC hop breakdown when pooled
 cowsh bench --pool -n 100
+cowsh bench --pool-matrix -n 60
 ```
 
 ### Environment Variables
@@ -202,11 +205,18 @@ cowsh bench --pool -n 100
 
 `cowsh bench` measures full wall-clock time for identical `-c true` commands after snapshot preparation (`Linux 7.3.8-0-virt`, 128 MiB guest RAM, `n=100` iterations per mode):
 - **Cold boot (`--cold -c true`)** and **Daemonless CoW thaw (`COWSH_NO_POOL=1 -s default -c true`)** measure full CLI process launch to guest shutdown.
-- **Pooled CLI (`cowsh -s default -c true`)** and **Pooled direct socket (`PoolClient`)** (with `cowsh bench --pool`) measure dispatch to an already-prewarmed single-use VM worker over `$COWSH_HOME/run/pool-default.sock` using `SCM_RIGHTS` fd passing.
+- **Pooled CLI (`cowsh -s default -c true`)** and **Pooled direct socket (`PoolClient` / `cowsh pool exec --batch`)** measure dispatch to an already-prewarmed single-use VM worker over `$COWSH_HOME/run/pool-default.sock` using `SCM_RIGHTS` fd passing ([protocol spec](docs/pool-protocol.md)).
+
+### Pool Economics & Concurrency (`cowsh bench --pool-matrix`)
+
+- **Memory footprint (`proc_pid_rusage`):** An idle pre-warmed worker adds **~3.0 MiB** physical footprint (`ri_phys_footprint`, **~7.7 MiB** resident size RSS) while guest RAM remains untouched read-only CoW; the coordinator uses **~1.7 MiB** physical footprint (`4` standby workers = **~13.5 MiB** total physical memory; `8` workers = **~25.7 MiB**).
+- **Startup & replenishment:** First worker ready in **~9–14 ms**; full pool ready in **~14–23 ms** (for sizes 2–8); single-worker background replenishment averages **~10–13 ms** under light load (~18–22 ms under 16-way saturation).
+- **Persistent CLI & IPC overhead:** `mach_absolute_time()` hop tracing across client -> coordinator -> worker -> client measures **~0.08–0.10 ms** total IPC overhead (`~3.1–3.9 ms` end-to-end inside `PoolClient` / `cowsh pool exec --batch`); the remaining **~5 ms** gap vs single-shot `cowsh` CLI invocations is macOS Mach-O process launch.
+- **Saturation & graceful fallback:** Because workers are strictly single-use, pooled hit rate tracks Little's Law ($\text{concurrency} / T_{\text{exec}}$ vs $N / T_{\text{replenish}}$). Above capacity (e.g. concurrency `4..16`), excess requests automatically fall back to daemonless CoW thaw with zero shared guest state (**~260–367 ops/sec** combined throughput on Apple M4).
 
 These numbers establish `cowsh`'s own cold-boot vs CoW-thaw vs pooled-worker speedups on Apple M4; they are not cross-tool microbenchmarks against Docker, OrbStack, or `libkrun`.
 
-Use `--trace-startup` to inspect where time and memory go inside each run (separating macOS process spawn and `hv_gic_set_state` restore from ~2.8 ms of guest `vcpu_run`, `ru_minflt` CoW faults, and ~17.5 MiB peak host RSS).
+Use `--trace-startup` to inspect where time and memory go inside each run (separating macOS process spawn and `hv_gic_set_state` restore from ~2.8–3.5 ms of guest `vcpu_run`, IPC hop timings, `ru_minflt` CoW faults, and ~17.5 MiB peak worker RSS).
 
 Every commit updating the codebase refreshes the callout at the top of this README via:
 
@@ -229,7 +239,7 @@ make bench-update
 - **Guest Kernel:** Upstream ARM64 Linux (`Image`) decoupled from persistent userspace
 - **Host Isolation:** One VM per `cowsh` process, ad-hoc signed with `com.apple.security.hypervisor`
 
-See [DESIGN.md](DESIGN.md) for the technical architecture, IPA memory map, and snapshot schema.
+See [DESIGN.md](DESIGN.md) for the technical architecture, IPA memory map, and snapshot schema, and [docs/pool-protocol.md](docs/pool-protocol.md) for the Unix socket pool wire protocol (`CWPL` v2).
 
 ## Roadmap
 
@@ -254,7 +264,7 @@ See [DESIGN.md](DESIGN.md) for the technical architecture, IPA memory map, and s
 ## Testing & CI Boundaries
 
 - **Unit CI (`unit-and-lint`):** Runs `rustfmt`, `clippy`, guest `/init` cross-build, and workspace library + binary unit tests (`--lib --bins`) on `macos-15`.
-- **Mandatory Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and guest artifacts (`COWSH_REQUIRE_E2E=1` fails fast if missing). Covers both direct snapshot lifecycle (`m1_thaw_e2e`) and pooled worker lifecycle (`pool_e2e`: `SCM_RIGHTS` I/O, burst fallback, entropy diversification, tmpfs isolation, timeout recovery, `freeze --force` reload, and clean teardown). *(Note: virtualized GitHub hosted runners report `kern.hv_support=0` when nested hypervisor access is unavailable, so CI separates `unit-and-lint` from hardware E2E transparently.)*
+- **Mandatory Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and guest artifacts (`COWSH_REQUIRE_E2E=1` fails fast if missing). Covers both direct snapshot lifecycle (`m1_thaw_e2e`) and pooled worker lifecycle (`pool_e2e`: `SCM_RIGHTS` I/O, `pool exec --no-fallback` and `--batch`, concurrent `pool start`, non-blocking slow/abrupt client isolation, `SIGKILL` worker crash replacement, burst concurrency overflow, `freeze --force` live reload, busy `pool stop` teardown, coordinator `SIGKILL` stale-socket recovery, and fallback execution). *(Note: virtualized GitHub hosted runners report `kern.hv_support=0` when nested hypervisor access is unavailable, so CI separates `unit-and-lint` from hardware E2E transparently.)*
 
 ## License
 

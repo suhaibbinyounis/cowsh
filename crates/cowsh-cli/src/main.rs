@@ -5,10 +5,14 @@ mod store;
 mod tty;
 
 use std::fs;
-use std::io;
-use std::io::IsTerminal;
+use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{
+    Arc, Barrier, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use args::Action;
@@ -53,14 +57,30 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             pool_start(&snapshot, size, foreground)?;
             Ok(0)
         }
-        Action::PoolStatus { snapshot } => {
-            pool_status(&snapshot)?;
+        Action::PoolStatus { snapshot, json } => {
+            pool_status(&snapshot, json)?;
             Ok(0)
         }
         Action::PoolStop { snapshot } => {
             pool_stop(&snapshot)?;
             Ok(0)
         }
+        Action::PoolExec {
+            snapshot,
+            command,
+            batch,
+            no_fallback,
+            timeout_secs,
+            trace_startup,
+        } => pool_exec(
+            &snapshot,
+            command,
+            batch,
+            no_fallback,
+            timeout_secs,
+            trace_startup,
+            process_start,
+        ),
         Action::PoolWorker { snapshot } => {
             pool::run_worker_from_inherited_fd(&snapshot)?;
             Ok(0)
@@ -115,8 +135,16 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             trace_startup,
             process_start,
         ),
-        Action::Bench { iterations, pool } => {
-            bench(iterations, pool)?;
+        Action::Bench {
+            iterations,
+            pool,
+            pool_matrix,
+        } => {
+            if pool_matrix {
+                bench_pool_matrix(iterations)?;
+            } else {
+                bench(iterations, pool)?;
+            }
             Ok(0)
         }
     }
@@ -407,9 +435,17 @@ fn pool_start(
     Ok(())
 }
 
-fn pool_status(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn format_mib(bytes: u64) -> f64 {
+    (bytes as f64) / (1024.0 * 1024.0)
+}
+
+fn pool_status(snapshot: &str, json_out: bool) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
     if let Some(status) = pool::query_status(&store, snapshot)? {
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&status.raw_json)?);
+            return Ok(());
+        }
         println!(
             "Pool running for `{}` (ready: {}/{}, warming: {}, busy: {}, pid: {}, socket: {})",
             status.snapshot,
@@ -420,10 +456,201 @@ fn pool_status(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
             status.pid,
             status.socket.display()
         );
+        let first_s = status
+            .first_ready_ms
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} ms"));
+        let full_s = status
+            .full_ready_ms
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} ms"));
+        println!("  startup:     first_ready={first_s}, full_ready={full_s}");
+        if status.replenish_samples > 0 {
+            println!(
+                "  replenish:   avg={:.1} ms, last={:.1} ms, max={:.1} ms (n={})",
+                status.avg_replenish_ms.unwrap_or(0.0),
+                status.last_replenish_ms.unwrap_or(0.0),
+                status.max_replenish_ms.unwrap_or(0.0),
+                status.replenish_samples
+            );
+        }
+        println!(
+            "  counters:    hits={}, busy_rejects={}, stale_rejects={}, worker_failures={}, client_timeouts={}",
+            status.hits,
+            status.busy_rejects,
+            status.stale_rejects,
+            status.worker_failures,
+            status.client_timeouts
+        );
+        let total_phys = status.coordinator_phys_bytes + status.workers_phys_bytes;
+        let total_rss = status.coordinator_rss_bytes + status.workers_rss_bytes;
+        let idle_str = match (
+            status.idle_worker_phys_avg_bytes,
+            status.idle_worker_rss_avg_bytes,
+        ) {
+            (Some(p), Some(r)) => {
+                format!(
+                    "idle worker avg {:.2} MiB phys / {:.2} MiB RSS",
+                    format_mib(p),
+                    format_mib(r)
+                )
+            }
+            _ => "no idle workers".to_owned(),
+        };
+        println!(
+            "  memory:      coordinator {:.2} MiB phys ({:.2} MiB RSS), {idle_str} (total {:.2} MiB phys / {:.2} MiB RSS)",
+            format_mib(status.coordinator_phys_bytes),
+            format_mib(status.coordinator_rss_bytes),
+            format_mib(total_phys),
+            format_mib(total_rss)
+        );
+    } else if json_out {
+        println!("{{\"running\":false,\"snapshot\":\"{snapshot}\"}}");
     } else {
         println!("Pool for `{snapshot}` is not running");
     }
     Ok(())
+}
+
+fn pool_exec(
+    snapshot: &str,
+    command: Option<String>,
+    batch: bool,
+    no_fallback: bool,
+    timeout_secs: Option<f64>,
+    trace_startup: bool,
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    if !batch {
+        ensure_snapshot(snapshot, &store)?;
+        let cmd_str = command.unwrap_or_default();
+        let timeout = timeout_secs.map(Duration::from_secs_f64);
+        let env = cowsh_vmm::collect_safe_env();
+        let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
+        if let Some(outcome) = pool::try_exec(
+            &store,
+            snapshot,
+            WakeMode::Exec,
+            &cmd_str,
+            24,
+            80,
+            &env,
+            libc::STDIN_FILENO,
+            libc::STDOUT_FILENO,
+            true,
+            timeout,
+            trace_enabled,
+        )? {
+            if let Some(report) = outcome.trace_report {
+                eprint!("{report}");
+            }
+            if trace_enabled {
+                eprintln!(
+                    "  pool_client_e2e:     {:7.3} ms",
+                    process_start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            return Ok(outcome.exit_code.clamp(0, 255) as u8);
+        }
+        if no_fallback {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("pool for `{snapshot}` is unavailable or busy (--no-fallback set)"),
+            )
+            .into());
+        }
+        return run_guest(
+            snapshot,
+            Some(cmd_str),
+            false,
+            128,
+            timeout_secs,
+            trace_startup,
+            process_start,
+        );
+    }
+
+    ensure_snapshot(snapshot, &store)?;
+    let snap_dir = store.snapshot(snapshot)?;
+    let timeout = timeout_secs.map(Duration::from_secs_f64);
+    let env = cowsh_vmm::collect_safe_env();
+    let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
+    let client = match pool::PoolClient::connect(&store, snapshot, "") {
+        Ok(c) => Some(c),
+        Err(_) if !no_fallback => None,
+        Err(err) => return Err(err.into()),
+    };
+
+    let stdin = io::stdin();
+    let mut overall_code = 0i32;
+    for line in stdin.lock().lines() {
+        let cmd = line?;
+        if cmd.trim().is_empty() {
+            continue;
+        }
+        let cmd_start = Instant::now();
+        let code = if let Some(ref client) = client {
+            match client.exec_command(
+                &cmd,
+                &env,
+                None,
+                libc::STDOUT_FILENO,
+                false,
+                timeout,
+                trace_enabled,
+            )? {
+                Some(outcome) => {
+                    if let Some(report) = outcome.trace_report {
+                        eprint!("{report}");
+                    }
+                    if trace_enabled {
+                        eprintln!(
+                            "  batch_cmd_e2e:       {:7.3} ms",
+                            cmd_start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    outcome.exit_code
+                }
+                None if no_fallback => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("pool for `{snapshot}` is unavailable or busy (--no-fallback set)"),
+                    )
+                    .into());
+                }
+                None => {
+                    let wake = make_wake_packet(WakeMode::Exec, cmd, 24, 80)?;
+                    cowsh_vmm::thaw_and_run_with_io(
+                        &snap_dir,
+                        wake,
+                        RunIo {
+                            stdout: Box::new(io::stdout()),
+                            enable_stdin: false,
+                            stdin_fd: None,
+                            timeout,
+                            trace_startup: trace_enabled.then_some(cmd_start),
+                        },
+                    )?
+                }
+            }
+        } else {
+            let wake = make_wake_packet(WakeMode::Exec, cmd, 24, 80)?;
+            cowsh_vmm::thaw_and_run_with_io(
+                &snap_dir,
+                wake,
+                RunIo {
+                    stdout: Box::new(io::stdout()),
+                    enable_stdin: false,
+                    stdin_fd: None,
+                    timeout,
+                    trace_startup: trace_enabled.then_some(cmd_start),
+                },
+            )?
+        };
+        if code != 0 {
+            overall_code = code;
+        }
+    }
+    Ok(overall_code.clamp(0, 255) as u8)
 }
 
 fn pool_stop(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -545,6 +772,180 @@ fn bench(iterations: usize, include_pool: bool) -> Result<(), Box<dyn std::error
             "Direct pool hits: {direct_hits}/{iterations}; median speedup vs cold: CLI {:.1}x, direct {:.1}x",
             median(&cold_ms) / median(&pool_cli_ms),
             median(&cold_ms) / median(&pool_direct_ms),
+        );
+    }
+    Ok(())
+}
+
+fn wait_for_pool_idle(store: &Store, snapshot: &str, target_size: usize) {
+    for _ in 0..80 {
+        if let Ok(Some(st)) = pool::query_status(store, snapshot)
+            && st.ready >= target_size
+            && st.warming == 0
+            && st.busy == 0
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    if pool::query_status(&store, "default")?.is_some() {
+        return Err(invalid_input(
+            "pool for `default` is already running; stop it first or use a temporary COWSH_HOME for `--pool-matrix`",
+        )
+        .into());
+    }
+    let (kernel, initrd) = resolve_base_images(&store)?;
+    let default_snapshot = store.snapshot("default")?;
+    if !default_snapshot.join("manifest.json").is_file() {
+        freeze("default", Some(kernel), Some(initrd), 128, false)?;
+    }
+    let executable = std::env::current_exe()?;
+
+    println!("=== Pool Economics & Startup/Memory Footprint ===");
+    println!(
+        "{:<6} {:>10} {:>10} {:>12} {:>12} {:>12}",
+        "Size", "FirstReady", "FullReady", "IdlePhys/w", "IdleRSS/w", "TotalPhys"
+    );
+
+    let mut matrix_rows = Vec::new();
+    for &pool_size in &[1usize, 2, 4, 8] {
+        let mut guard = TempPoolGuard {
+            store: &store,
+            snapshot: "default",
+            active: true,
+        };
+        let st = pool::start_daemon(&store, "default", pool_size)?;
+        let total_phys = st.coordinator_phys_bytes + st.workers_phys_bytes;
+        println!(
+            "{:<6} {:>8.1}ms {:>8.1}ms {:>9.2}MiB {:>9.2}MiB {:>9.2}MiB",
+            pool_size,
+            st.first_ready_ms.unwrap_or(0.0),
+            st.full_ready_ms.unwrap_or(0.0),
+            format_mib(st.idle_worker_phys_avg_bytes.unwrap_or(0)),
+            format_mib(st.idle_worker_rss_avg_bytes.unwrap_or(0)),
+            format_mib(total_phys),
+        );
+
+        for &conc in &[1usize, 2, 4, 8, 16] {
+            wait_for_pool_idle(&store, "default", pool_size);
+            let total_reqs = iterations.max(conc * 4);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(conc + 1));
+            let all_latencies = Arc::new(Mutex::new(Vec::with_capacity(total_reqs)));
+
+            let mut clients = Vec::with_capacity(conc);
+            for _ in 0..conc {
+                clients.push(pool::PoolClient::connect(&store, "default", "true")?);
+            }
+
+            let mut handles = Vec::with_capacity(conc);
+            for client in clients {
+                let counter = Arc::clone(&counter);
+                let hits = Arc::clone(&hits);
+                let barrier = Arc::clone(&barrier);
+                let all_latencies = Arc::clone(&all_latencies);
+                let exe = executable.clone();
+                handles.push(thread::spawn(move || -> io::Result<()> {
+                    let mut local_lat = Vec::new();
+                    barrier.wait();
+                    while counter.fetch_add(1, Ordering::Relaxed) < total_reqs {
+                        let t0 = Instant::now();
+                        match client.exec_once()? {
+                            Some(code) => {
+                                if code != 0 {
+                                    return Err(io::Error::other(format!(
+                                        "pooled guest exited {code}"
+                                    )));
+                                }
+                                hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            None => {
+                                let status = Command::new(&exe)
+                                    .env("COWSH_NO_POOL", "1")
+                                    .args(["-s", "default", "-c", "true"])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .status()?;
+                                if !status.success() {
+                                    return Err(io::Error::other(format!(
+                                        "fallback guest failed with {status}"
+                                    )));
+                                }
+                            }
+                        }
+                        local_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    all_latencies.lock().unwrap().extend_from_slice(&local_lat);
+                    Ok(())
+                }));
+            }
+
+            barrier.wait();
+            let wall_start = Instant::now();
+            for h in handles {
+                h.join()
+                    .map_err(|_| io::Error::other("bench thread panicked"))??;
+            }
+            let wall_secs = wall_start.elapsed().as_secs_f64();
+
+            wait_for_pool_idle(&store, "default", pool_size);
+            let after = pool::query_status(&store, "default")?;
+            let mut vals = std::mem::take(&mut *all_latencies.lock().unwrap());
+            vals.sort_by(f64::total_cmp);
+            let hit_count = hits.load(Ordering::Relaxed);
+            let throughput = (total_reqs as f64) / wall_secs;
+            matrix_rows.push((
+                pool_size,
+                conc,
+                total_reqs,
+                hit_count,
+                throughput,
+                median_sorted(&vals),
+                percentile(&vals, 95),
+                percentile(&vals, 99),
+                after.as_ref().and_then(|s| s.avg_replenish_ms),
+                after.as_ref().and_then(|s| s.max_replenish_ms),
+            ));
+        }
+        guard.active = false;
+        pool::stop_if_running(&store, "default")?;
+    }
+
+    println!("\n=== Concurrency & Throughput Matrix (direct socket w/ fallback on BUSY) ===");
+    println!(
+        "{:<5} {:<5} {:<5} {:>10} {:>10} {:>8} {:>8} {:>8} {:>11} {:>11}",
+        "Size",
+        "Conc",
+        "N",
+        "Hits",
+        "Ops/sec",
+        "p50(ms)",
+        "p95(ms)",
+        "p99(ms)",
+        "AvgRepl(ms)",
+        "MaxRepl(ms)"
+    );
+    for (size, conc, n, h, tput, p50, p95, p99, avg_r, max_r) in matrix_rows {
+        let hit_pct = (h as f64) * 100.0 / (n as f64);
+        println!(
+            "{:<5} {:<5} {:<5} {:>4}/{:<4}({:>3.0}%) {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>11.1} {:>11.1}",
+            size,
+            conc,
+            n,
+            h,
+            n,
+            hit_pct,
+            tput,
+            p50,
+            p95,
+            p99,
+            avg_r.unwrap_or(0.0),
+            max_r.unwrap_or(0.0),
         );
     }
     Ok(())

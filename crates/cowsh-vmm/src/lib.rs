@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     mpsc::{self, Receiver, SyncSender},
 };
 use std::thread::{self, JoinHandle};
@@ -44,12 +44,33 @@ const DEFAULT_BOOTARGS: &str =
 
 const SAFE_FORWARDED_ENV: &[&str] = &["TERM", "COLORTERM", "LANG", "LC_ALL", "TZ"];
 
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
 
 pub fn host_ticks() -> u64 {
     unsafe { mach_absolute_time() }
+}
+
+pub fn ticks_to_ms(ticks: u64) -> f64 {
+    static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        let rc = unsafe { mach_timebase_info(&raw mut info) };
+        if rc == 0 && info.denom != 0 {
+            (info.numer, info.denom)
+        } else {
+            (1, 1)
+        }
+    });
+    (ticks as f64) * (numer as f64 / denom as f64) / 1_000_000.0
 }
 
 pub struct RunIo {

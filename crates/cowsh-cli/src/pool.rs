@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cowsh_vmm::protocol::WakeMode;
-use cowsh_vmm::{PrewarmedVm, RunIo, current_unix_time};
+use cowsh_vmm::{PrewarmedVm, RunIo, current_unix_time, host_ticks, ticks_to_ms};
 use serde_json::{Value, json};
 
 use crate::store::Store;
@@ -21,11 +22,17 @@ pub const DEFAULT_POOL_SIZE: usize = 4;
 pub const MAX_POOL_SIZE: usize = 32;
 
 const POOL_MAGIC: &[u8; 4] = b"CWPL";
-const PROTOCOL_VERSION: u8 = 1;
+const PROTOCOL_VERSION: u8 = 2;
 const WORKER_CHANNEL_FD: RawFd = 3;
 const READY_PIPE_FD: RawFd = 4;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_SCM_FDS: usize = 4;
+const MAX_PENDING_CLIENTS: usize = 128;
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(250);
+
+const TRACE_CLIENT_TICKS_OFFSET: usize = 21;
+const TRACE_COORD_RECV_TICKS_OFFSET: usize = 29;
+const TRACE_COORD_DISPATCH_TICKS_OFFSET: usize = 37;
 
 const OP_EXEC: u8 = 1;
 const OP_STATUS: u8 = 2;
@@ -81,7 +88,27 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn elapsed_ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+fn read_pid_rusage(pid: u32) -> Option<(u64, u64)> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            (&raw mut info).cast(),
+        )
+    };
+    if rc == 0 {
+        Some((info.ri_phys_footprint, info.ri_resident_size))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PoolStatus {
     pub snapshot: String,
     pub pid: u32,
@@ -90,6 +117,24 @@ pub struct PoolStatus {
     pub warming: usize,
     pub busy: usize,
     pub socket: PathBuf,
+    pub first_ready_ms: Option<f64>,
+    pub full_ready_ms: Option<f64>,
+    pub avg_replenish_ms: Option<f64>,
+    pub last_replenish_ms: Option<f64>,
+    pub max_replenish_ms: Option<f64>,
+    pub replenish_samples: u64,
+    pub hits: u64,
+    pub busy_rejects: u64,
+    pub stale_rejects: u64,
+    pub worker_failures: u64,
+    pub client_timeouts: u64,
+    pub coordinator_phys_bytes: u64,
+    pub coordinator_rss_bytes: u64,
+    pub workers_phys_bytes: u64,
+    pub workers_rss_bytes: u64,
+    pub idle_worker_phys_avg_bytes: Option<u64>,
+    pub idle_worker_rss_avg_bytes: Option<u64>,
+    pub raw_json: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +151,9 @@ struct ExecRequest {
     enable_stdin: bool,
     timeout: Option<Duration>,
     trace_startup: bool,
+    trace_client_ticks: u64,
+    trace_coord_recv_ticks: u64,
+    trace_coord_dispatch_ticks: u64,
     command: String,
     env: Vec<String>,
 }
@@ -131,6 +179,12 @@ impl ExecRequest {
         out.push(u8::from(self.enable_stdin));
         out.extend_from_slice(&timeout_ms.to_le_bytes());
         out.push(u8::from(self.trace_startup));
+        debug_assert_eq!(out.len(), TRACE_CLIENT_TICKS_OFFSET);
+        out.extend_from_slice(&self.trace_client_ticks.to_le_bytes());
+        debug_assert_eq!(out.len(), TRACE_COORD_RECV_TICKS_OFFSET);
+        out.extend_from_slice(&self.trace_coord_recv_ticks.to_le_bytes());
+        debug_assert_eq!(out.len(), TRACE_COORD_DISPATCH_TICKS_OFFSET);
+        out.extend_from_slice(&self.trace_coord_dispatch_ticks.to_le_bytes());
         out.extend_from_slice(&cmd_len.to_le_bytes());
         out.extend_from_slice(cmd_bytes);
         out.extend_from_slice(&env_count.to_le_bytes());
@@ -169,6 +223,9 @@ impl ExecRequest {
         let timeout_ms = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
         let timeout = (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms));
         let trace_startup = take(&mut buf, 1)?[0] != 0;
+        let trace_client_ticks = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
+        let trace_coord_recv_ticks = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
+        let trace_coord_dispatch_ticks = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
         let cmd_len = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
         let cmd_bytes = take(&mut buf, cmd_len)?;
         let command = String::from_utf8(cmd_bytes.to_vec())
@@ -195,6 +252,9 @@ impl ExecRequest {
             enable_stdin,
             timeout,
             trace_startup,
+            trace_client_ticks,
+            trace_coord_recv_ticks,
+            trace_coord_dispatch_ticks,
             command,
             env,
         })
@@ -302,6 +362,45 @@ fn send_frame_with_fds(sock: &UnixStream, payload: &[u8], fds: &[RawFd]) -> io::
     Ok(())
 }
 
+unsafe fn extract_scm_rights(msg: &libc::msghdr, out: &mut Vec<OwnedFd>) -> io::Result<()> {
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let total_len = (*cmsg).cmsg_len as usize;
+                if total_len >= hdr_len {
+                    let data_bytes = total_len - hdr_len;
+                    let fd_size = std::mem::size_of::<RawFd>();
+                    let count = data_bytes / fd_size;
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    for i in 0..count {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data_ptr.add(i * fd_size),
+                            (&mut fd as *mut RawFd).cast::<u8>(),
+                            fd_size,
+                        );
+                        if fd >= 0 {
+                            let owned = OwnedFd::from_raw_fd(fd);
+                            let _ = set_cloexec(owned.as_raw_fd());
+                            if out.len() >= MAX_SCM_FDS {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "too many passed descriptors",
+                                ));
+                            }
+                            out.push(owned);
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
+        }
+    }
+    Ok(())
+}
+
 fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
     let mut first = [0u8; 4096];
     let mut iov = [libc::iovec {
@@ -329,33 +428,7 @@ fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)>
 
     let mut received_fds = Vec::new();
     unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let hdr_len = libc::CMSG_LEN(0) as usize;
-                let total_len = (*cmsg).cmsg_len as usize;
-                if total_len >= hdr_len {
-                    let data_bytes = total_len - hdr_len;
-                    let fd_size = std::mem::size_of::<RawFd>();
-                    let count = data_bytes / fd_size;
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    for i in 0..count {
-                        let mut fd: RawFd = -1;
-                        std::ptr::copy_nonoverlapping(
-                            data_ptr.add(i * fd_size),
-                            (&mut fd as *mut RawFd).cast::<u8>(),
-                            fd_size,
-                        );
-                        if fd >= 0 {
-                            let owned = OwnedFd::from_raw_fd(fd);
-                            let _ = set_cloexec(owned.as_raw_fd());
-                            received_fds.push(owned);
-                        }
-                    }
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-        }
+        extract_scm_rights(&msg, &mut received_fds)?;
     }
 
     if n == 0 {
@@ -375,11 +448,9 @@ fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)>
     hdr_and_head.extend_from_slice(&first[..n]);
     let mut s = sock;
     if hdr_and_head.len() < 4 {
-        let need = 4 - hdr_and_head.len();
         let old = hdr_and_head.len();
         hdr_and_head.resize(4, 0);
         s.read_exact(&mut hdr_and_head[old..4])?;
-        let _ = need;
     }
     let payload_len = u32::from_le_bytes(hdr_and_head[..4].try_into().unwrap()) as usize;
     if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
@@ -433,12 +504,101 @@ struct WarmingWorker {
     child: Child,
     sock: UnixStream,
     generation: u64,
+    spawned_at: Instant,
+    is_initial: bool,
 }
 
 struct ReadyWorker {
     child: Child,
     sock: UnixStream,
     generation: u64,
+}
+
+enum ClientReadState {
+    Incomplete,
+    Complete(Vec<u8>, Vec<OwnedFd>),
+    Closed,
+}
+
+struct PendingClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    expected_len: Option<usize>,
+    fds: Vec<OwnedFd>,
+    deadline: Instant,
+}
+
+impl PendingClient {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            buf: Vec::with_capacity(256),
+            expected_len: None,
+            fds: Vec::new(),
+            deadline: Instant::now() + CLIENT_HANDSHAKE_TIMEOUT,
+        })
+    }
+
+    fn try_read_step(&mut self) -> ClientReadState {
+        let mut scratch = [0u8; 4096];
+        loop {
+            let mut iov = [libc::iovec {
+                iov_base: scratch.as_mut_ptr().cast(),
+                iov_len: scratch.len(),
+            }];
+            let mut cmsg_buf = CmsgStorage([0u8; 128]);
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = iov.as_mut_ptr();
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_buf.0.len() as libc::socklen_t;
+
+            let rc =
+                unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return ClientReadState::Incomplete,
+                    _ => return ClientReadState::Closed,
+                }
+            }
+            if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+                return ClientReadState::Closed;
+            }
+            if unsafe { extract_scm_rights(&msg, &mut self.fds) }.is_err() {
+                return ClientReadState::Closed;
+            }
+
+            let n = rc as usize;
+            if n == 0 {
+                return ClientReadState::Closed;
+            }
+            if self.buf.len() + n > 4 + MAX_FRAME_BYTES {
+                return ClientReadState::Closed;
+            }
+            self.buf.extend_from_slice(&scratch[..n]);
+
+            if self.expected_len.is_none() && self.buf.len() >= 4 {
+                let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if len == 0 || len > MAX_FRAME_BYTES {
+                    return ClientReadState::Closed;
+                }
+                self.expected_len = Some(len);
+            }
+            if let Some(len) = self.expected_len {
+                if self.buf.len() == 4 + len {
+                    let payload = self.buf.split_off(4);
+                    let fds = std::mem::take(&mut self.fds);
+                    return ClientReadState::Complete(payload, fds);
+                }
+                if self.buf.len() > 4 + len {
+                    return ClientReadState::Closed;
+                }
+            }
+        }
+    }
 }
 
 struct Coordinator {
@@ -455,13 +615,26 @@ struct Coordinator {
     warming: Vec<WarmingWorker>,
     ready: VecDeque<ReadyWorker>,
     busy: Vec<Child>,
+    pending: Vec<PendingClient>,
     reload_waiters: Vec<UnixStream>,
     ready_pipe: Option<File>,
     initial_failures: usize,
+    started_at: Instant,
+    first_ready_ms: Option<f64>,
+    full_ready_ms: Option<f64>,
+    replenish_count: u64,
+    replenish_total_ms: f64,
+    last_replenish_ms: Option<f64>,
+    max_replenish_ms: f64,
+    hits: u64,
+    busy_rejects: u64,
+    stale_rejects: u64,
+    worker_failures: u64,
+    client_timeouts: u64,
 }
 
 impl Coordinator {
-    fn spawn_worker(&mut self) -> io::Result<()> {
+    fn spawn_worker(&mut self, is_initial: bool) -> io::Result<()> {
         let mut fds = [-1 as libc::c_int; 2];
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -476,6 +649,7 @@ impl Coordinator {
             return Err(err);
         }
 
+        let spawned_at = Instant::now();
         let mut cmd = Command::new(&self.executable);
         cmd.arg("__pool-worker")
             .arg("--snapshot")
@@ -514,11 +688,13 @@ impl Coordinator {
             child,
             sock,
             generation: self.generation,
+            spawned_at,
+            is_initial,
         });
         Ok(())
     }
 
-    fn refill(&mut self) {
+    fn refill(&mut self, is_initial: bool) {
         let active_matching = self
             .ready
             .iter()
@@ -530,7 +706,7 @@ impl Coordinator {
                 .filter(|w| w.generation == self.generation)
                 .count();
         for _ in active_matching..self.target_size {
-            if let Err(err) = self.spawn_worker() {
+            if let Err(err) = self.spawn_worker(is_initial) {
                 eprintln!("cowsh pool: failed to spawn worker: {err}");
                 break;
             }
@@ -556,12 +732,16 @@ impl Coordinator {
     }
 
     fn maybe_notify_ready(&mut self) {
+        let ready_now = self
+            .ready
+            .iter()
+            .filter(|w| w.generation == self.generation)
+            .count();
+        if self.full_ready_ms.is_none() && ready_now >= self.target_size {
+            self.full_ready_ms = Some(elapsed_ms(self.started_at));
+        }
+
         if let Some(mut pipe) = self.ready_pipe.take() {
-            let ready_now = self
-                .ready
-                .iter()
-                .filter(|w| w.generation == self.generation)
-                .count();
             if ready_now >= self.target_size {
                 let _ = pipe.write_all(b"OK\n");
                 let _ = pipe.flush();
@@ -592,6 +772,18 @@ impl Coordinator {
             match recv_frame(&w.sock) {
                 Ok(frame) if frame.first() == Some(&WORKER_READY) => {
                     if w.generation == self.generation {
+                        if self.first_ready_ms.is_none() {
+                            self.first_ready_ms = Some(elapsed_ms(self.started_at));
+                        }
+                        if !w.is_initial {
+                            let warm_ms = elapsed_ms(w.spawned_at);
+                            self.replenish_count += 1;
+                            self.replenish_total_ms += warm_ms;
+                            self.last_replenish_ms = Some(warm_ms);
+                            if warm_ms > self.max_replenish_ms {
+                                self.max_replenish_ms = warm_ms;
+                            }
+                        }
                         self.ready.push_back(ReadyWorker {
                             child: w.child,
                             sock: w.sock,
@@ -610,11 +802,13 @@ impl Coordinator {
                         self.snapshot
                     );
                     self.initial_failures += 1;
+                    self.worker_failures += 1;
                     drop(w.sock);
                     self.busy.push(w.child);
                 }
                 Ok(_) | Err(_) => {
                     self.initial_failures += 1;
+                    self.worker_failures += 1;
                     drop(w.sock);
                     let _ = w.child.kill();
                     self.busy.push(w.child);
@@ -626,6 +820,7 @@ impl Coordinator {
     fn handle_ready_hup(&mut self, hup_indices: Vec<usize>) {
         for idx in hup_indices.into_iter().rev() {
             if let Some(mut w) = self.ready.remove(idx) {
+                self.worker_failures += 1;
                 drop(w.sock);
                 let _ = w.child.kill();
                 self.busy.push(w.child);
@@ -633,14 +828,52 @@ impl Coordinator {
         }
     }
 
-    fn handle_client(&mut self, client: UnixStream) {
+    fn collect_memory_metrics(&self) -> (u64, u64, u64, u64, Option<u64>, Option<u64>) {
+        let (coord_phys, coord_rss) = read_pid_rusage(std::process::id()).unwrap_or((0, 0));
+        let mut workers_phys = 0u64;
+        let mut workers_rss = 0u64;
+        let mut idle_phys_sum = 0u64;
+        let mut idle_rss_sum = 0u64;
+        let mut idle_count = 0u64;
+
+        for w in &self.ready {
+            if let Some((phys, rss)) = read_pid_rusage(w.child.id()) {
+                workers_phys = workers_phys.saturating_add(phys);
+                workers_rss = workers_rss.saturating_add(rss);
+                idle_phys_sum = idle_phys_sum.saturating_add(phys);
+                idle_rss_sum = idle_rss_sum.saturating_add(rss);
+                idle_count += 1;
+            }
+        }
+        for w in &self.warming {
+            if let Some((phys, rss)) = read_pid_rusage(w.child.id()) {
+                workers_phys = workers_phys.saturating_add(phys);
+                workers_rss = workers_rss.saturating_add(rss);
+            }
+        }
+        for c in &self.busy {
+            if let Some((phys, rss)) = read_pid_rusage(c.id()) {
+                workers_phys = workers_phys.saturating_add(phys);
+                workers_rss = workers_rss.saturating_add(rss);
+            }
+        }
+        let idle_phys_avg = (idle_count > 0).then(|| idle_phys_sum / idle_count);
+        let idle_rss_avg = (idle_count > 0).then(|| idle_rss_sum / idle_count);
+        (
+            coord_phys,
+            coord_rss,
+            workers_phys,
+            workers_rss,
+            idle_phys_avg,
+            idle_rss_avg,
+        )
+    }
+
+    fn dispatch_client(&mut self, client: UnixStream, mut frame: Vec<u8>, fds: Vec<OwnedFd>) {
+        let coord_recv_ticks = host_ticks();
         let _ = client.set_nonblocking(false);
-        let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
         let _ = client.set_write_timeout(Some(Duration::from_millis(250)));
 
-        let Ok((frame, fds)) = recv_frame_with_fds(&client) else {
-            return;
-        };
         let Ok((op, body)) = decode_header(&frame) else {
             let _ = send_frame(&client, &[RESP_ERROR]);
             return;
@@ -649,13 +882,36 @@ impl Coordinator {
         match op {
             OP_STATUS => {
                 drop(fds);
+                let (coord_phys, coord_rss, workers_phys, workers_rss, idle_phys_avg, idle_rss_avg) =
+                    self.collect_memory_metrics();
+                let avg_replenish_ms = (self.replenish_count > 0)
+                    .then(|| self.replenish_total_ms / self.replenish_count as f64);
+                let max_replenish_ms = (self.replenish_count > 0).then_some(self.max_replenish_ms);
                 let payload = json!({
                     "snapshot": self.snapshot,
                     "pid": std::process::id(),
                     "target_size": self.target_size,
                     "ready": self.ready.len(),
+                    "ready_pids": self.ready.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
                     "warming": self.warming.len(),
                     "busy": self.busy.len(),
+                    "first_ready_ms": self.first_ready_ms,
+                    "full_ready_ms": self.full_ready_ms,
+                    "avg_replenish_ms": avg_replenish_ms,
+                    "last_replenish_ms": self.last_replenish_ms,
+                    "max_replenish_ms": max_replenish_ms,
+                    "replenish_samples": self.replenish_count,
+                    "hits": self.hits,
+                    "busy_rejects": self.busy_rejects,
+                    "stale_rejects": self.stale_rejects,
+                    "worker_failures": self.worker_failures,
+                    "client_timeouts": self.client_timeouts,
+                    "coordinator_phys_bytes": coord_phys,
+                    "coordinator_rss_bytes": coord_rss,
+                    "workers_phys_bytes": workers_phys,
+                    "workers_rss_bytes": workers_rss,
+                    "idle_worker_phys_avg_bytes": idle_phys_avg,
+                    "idle_worker_rss_avg_bytes": idle_rss_avg,
                 });
                 let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
                 let mut resp = Vec::with_capacity(1 + bytes.len());
@@ -672,11 +928,10 @@ impl Coordinator {
                 drop(fds);
                 self.stamp = ManifestStamp::capture(&self.snapshot_dir).ok();
                 self.discard_stale_workers();
-                self.refill();
+                self.refill(false);
                 if self.warming.is_empty() {
                     let _ = send_frame(&client, &[RESP_OK]);
                 } else {
-                    let _ = client.set_read_timeout(None);
                     let _ = client.set_write_timeout(None);
                     self.reload_waiters.push(client);
                 }
@@ -689,23 +944,30 @@ impl Coordinator {
                 match ManifestStamp::capture(&self.snapshot_dir) {
                     Ok(cur) if self.stamp.as_ref() == Some(&cur) => {}
                     Ok(cur) => {
+                        self.stale_rejects += 1;
                         self.stamp = Some(cur);
                         self.discard_stale_workers();
-                        self.refill();
+                        self.refill(false);
                         let _ = send_frame(&client, &[RESP_STALE]);
                         return;
                     }
                     Err(_) => {
+                        self.stale_rejects += 1;
                         self.discard_stale_workers();
                         let _ = send_frame(&client, &[RESP_STALE]);
                         return;
                     }
                 }
 
-                // Clear short coordinator timeout before transferring client_fd to worker, since
+                // Clear coordinator write timeout before transferring client_fd to worker, since
                 // guest commands may run indefinitely (subject to user --timeout).
-                let _ = client.set_read_timeout(None);
                 let _ = client.set_write_timeout(None);
+
+                let trace_enabled = frame[20] != 0;
+                if trace_enabled && frame.len() >= TRACE_COORD_DISPATCH_TICKS_OFFSET + 8 {
+                    frame[TRACE_COORD_RECV_TICKS_OFFSET..TRACE_COORD_RECV_TICKS_OFFSET + 8]
+                        .copy_from_slice(&coord_recv_ticks.to_le_bytes());
+                }
 
                 let pass_fds = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), client.as_raw_fd()];
                 let mut dispatched = false;
@@ -716,21 +978,30 @@ impl Coordinator {
                         self.busy.push(worker.child);
                         continue;
                     }
+                    if trace_enabled && frame.len() >= TRACE_COORD_DISPATCH_TICKS_OFFSET + 8 {
+                        let dispatch_ticks = host_ticks();
+                        frame[TRACE_COORD_DISPATCH_TICKS_OFFSET
+                            ..TRACE_COORD_DISPATCH_TICKS_OFFSET + 8]
+                            .copy_from_slice(&dispatch_ticks.to_le_bytes());
+                    }
                     if send_frame_with_fds(&worker.sock, &frame, &pass_fds).is_ok() {
                         drop(worker.sock);
                         self.busy.push(worker.child);
+                        self.hits += 1;
                         dispatched = true;
                         break;
                     }
+                    self.worker_failures += 1;
                     drop(worker.sock);
                     let _ = worker.child.kill();
                     self.busy.push(worker.child);
                 }
                 if dispatched {
-                    self.refill();
+                    self.refill(false);
                 } else {
+                    self.busy_rejects += 1;
                     let _ = send_frame(&client, &[RESP_BUSY]);
-                    self.refill();
+                    self.refill(false);
                 }
             }
             _ => {
@@ -740,23 +1011,39 @@ impl Coordinator {
         }
     }
 
+    fn expire_pending_clients(&mut self, now: Instant) {
+        let mut i = self.pending.len();
+        while i > 0 {
+            i -= 1;
+            if now >= self.pending[i].deadline {
+                self.client_timeouts += 1;
+                self.pending.swap_remove(i);
+            }
+        }
+    }
+
     fn run(mut self) -> io::Result<()> {
-        self.refill();
+        self.refill(true);
         while !STOP_SIGNALED.load(Ordering::SeqCst) {
             self.reap_children();
+            self.expire_pending_clients(Instant::now());
             self.maybe_notify_ready();
             if STOP_SIGNALED.load(Ordering::SeqCst) {
                 break;
             }
 
-            let warming_start = 1usize;
+            let listen_listener = self.pending.len() < MAX_PENDING_CLIENTS;
+            let warming_start = usize::from(listen_listener);
             let ready_start = warming_start + self.warming.len();
-            let mut pollfds = Vec::with_capacity(ready_start + self.ready.len());
-            pollfds.push(libc::pollfd {
-                fd: self.listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
+            let pending_start = ready_start + self.ready.len();
+            let mut pollfds = Vec::with_capacity(pending_start + self.pending.len());
+            if listen_listener {
+                pollfds.push(libc::pollfd {
+                    fd: self.listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
             for w in &self.warming {
                 pollfds.push(libc::pollfd {
                     fd: w.sock.as_raw_fd(),
@@ -767,16 +1054,29 @@ impl Coordinator {
             for w in &self.ready {
                 pollfds.push(libc::pollfd {
                     fd: w.sock.as_raw_fd(),
-                    events: 0,
+                    // XNU poll() ignores fds with `events = 0`; an idle worker sends zero bytes
+                    // after WORKER_READY, so POLLIN fires immediately on EOF/crash (`POLLIN | POLLHUP`).
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            for p in &self.pending {
+                pollfds.push(libc::pollfd {
+                    fd: p.stream.as_raw_fd(),
+                    events: libc::POLLIN,
                     revents: 0,
                 });
             }
 
-            let timeout_ms = if self.busy.is_empty() && self.warming.is_empty() {
-                -1
-            } else {
+            let timeout_ms = if let Some(min_dl) = self.pending.iter().map(|p| p.deadline).min() {
+                let rem = min_dl.saturating_duration_since(Instant::now());
+                (rem.as_millis() as i32).clamp(1, 50)
+            } else if !self.busy.is_empty() || !self.warming.is_empty() {
                 50
+            } else {
+                -1
             };
+
             let rc = unsafe {
                 libc::poll(
                     pollfds.as_mut_ptr(),
@@ -802,7 +1102,14 @@ impl Coordinator {
             let hup_indices: Vec<usize> = (0..self.ready.len())
                 .filter(|&i| {
                     pollfds[ready_start + i].revents
-                        & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0
+                })
+                .collect();
+            let pending_indices: Vec<usize> = (0..self.pending.len())
+                .filter(|&i| {
+                    pollfds[pending_start + i].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
                         != 0
                 })
                 .collect();
@@ -812,13 +1119,39 @@ impl Coordinator {
             }
             if !hup_indices.is_empty() {
                 self.handle_ready_hup(hup_indices);
-                self.refill();
+                self.refill(false);
             }
 
-            if (pollfds[0].revents & libc::POLLIN) != 0 {
-                loop {
+            for idx in pending_indices.into_iter().rev() {
+                let state = self.pending[idx].try_read_step();
+                match state {
+                    ClientReadState::Incomplete => {}
+                    ClientReadState::Closed => {
+                        self.pending.swap_remove(idx);
+                    }
+                    ClientReadState::Complete(frame, fds) => {
+                        let client = self.pending.swap_remove(idx).stream;
+                        self.dispatch_client(client, frame, fds);
+                    }
+                }
+            }
+
+            if listen_listener && (pollfds[0].revents & libc::POLLIN) != 0 {
+                while self.pending.len() < MAX_PENDING_CLIENTS {
                     match self.listener.accept() {
-                        Ok((stream, _)) => self.handle_client(stream),
+                        Ok((stream, _)) => {
+                            if let Ok(mut pending) = PendingClient::new(stream) {
+                                match pending.try_read_step() {
+                                    ClientReadState::Complete(frame, fds) => {
+                                        self.dispatch_client(pending.stream, frame, fds);
+                                    }
+                                    ClientReadState::Incomplete => {
+                                        self.pending.push(pending);
+                                    }
+                                    ClientReadState::Closed => {}
+                                }
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(e),
@@ -837,6 +1170,7 @@ impl Drop for Coordinator {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.sock_path);
         let _ = fs::remove_file(&self.pid_path);
+        self.pending.clear();
         self.generation = self.generation.saturating_add(1);
         for mut w in self.warming.drain(..) {
             drop(w.sock);
@@ -887,6 +1221,8 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         // Coordinator stopped or reloaded cleanly before dispatching to this worker.
         return Ok(());
     };
+    let worker_recv_ticks = host_ticks();
+    // Single-use guarantee: sever control channel immediately before executing any guest command.
     drop(channel);
 
     let Ok((op, body)) = decode_header(&frame) else {
@@ -945,11 +1281,22 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 
     match vm.run_traced(wake, io_cfg, "pool-thaw") {
         Ok((code, trace_report)) => {
-            let mut reply = Vec::with_capacity(64);
+            let worker_done_ticks = host_ticks();
+            let mut reply = Vec::with_capacity(96);
             reply.push(RESP_EXIT);
             reply.extend_from_slice(&code.to_le_bytes());
-            if let Some(report) = trace_report {
-                reply.extend_from_slice(report.as_bytes());
+            if req.trace_startup {
+                reply.push(1);
+                reply.extend_from_slice(&req.trace_client_ticks.to_le_bytes());
+                reply.extend_from_slice(&req.trace_coord_recv_ticks.to_le_bytes());
+                reply.extend_from_slice(&req.trace_coord_dispatch_ticks.to_le_bytes());
+                reply.extend_from_slice(&worker_recv_ticks.to_le_bytes());
+                reply.extend_from_slice(&worker_done_ticks.to_le_bytes());
+                if let Some(report) = trace_report {
+                    reply.extend_from_slice(report.as_bytes());
+                }
+            } else {
+                reply.push(0);
             }
             let _ = send_frame(&client_sock, &reply);
         }
@@ -1018,6 +1365,7 @@ pub fn run_coordinator(
         Ok(f) => f,
         Err(e) => return fail(ready_pipe, e),
     };
+    let _ = set_cloexec(lock_file.as_raw_fd());
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -1080,11 +1428,50 @@ pub fn run_coordinator(
         warming: Vec::new(),
         ready: VecDeque::with_capacity(size),
         busy: Vec::new(),
+        pending: Vec::new(),
         reload_waiters: Vec::new(),
         ready_pipe,
         initial_failures: 0,
+        started_at: Instant::now(),
+        first_ready_ms: None,
+        full_ready_ms: None,
+        replenish_count: 0,
+        replenish_total_ms: 0.0,
+        last_replenish_ms: None,
+        max_replenish_ms: 0.0,
+        hits: 0,
+        busy_rejects: 0,
+        stale_rejects: 0,
+        worker_failures: 0,
+        client_timeouts: 0,
     };
     coord.run()
+}
+
+fn cleanup_stale_pool_files(store: &Store, snapshot_name: &str) {
+    let Ok(lock_path) = store.pool_lock(snapshot_name) else {
+        return;
+    };
+    let Ok(sock_path) = store.pool_socket(snapshot_name) else {
+        return;
+    };
+    let Ok(pid_path) = store.pool_pid(snapshot_name) else {
+        return;
+    };
+    let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        if !lock_path.exists() {
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_file(&pid_path);
+        }
+        return;
+    };
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_file(&pid_path);
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Result<PoolStatus> {
@@ -1095,6 +1482,18 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         ));
     }
     store.ensure_run_dir()?;
+    let start_lock_path = store.pool_start_lock(snapshot_name)?;
+    let start_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&start_lock_path)?;
+    if unsafe { libc::flock(start_lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
     if let Some(status) = query_status(store, snapshot_name)? {
         return Ok(status);
     }
@@ -1199,6 +1598,9 @@ fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStr
                     | io::ErrorKind::ConnectionReset
             ) =>
         {
+            if err.kind() == io::ErrorKind::ConnectionRefused {
+                cleanup_stale_pool_files(store, snapshot_name);
+            }
             Ok(None)
         }
         Err(err) => Err(err),
@@ -1231,17 +1633,31 @@ pub fn query_status(store: &Store, snapshot_name: &str) -> io::Result<Option<Poo
         warming: v["warming"].as_u64().unwrap_or(0) as usize,
         busy: v["busy"].as_u64().unwrap_or(0) as usize,
         socket: sock_path,
+        first_ready_ms: v["first_ready_ms"].as_f64(),
+        full_ready_ms: v["full_ready_ms"].as_f64(),
+        avg_replenish_ms: v["avg_replenish_ms"].as_f64(),
+        last_replenish_ms: v["last_replenish_ms"].as_f64(),
+        max_replenish_ms: v["max_replenish_ms"].as_f64(),
+        replenish_samples: v["replenish_samples"].as_u64().unwrap_or(0),
+        hits: v["hits"].as_u64().unwrap_or(0),
+        busy_rejects: v["busy_rejects"].as_u64().unwrap_or(0),
+        stale_rejects: v["stale_rejects"].as_u64().unwrap_or(0),
+        worker_failures: v["worker_failures"].as_u64().unwrap_or(0),
+        client_timeouts: v["client_timeouts"].as_u64().unwrap_or(0),
+        coordinator_phys_bytes: v["coordinator_phys_bytes"].as_u64().unwrap_or(0),
+        coordinator_rss_bytes: v["coordinator_rss_bytes"].as_u64().unwrap_or(0),
+        workers_phys_bytes: v["workers_phys_bytes"].as_u64().unwrap_or(0),
+        workers_rss_bytes: v["workers_rss_bytes"].as_u64().unwrap_or(0),
+        idle_worker_phys_avg_bytes: v["idle_worker_phys_avg_bytes"].as_u64(),
+        idle_worker_rss_avg_bytes: v["idle_worker_rss_avg_bytes"].as_u64(),
+        raw_json: v,
     }))
 }
 
 pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let sock_path = store.pool_socket(snapshot_name)?;
-    let pid_path = store.pool_pid(snapshot_name)?;
     let Some(stream) = connect_pool(store, snapshot_name)? else {
-        if sock_path.exists() {
-            let _ = fs::remove_file(&sock_path);
-            let _ = fs::remove_file(&pid_path);
-        }
+        cleanup_stale_pool_files(store, snapshot_name);
         return Ok(false);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1331,6 +1747,9 @@ impl PoolClient {
             enable_stdin: false,
             timeout: None,
             trace_startup: false,
+            trace_client_ticks: 0,
+            trace_coord_recv_ticks: 0,
+            trace_coord_dispatch_ticks: 0,
             command: command.to_owned(),
             env: Vec::new(),
         }
@@ -1342,12 +1761,39 @@ impl PoolClient {
         })
     }
 
-    /// Executes one fresh pooled VM over the Unix socket, returning `Some(exit_code)` on a
-    /// pool hit or `None` if the pool returned BUSY/STALE before executing.
+    /// Executes one fresh pooled VM over the Unix socket with null I/O, returning `Some(exit_code)`
+    /// on a pool hit or `None` if the pool returned BUSY/STALE before executing.
     pub fn exec_once(&self) -> io::Result<Option<i32>> {
         let null_raw = self.null_fd.as_raw_fd();
-        exec_encoded_via_socket(&self.sock_path, &self.frame, null_raw, null_raw)
+        exec_encoded_via_socket(&self.sock_path, &self.frame, null_raw, null_raw, false)
             .map(|opt| opt.map(|o| o.exit_code))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn exec_command(
+        &self,
+        command: &str,
+        env: &[String],
+        stdin_fd: Option<RawFd>,
+        stdout_fd: RawFd,
+        enable_stdin: bool,
+        timeout: Option<Duration>,
+        trace_startup: bool,
+    ) -> io::Result<Option<ExecOutcome>> {
+        let stdin_raw = stdin_fd.unwrap_or_else(|| self.null_fd.as_raw_fd());
+        exec_via_socket(
+            &self.sock_path,
+            WakeMode::Exec,
+            command,
+            24,
+            80,
+            env,
+            stdin_raw,
+            stdout_fd,
+            enable_stdin,
+            timeout,
+            trace_startup,
+        )
     }
 }
 
@@ -1366,6 +1812,7 @@ fn exec_via_socket(
     trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
     ignore_sigpipe();
+    let trace_client_ticks = if trace_startup { host_ticks() } else { 0 };
     let frame = ExecRequest {
         mode,
         rows,
@@ -1373,11 +1820,52 @@ fn exec_via_socket(
         enable_stdin,
         timeout,
         trace_startup,
+        trace_client_ticks,
+        trace_coord_recv_ticks: 0,
+        trace_coord_dispatch_ticks: 0,
         command: command.to_owned(),
         env: env.to_vec(),
     }
     .encode_frame()?;
-    exec_encoded_via_socket(sock_path, &frame, stdin_fd, stdout_fd)
+    exec_encoded_via_socket(sock_path, &frame, stdin_fd, stdout_fd, trace_startup)
+}
+
+fn format_hop_breakdown(
+    client_send_ticks: u64,
+    coord_recv_ticks: u64,
+    coord_dispatch_ticks: u64,
+    worker_recv_ticks: u64,
+    worker_done_ticks: u64,
+    client_recv_ticks: u64,
+) -> String {
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(out, "[cowsh --trace-startup (pool-hop-breakdown)]");
+    let _ = writeln!(
+        out,
+        "  client_to_coord_ipc: {:7.3} ms",
+        ticks_to_ms(coord_recv_ticks.saturating_sub(client_send_ticks))
+    );
+    let _ = writeln!(
+        out,
+        "  coord_dispatch:      {:7.3} ms",
+        ticks_to_ms(coord_dispatch_ticks.saturating_sub(coord_recv_ticks))
+    );
+    let _ = writeln!(
+        out,
+        "  coord_to_worker_ipc: {:7.3} ms",
+        ticks_to_ms(worker_recv_ticks.saturating_sub(coord_dispatch_ticks))
+    );
+    let _ = writeln!(
+        out,
+        "  worker_in_proc_span: {:7.3} ms",
+        ticks_to_ms(worker_done_ticks.saturating_sub(worker_recv_ticks))
+    );
+    let _ = writeln!(
+        out,
+        "  worker_reply_ipc:    {:7.3} ms",
+        ticks_to_ms(client_recv_ticks.saturating_sub(worker_done_ticks))
+    );
+    out
 }
 
 fn exec_encoded_via_socket(
@@ -1385,6 +1873,7 @@ fn exec_encoded_via_socket(
     frame: &[u8],
     stdin_fd: RawFd,
     stdout_fd: RawFd,
+    trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
     let stream = match UnixStream::connect(sock_path) {
         Ok(s) => s,
@@ -1425,19 +1914,38 @@ fn exec_encoded_via_socket(
         }
         Err(err) => return Err(err),
     };
+    let client_recv_ticks = if trace_startup { host_ticks() } else { 0 };
 
     match reply.first().copied() {
         Some(RESP_BUSY | RESP_STALE) => Ok(None),
         Some(RESP_EXIT) => {
-            if reply.len() < 5 {
+            if reply.len() < 6 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "truncated pool exit packet",
                 ));
             }
             let exit_code = i32::from_le_bytes(reply[1..5].try_into().unwrap());
-            let trace_report =
-                (reply.len() > 5).then(|| String::from_utf8_lossy(&reply[5..]).into_owned());
+            let trace_flag = reply[5];
+            let trace_report = if trace_flag == 1 && reply.len() >= 46 {
+                let c_send = u64::from_le_bytes(reply[6..14].try_into().unwrap());
+                let c_recv = u64::from_le_bytes(reply[14..22].try_into().unwrap());
+                let c_disp = u64::from_le_bytes(reply[22..30].try_into().unwrap());
+                let w_recv = u64::from_le_bytes(reply[30..38].try_into().unwrap());
+                let w_done = u64::from_le_bytes(reply[38..46].try_into().unwrap());
+                let mut combined = String::from_utf8_lossy(&reply[46..]).into_owned();
+                combined.push_str(&format_hop_breakdown(
+                    c_send,
+                    c_recv,
+                    c_disp,
+                    w_recv,
+                    w_done,
+                    client_recv_ticks,
+                ));
+                Some(combined)
+            } else {
+                None
+            };
             Ok(Some(ExecOutcome {
                 exit_code,
                 trace_report,
@@ -1475,6 +1983,9 @@ mod tests {
             enable_stdin: true,
             timeout: Some(Duration::from_millis(2500)),
             trace_startup: true,
+            trace_client_ticks: 111,
+            trace_coord_recv_ticks: 222,
+            trace_coord_dispatch_ticks: 333,
             command: "echo hi".to_owned(),
             env: vec!["TERM=xterm-256color".to_owned(), "TZ=UTC".to_owned()],
         };
@@ -1499,6 +2010,9 @@ mod tests {
             enable_stdin: false,
             timeout: None,
             trace_startup: false,
+            trace_client_ticks: 0,
+            trace_coord_recv_ticks: 0,
+            trace_coord_dispatch_ticks: 0,
             command: String::new(),
             env: Vec::new(),
         }
@@ -1522,5 +2036,59 @@ mod tests {
         let mut buf = Vec::new();
         rd.read_to_end(&mut buf).unwrap();
         assert_eq!(&buf, b"COWSH_SCM_OK");
+    }
+
+    #[test]
+    fn pending_client_handles_partial_writes_and_disconnects() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut pending = PendingClient::new(server).unwrap();
+        assert!(matches!(
+            pending.try_read_step(),
+            ClientReadState::Incomplete
+        ));
+
+        let req = ExecRequest {
+            mode: WakeMode::Exec,
+            rows: 24,
+            cols: 80,
+            enable_stdin: false,
+            timeout: None,
+            trace_startup: false,
+            trace_client_ticks: 0,
+            trace_coord_recv_ticks: 0,
+            trace_coord_dispatch_ticks: 0,
+            command: "true".to_owned(),
+            env: Vec::new(),
+        }
+        .encode_frame()
+        .unwrap();
+        let mut full = Vec::with_capacity(4 + req.len());
+        full.extend_from_slice(&(req.len() as u32).to_le_bytes());
+        full.extend_from_slice(&req);
+
+        let mut c = client;
+        c.write_all(&full[..2]).unwrap();
+        assert!(matches!(
+            pending.try_read_step(),
+            ClientReadState::Incomplete
+        ));
+
+        c.write_all(&full[2..10]).unwrap();
+        assert!(matches!(
+            pending.try_read_step(),
+            ClientReadState::Incomplete
+        ));
+
+        c.write_all(&full[10..]).unwrap();
+        match pending.try_read_step() {
+            ClientReadState::Complete(frame, fds) => {
+                assert!(fds.is_empty());
+                assert_eq!(frame, req);
+            }
+            _ => panic!("expected complete frame"),
+        }
+
+        drop(c);
+        assert!(matches!(pending.try_read_step(), ClientReadState::Closed));
     }
 }

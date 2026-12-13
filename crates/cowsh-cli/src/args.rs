@@ -35,9 +35,18 @@ pub enum Action {
     },
     PoolStatus {
         snapshot: String,
+        json: bool,
     },
     PoolStop {
         snapshot: String,
+    },
+    PoolExec {
+        snapshot: String,
+        command: Option<String>,
+        batch: bool,
+        no_fallback: bool,
+        timeout_secs: Option<f64>,
+        trace_startup: bool,
     },
     PoolWorker {
         snapshot: String,
@@ -50,6 +59,7 @@ pub enum Action {
     Bench {
         iterations: usize,
         pool: bool,
+        pool_matrix: bool,
     },
     Help,
     Version,
@@ -220,10 +230,12 @@ fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String>
         .filter(|&n| n > 0)
         .unwrap_or(100);
     let mut pool = false;
+    let mut pool_matrix = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "--pool" => pool = true,
+            "--pool-matrix" => pool_matrix = true,
             "-n" | "--iters" => {
                 let raw = args.next().ok_or("missing value for --iters")?;
                 iterations = raw
@@ -235,7 +247,11 @@ fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String>
             other => return Err(format!("unknown bench option `{other}`")),
         }
     }
-    Ok(Action::Bench { iterations, pool })
+    Ok(Action::Bench {
+        iterations,
+        pool,
+        pool_matrix,
+    })
 }
 
 fn default_pool_size() -> usize {
@@ -293,7 +309,31 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
                 foreground,
             })
         }
-        Some(verb @ ("status" | "stop")) => {
+        Some("status") => {
+            let mut snapshot = "default".to_owned();
+            let mut json = false;
+            let mut name_seen = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--json" => json = true,
+                    "-s" | "--snapshot" => {
+                        snapshot = args.next().ok_or("missing value for --snapshot")?;
+                        name_seen = true;
+                    }
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown pool status option `{val}`"));
+                    }
+                    val if !name_seen => {
+                        snapshot = val.to_owned();
+                        name_seen = true;
+                    }
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::PoolStatus { snapshot, json })
+        }
+        Some("stop") => {
             let mut snapshot = "default".to_owned();
             let mut name_seen = false;
             while let Some(arg) = args.next() {
@@ -304,7 +344,7 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
                         name_seen = true;
                     }
                     val if val.starts_with('-') => {
-                        return Err(format!("unknown pool {verb} option `{val}`"));
+                        return Err(format!("unknown pool stop option `{val}`"));
                     }
                     val if !name_seen => {
                         snapshot = val.to_owned();
@@ -313,15 +353,53 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
                     val => return Err(format!("unexpected argument `{val}`")),
                 }
             }
-            if verb == "status" {
-                Ok(Action::PoolStatus { snapshot })
-            } else {
-                Ok(Action::PoolStop { snapshot })
+            Ok(Action::PoolStop { snapshot })
+        }
+        Some("exec") => {
+            let mut snapshot = "default".to_owned();
+            let mut command = None;
+            let mut batch = false;
+            let mut no_fallback = false;
+            let mut timeout_secs = None;
+            let mut trace_startup = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--snapshot" => {
+                        snapshot = args.next().ok_or("missing value for --snapshot")?;
+                    }
+                    "-c" => command = Some(args.next().ok_or("missing command after -c")?),
+                    "--batch" => batch = true,
+                    "--no-fallback" => no_fallback = true,
+                    "-T" | "--timeout" => {
+                        timeout_secs = Some(parse_timeout_secs(
+                            args.next().ok_or("missing value for --timeout")?,
+                        )?);
+                    }
+                    "--trace-startup" => trace_startup = true,
+                    other => return Err(format!("unknown pool exec option `{other}`")),
+                }
             }
+            if batch && command.is_some() {
+                return Err(
+                    "`cowsh pool exec` accepts either `-c COMMAND` or `--batch`, not both".into(),
+                );
+            }
+            if !batch && command.is_none() {
+                return Err("`cowsh pool exec` requires `-c COMMAND` or `--batch`".into());
+            }
+            Ok(Action::PoolExec {
+                snapshot,
+                command,
+                batch,
+                no_fallback,
+                timeout_secs,
+                trace_startup,
+            })
         }
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown pool command `{cmd}`")),
-        None => Err("expected `start`, `status`, or `stop` after `pool`".into()),
+        None => Err("expected `start`, `status`, `stop`, or `exec` after `pool`".into()),
     }
 }
 
@@ -380,9 +458,10 @@ USAGE:
     cowsh [OPTIONS] [-c COMMAND]
     cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [-m MB] [-f|--force]
     cowsh snapshot list|inspect NAME|verify NAME|rm NAME
-    cowsh pool start|status|stop [NAME] [--size N] [--foreground]
+    cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
+    cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh doctor
-    cowsh bench [-n ITERS] [--pool]
+    cowsh bench [-n ITERS] [--pool] [--pool-matrix]
 
 OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
@@ -392,11 +471,15 @@ OPTIONS:
     --initrd PATH         Initramfs for freeze
     -m, --memory MB       Guest RAM size in MiB (default: 128)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
-    --trace-startup       Print phase-by-phase restore, exit, and memory fault timings to stderr
+    --trace-startup       Print phase-by-phase restore, exit, IPC hops, and memory fault timings to stderr
     -f, --force           Replace an existing snapshot atomically during freeze
     --size N              Number of pre-warmed workers in `cowsh pool start` (default: 4)
     --foreground          Run `cowsh pool start` in the foreground instead of daemonizing
+    --json                Emit machine-readable JSON for `cowsh pool status`
+    --batch               Read newline-delimited commands from stdin over one persistent CLI client
+    --no-fallback         Fail instead of falling back to direct thaw if the pool is unavailable/busy
     --pool                Include pooled warm execution measurements in `cowsh bench`
+    --pool-matrix         Benchmark concurrency (1..16) across pool sizes (1..8) and report economics
     -h, --help            Show this help
 
 Snapshots live under $COWSH_HOME or ~/.cowsh."#
@@ -431,10 +514,15 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        match parse_vec(&["bench", "-n", "50", "--pool"]).unwrap() {
-            Action::Bench { iterations, pool } => {
+        match parse_vec(&["bench", "-n", "50", "--pool", "--pool-matrix"]).unwrap() {
+            Action::Bench {
+                iterations,
+                pool,
+                pool_matrix,
+            } => {
                 assert_eq!(iterations, 50);
                 assert!(pool);
+                assert!(pool_matrix);
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -452,8 +540,27 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        match parse_vec(&["pool", "status", "-s", "demo"]).unwrap() {
-            Action::PoolStatus { snapshot } => assert_eq!(snapshot, "demo"),
+        match parse_vec(&["pool", "status", "-s", "demo", "--json"]).unwrap() {
+            Action::PoolStatus { snapshot, json } => {
+                assert_eq!(snapshot, "demo");
+                assert!(json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_vec(&["pool", "exec", "-s", "demo", "--no-fallback", "--batch"]).unwrap() {
+            Action::PoolExec {
+                snapshot,
+                batch,
+                no_fallback,
+                command,
+                ..
+            } => {
+                assert_eq!(snapshot, "demo");
+                assert!(batch);
+                assert!(no_fallback);
+                assert!(command.is_none());
+            }
             other => panic!("unexpected action: {other:?}"),
         }
 
