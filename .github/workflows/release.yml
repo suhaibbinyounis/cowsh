@@ -21,8 +21,8 @@ jobs:
       - name: Package release tarball
         run: |
           mkdir -p dist
-          tar -C target/release -czf dist/cowsh-darwin-arm64.tar.gz cowsh
-          shasum -a 256 dist/cowsh-darwin-arm64.tar.gz > dist/cowsh-darwin-arm64.tar.gz.sha256
+          COPYFILE_DISABLE=1 tar -C target/release -czf dist/cowsh-darwin-arm64.tar.gz cowsh
+          (cd dist && shasum -a 256 cowsh-darwin-arm64.tar.gz > cowsh-darwin-arm64.tar.gz.sha256)
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:

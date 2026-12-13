@@ -17,10 +17,10 @@ Boot a minimal ARM64 Linux kernel once, freeze its live memory and CPU state, an
 
 <!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v0.1.0`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **CoW thaw (`cowsh -s default -c true`):** **15.1 ms** median / **19.4 ms** p95 (`n=20`)
-> - **Cold boot (`cowsh --cold -c true`):** **193.4 ms** median / **195.3 ms** p95 (`n=20`)
-> - **Speedup:** **12.8x** faster than cold boot
-> - **Snapshot freeze (`cowsh freeze`):** **257 ms** (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM)
+> - **CoW thaw (`cowsh -s default -c true`):** **14.4 ms** median / **16.5 ms** p95 (`n=20`)
+> - **Cold boot (`cowsh --cold -c true`):** **195.3 ms** median / **203.2 ms** p95 (`n=20`)
+> - **Speedup:** **13.5x** faster than cold boot
+> - **Snapshot freeze (`cowsh freeze`):** **269 ms** (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM)
 <!-- BENCHMARKS:END -->
 
 ## Why `cowsh`?

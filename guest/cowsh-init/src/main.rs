@@ -287,7 +287,7 @@ fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) < 0 && interactive {
+            if interactive && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())

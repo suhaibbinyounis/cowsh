@@ -27,10 +27,12 @@ curl -fsSL "${ASSET_URL}" -o "${TMP_DIR}/cowsh-darwin-arm64.tar.gz"
 curl -fsSL "${SHA_URL}" -o "${TMP_DIR}/cowsh-darwin-arm64.tar.gz.sha256"
 curl -fsSL "${ENTITLEMENTS_URL}" -o "${TMP_DIR}/entitlements.plist"
 
-(
-    cd "${TMP_DIR}"
-    shasum -a 256 -c cowsh-darwin-arm64.tar.gz.sha256
-)
+EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/cowsh-darwin-arm64.tar.gz.sha256")"
+ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/cowsh-darwin-arm64.tar.gz" | awk '{print $1}')"
+if [ -z "${EXPECTED_SHA}" ] || [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then
+    echo "error: SHA-256 verification failed (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" >&2
+    exit 1
+fi
 
 tar -xzf "${TMP_DIR}/cowsh-darwin-arm64.tar.gz" -C "${TMP_DIR}"
 chmod +x "${TMP_DIR}/cowsh"

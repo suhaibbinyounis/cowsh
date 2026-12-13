@@ -8,7 +8,7 @@ use crate::store::Store;
 pub const DEFAULT_BASE_URL: &str =
     "https://github.com/suhaibbinyounis/cowsh/releases/download/v0.1.0/cowsh-base-arm64.tar.gz";
 pub const DEFAULT_BASE_SHA256: &str =
-    "f1d5f812d52b6cce091b34b748b1af2c4a38fa375906681a75ca47eae2b38f85";
+    "eb4a41a6a338a66a53a7d0c05737322832785654ed7414b6691a7d50598e672e";
 
 /// Downloads and verifies the pinned ARM64 Linux kernel + BusyBox initramfs bundle
 /// into `$COWSH_HOME/kernels/linux-arm64/` if not already cached.
