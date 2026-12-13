@@ -44,7 +44,14 @@ fn find_guest_artifacts() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn ensure_signed_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_cowsh"));
+    let bin = std::env::var_os("COWSH_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_cowsh")));
+    assert!(
+        bin.is_file(),
+        "cowsh test binary is missing: {}",
+        bin.display()
+    );
     let entitlements = repo_root().join("entitlements.plist");
     let status = Command::new("codesign")
         .args(["--force", "--sign", "-", "--entitlements"])
@@ -202,7 +209,77 @@ fn wait_pid_gone(pid: libc::pid_t) {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    panic!("worker process {pid} survived teardown");
+    panic!("process {pid} survived teardown");
+}
+
+#[cfg(target_os = "macos")]
+fn open_fd_count(pid: libc::pid_t) -> usize {
+    let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut buffer = vec![0u8; entry_size * 4096];
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as i32,
+        )
+    };
+    assert!(bytes >= 0, "proc_pidinfo(PROC_PIDLISTFDS) failed for {pid}");
+    assert_eq!(bytes as usize % entry_size, 0, "partial fd info for {pid}");
+    bytes as usize / entry_size
+}
+
+fn pids_from_status(status: &serde_json::Value, key: &str) -> Vec<libc::pid_t> {
+    status[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pid| pid.as_u64().map(|pid| pid as libc::pid_t))
+        .collect()
+}
+
+fn assert_signal_shutdown(env: &PoolTestEnv, signal: libc::c_int, label: &str) {
+    env.run_ok(&["pool", "start", "--size", "2"]);
+    env.wait_idle(2);
+
+    let marker_a = format!("{label}_WORKER_A");
+    let marker_b = format!("{label}_WORKER_B");
+    let (client_a, stdout_a, output_a) = spawn_until_marker(env, &marker_a);
+    let (client_b, stdout_b, output_b) = spawn_until_marker(env, &marker_b);
+    let active_workers = env.wait_busy_pids(2);
+    assert!(active_workers.len() >= 2, "expected two active workers");
+    let status = env.status_json();
+    let coordinator_pid = status["pid"].as_u64().expect("coordinator pid") as libc::pid_t;
+    let mut worker_pids = active_workers;
+    worker_pids.extend(pids_from_status(&status, "ready_pids"));
+
+    assert_eq!(unsafe { libc::kill(coordinator_pid, signal) }, 0);
+    let (status_a, output_a) = collect_guest_output(client_a, stdout_a, output_a);
+    let (status_b, output_b) = collect_guest_output(client_b, stdout_b, output_b);
+    assert!(
+        !status_a.success(),
+        "{label} worker A unexpectedly succeeded"
+    );
+    assert!(
+        !status_b.success(),
+        "{label} worker B unexpectedly succeeded"
+    );
+    assert_eq!(output_a, format!("{marker_a}\n"));
+    assert_eq!(output_b, format!("{marker_b}\n"));
+
+    // Worker exit also ends its VM and every worker thread, including `cowsh-io-watch`.
+    for pid in worker_pids {
+        wait_pid_gone(pid);
+    }
+    wait_pid_gone(coordinator_pid);
+    let socket = env.home.join("run/pool-default.sock");
+    let pid_file = env.home.join("run/pool-default.pid");
+    assert!(!socket.exists(), "{label} left the pool socket behind");
+    assert!(
+        !pid_file.exists(),
+        "{label} left the coordinator PID file behind"
+    );
 }
 
 impl Drop for PoolTestEnv {
@@ -246,7 +323,7 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
 
     // Debug-only coordinator fault injection exercises startup and reload recovery deterministically.
     #[cfg(debug_assertions)]
-    {
+    if std::env::var_os("COWSH_TEST_SKIP_FAULT_INJECTION").is_none() {
         let spawn_retry = env
             .base_cmd()
             .env("COWSH_TEST_POOL_SPAWN_FAILURES", "1")
@@ -734,4 +811,52 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     env.run_ok(&["pool", "start", "--size", "2"]);
     let recovered = env.run_ok(&["pool", "exec", "--no-fallback", "-c", "echo RECOVERED_POOL"]);
     assert_eq!(recovered.trim(), "RECOVERED_POOL");
+
+    // Repeated request and lifecycle cycles must not retain coordinator descriptors or processes.
+    env.run_ok(&["pool", "stop"]);
+    let test_pid = unsafe { libc::getpid() };
+    let test_fd_baseline = open_fd_count(test_pid);
+    let socket = home.join("run/pool-default.sock");
+    let pid_file = home.join("run/pool-default.pid");
+    for cycle in 0..3 {
+        env.run_ok(&["pool", "start", "--size", "2"]);
+        env.wait_idle(2);
+        let status = env.status_json();
+        let coordinator_pid = status["pid"].as_u64().expect("coordinator pid") as libc::pid_t;
+        let coordinator_fd_baseline = open_fd_count(coordinator_pid);
+        let mut worker_pids = pids_from_status(&status, "ready_pids");
+
+        for request in 0..4 {
+            let result = env.run_ok(&["pool", "exec", "--no-fallback", "-c", "true"]);
+            assert!(result.is_empty(), "unexpected output: {result}");
+            env.wait_idle(2);
+            let status = env.status_json();
+            worker_pids.extend(pids_from_status(&status, "ready_pids"));
+            let fd_count = open_fd_count(coordinator_pid);
+            assert_eq!(
+                fd_count, coordinator_fd_baseline,
+                "coordinator fd count grew in cycle {cycle}, request {request}"
+            );
+        }
+
+        env.run_ok(&["pool", "stop"]);
+        wait_pid_gone(coordinator_pid);
+        for pid in worker_pids {
+            wait_pid_gone(pid);
+        }
+        assert!(
+            !socket.exists(),
+            "cycle {cycle} left the pool socket behind"
+        );
+        assert!(!pid_file.exists(), "cycle {cycle} left the PID file behind");
+        assert_eq!(
+            open_fd_count(test_pid),
+            test_fd_baseline,
+            "test process fd count grew after cycle {cycle}"
+        );
+    }
+
+    // The normal release binary follows the same handled-signal cleanup path with two active VMs.
+    assert_signal_shutdown(&env, libc::SIGTERM, "SIGTERM");
+    assert_signal_shutdown(&env, libc::SIGINT, "SIGINT");
 }

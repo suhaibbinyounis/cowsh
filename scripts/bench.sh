@@ -64,11 +64,12 @@ PKG_VER="$(awk -F'"' '/^version =/{print $2; exit}' "${ROOT_DIR}/Cargo.toml")"
 DATE_UTC="$(date -u +%Y-%m-%d)"
 MEM_DISK="$(du -sh "${TMP_HOME}/snapshots/default/base.mem" | awk '{print $1}')"
 
-python3 - "${ROOT_DIR}/README.md" "${CHIP}" "${MACOS_VER}" "${PKG_VER}" "${DATE_UTC}" "${FREEZE_OUT}" "${BENCH_OUT}" "${MEM_DISK}" << 'PY'
+python3 - "${ROOT_DIR}/README.md" "${CHIP}" "${MACOS_VER}" "${PKG_VER}" "${DATE_UTC}" "${FREEZE_OUT}" "${BENCH_OUT}" "${MEM_DISK}" "${ROOT_DIR}" "${RAW_CSV}" << 'PY'
 import re
 import sys
+import os
 
-readme_path, chip, macos_ver, pkg_ver, date_utc, freeze_out, bench_out, mem_disk = sys.argv[1:]
+readme_path, chip, macos_ver, pkg_ver, date_utc, freeze_out, bench_out, mem_disk, root_dir, raw_csv = sys.argv[1:]
 
 freeze_m = re.search(r"Frozen `default` in ([0-9.]+) ms", freeze_out)
 cold_m = re.search(
@@ -92,6 +93,8 @@ pool_speedup_m = re.search(
     r"Direct pool hits: (\d+)/(\d+); median speedup vs cold: CLI ([0-9.]+)x, direct ([0-9.]+)x",
     bench_out,
 )
+raw_csv_rel = os.path.relpath(os.path.abspath(raw_csv), root_dir)
+metadata_rel = os.path.splitext(raw_csv_rel)[0] + ".metadata.json"
 
 if not (freeze_m and cold_m and thaw_m and thaw_speedup_m and pool_cli_m and pool_direct_m and pool_speedup_m):
     raise SystemExit(f"failed to parse freeze/bench output:\n{freeze_out}\n{bench_out}")
@@ -103,6 +106,7 @@ block = f"""<!-- BENCHMARKS:START -->
 > - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **{thaw_m.group(1)} ms** median / **{thaw_m.group(2)} ms** p95 / **{thaw_m.group(3)} ms** p99 (**{thaw_speedup_m.group(1)}x** faster than cold boot, `n={thaw_m.group(4)}`)
 > - **Cold boot (`cowsh --cold -c true`):** **{cold_m.group(1)} ms** median / **{cold_m.group(2)} ms** p95 / **{cold_m.group(3)} ms** p99 (`n={cold_m.group(4)}`)
 > - **Initial snapshot freeze (`cowsh freeze`):** **{freeze_m.group(1)} ms** one-time setup (sparse `base.mem`: `{mem_disk}` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> - Raw samples: [`{os.path.basename(raw_csv_rel)}`]({raw_csv_rel}) (cold, thaw, pool CLI, direct pool); run metadata: [`{os.path.basename(metadata_rel)}`]({metadata_rel})
 <!-- BENCHMARKS:END -->"""
 
 content = open(readme_path, "r", encoding="utf-8").read()

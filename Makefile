@@ -3,7 +3,7 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN_RELEASE := $(ROOT)/target/release/cowsh
 BIN_DEBUG := $(ROOT)/target/debug/cowsh
 
-.PHONY: all build debug sign test test-smoke test-e2e bench bench-update fmt clippy guest-init image clean
+.PHONY: all build debug sign test test-smoke test-e2e test-release-pool bench bench-update fmt clippy guest-init image clean
 
 all: build
 
@@ -33,6 +33,9 @@ test-smoke:
 test-e2e:
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
+
+test-release-pool: build
+	COWSH_REQUIRE_E2E=1 COWSH_TEST_BIN="$(BIN_RELEASE)" COWSH_TEST_SKIP_FAULT_INJECTION=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
 
 bench: build
 	./scripts/bench.sh

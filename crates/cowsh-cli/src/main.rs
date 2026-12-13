@@ -668,6 +668,55 @@ fn pool_stop(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn host_command_value(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn write_benchmark_metadata(
+    raw_csv: &std::path::Path,
+    default_snapshot: &std::path::Path,
+    iterations: usize,
+    sample_count: usize,
+    pool_size: Option<usize>,
+    guest_kernel: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(default_snapshot.join("manifest.json"))?)?;
+    let guest_ram_bytes = manifest["ram_size"].as_u64();
+    let metadata = serde_json::json!({
+        "generated_at_utc": host_command_value("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]),
+        "cowsh_version": env!("CARGO_PKG_VERSION"),
+        "host": {
+            "machine_model": host_command_value("sysctl", &["-n", "machdep.cpu.brand_string"]),
+            "os_version": host_command_value("sw_vers", &["-productVersion"]),
+            "os_build": host_command_value("sw_vers", &["-buildVersion"]),
+            "kernel_version": host_command_value("uname", &["-r"]),
+        },
+        "guest": {
+            "kernel_version": guest_kernel,
+            "ram_bytes": guest_ram_bytes,
+            "ram_mib": guest_ram_bytes.map(|bytes| bytes / (1024 * 1024)),
+        },
+        "pool_size": pool_size,
+        "iterations_per_mode": iterations,
+        "sample_count": sample_count,
+        "sample_count_by_mode": {
+            "cold": iterations,
+            "thaw": iterations,
+            "pool_cli": if pool_size.is_some() { iterations } else { 0 },
+            "pool_direct": if pool_size.is_some() { iterations } else { 0 },
+        },
+        "raw_samples": raw_csv.file_name().map(|name| name.to_string_lossy()),
+    });
+    let metadata_path = raw_csv.with_extension("metadata.json");
+    fs::write(metadata_path, serde_json::to_vec_pretty(&metadata)?)?;
+    Ok(())
+}
+
 fn bench(
     iterations: usize,
     include_pool: bool,
@@ -682,10 +731,11 @@ fn bench(
     let executable = std::env::current_exe()?;
     let mut cold_ms = Vec::with_capacity(iterations);
     let mut thaw_ms = Vec::with_capacity(iterations);
+    let mut guest_kernel = None;
     let mut raw_writer = raw_csv
         .map(|path| -> io::Result<_> {
             let mut writer = io::BufWriter::new(fs::File::create(path)?);
-            writeln!(writer, "iteration,order,mode,duration_ms")?;
+            writeln!(writer, "phase,iteration,order,mode,duration_ms,pool_hit")?;
             writer.flush()?;
             Ok(writer)
         })
@@ -722,9 +772,22 @@ fn bench(
                 thaw_ms.push(duration_ms);
             }
             if let Some(writer) = raw_writer.as_mut() {
-                writeln!(writer, "{iteration},{},{label},{duration_ms:.6}", order + 1)?;
+                writeln!(
+                    writer,
+                    "paired,{iteration},{},{label},{duration_ms:.6},",
+                    order + 1
+                )?;
                 writer.flush()?;
             }
+        }
+    }
+    if raw_writer.is_some() {
+        let output = Command::new(&executable)
+            .env("COWSH_NO_POOL", "1")
+            .args(["-s", "default", "-c", "uname -r"])
+            .output()?;
+        if output.status.success() {
+            guest_kernel = Some(String::from_utf8_lossy(&output.stdout).trim().to_owned());
         }
     }
     print_benchmark("Cold boot", &mut cold_ms);
@@ -734,6 +797,7 @@ fn bench(
         median(&cold_ms) / median(&thaw_ms)
     );
 
+    let mut benchmark_pool_size = None;
     if include_pool {
         let already_running = pool::query_status(&store, "default")?.is_some();
         let mut _pool_guard = TempPoolGuard {
@@ -750,9 +814,14 @@ fn bench(
             pool::start_daemon(&store, "default", pool_size)?;
             _pool_guard.active = true;
         }
+        benchmark_pool_size =
+            pool::query_status(&store, "default")?.map(|status| status.target_size);
 
         let mut pool_cli_ms = Vec::with_capacity(iterations);
         for iteration in 1..=iterations {
+            let hits_before = pool::query_status(&store, "default")?
+                .map(|status| status.hits)
+                .unwrap_or(0);
             let start = Instant::now();
             let status = Command::new(&executable)
                 .args(["-s", "default", "-c", "true"])
@@ -765,7 +834,19 @@ fn bench(
                 ))
                 .into());
             }
-            pool_cli_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            pool_cli_ms.push(duration_ms);
+            let hits_after = pool::query_status(&store, "default")?
+                .map(|status| status.hits)
+                .unwrap_or(hits_before);
+            if let Some(writer) = raw_writer.as_mut() {
+                writeln!(
+                    writer,
+                    "pool,{iteration},1,pool_cli,{duration_ms:.6},{}",
+                    hits_after > hits_before
+                )?;
+                writer.flush()?;
+            }
         }
 
         let client = pool::PoolClient::connect(&store, "default", "true")?;
@@ -773,10 +854,10 @@ fn bench(
         let mut direct_hits = 0usize;
         for iteration in 1..=iterations {
             let start = Instant::now();
-            let code = match client.exec_once()? {
+            let (code, pool_hit) = match client.exec_once()? {
                 Some(code) => {
                     direct_hits += 1;
-                    code
+                    (code, true)
                 }
                 None => {
                     let wake = make_wake_packet(WakeMode::Exec, "true".to_owned(), 24, 80)?;
@@ -788,7 +869,10 @@ fn bench(
                         timeout: None,
                         trace_startup: None,
                     };
-                    cowsh_vmm::thaw_and_run_with_io(&default_snapshot, wake, io_cfg)?
+                    (
+                        cowsh_vmm::thaw_and_run_with_io(&default_snapshot, wake, io_cfg)?,
+                        false,
+                    )
                 }
             };
             if code != 0 {
@@ -797,7 +881,15 @@ fn bench(
                 ))
                 .into());
             }
-            pool_direct_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            pool_direct_ms.push(duration_ms);
+            if let Some(writer) = raw_writer.as_mut() {
+                writeln!(
+                    writer,
+                    "pool,{iteration},2,pool_direct,{duration_ms:.6},{pool_hit}"
+                )?;
+                writer.flush()?;
+            }
         }
 
         print_benchmark("Pool (CLI)", &mut pool_cli_ms);
@@ -806,6 +898,22 @@ fn bench(
             "Direct pool hits: {direct_hits}/{iterations}; median speedup vs cold: CLI {:.1}x, direct {:.1}x",
             median(&cold_ms) / median(&pool_cli_ms),
             median(&cold_ms) / median(&pool_direct_ms),
+        );
+    }
+    if let (Some(raw_csv), Some(writer)) = (raw_csv, raw_writer.as_mut()) {
+        writer.flush()?;
+        write_benchmark_metadata(
+            raw_csv,
+            &default_snapshot,
+            iterations,
+            iterations * (2 + if include_pool { 2 } else { 0 }),
+            benchmark_pool_size,
+            guest_kernel,
+        )?;
+        println!(
+            "Raw samples: {}; run metadata: {}",
+            raw_csv.display(),
+            raw_csv.with_extension("metadata.json").display()
         );
     }
     Ok(())
