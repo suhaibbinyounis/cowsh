@@ -530,6 +530,7 @@ pub(crate) fn write_snapshot_locked(
     }
     let (parent, snap_name) = split_snapshot_dir(dir)?;
     fs::create_dir_all(parent)?;
+    cleanup_stale_transaction_dirs(parent, snap_name)?;
 
     if dir.exists() {
         match meta.if_exists {
@@ -647,13 +648,14 @@ pub fn atomic_publish_dir(staged: &Path, dest: &Path, replace: bool) -> io::Resu
 /// Atomically unpublishes and removes a snapshot directory under its exclusive advisory lock.
 pub fn remove_snapshot_dir(dir: &Path) -> io::Result<()> {
     let _lock = SnapshotLock::acquire_exclusive(dir)?;
+    let (parent, snap_name) = split_snapshot_dir(dir)?;
+    cleanup_stale_transaction_dirs(parent, snap_name)?;
     if !dir.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("snapshot {} does not exist", dir.display()),
         ));
     }
-    let (parent, snap_name) = split_snapshot_dir(dir)?;
     let trash_dir = unique_sibling_dir(parent, snap_name, "trash");
     fs::rename(dir, &trash_dir)?;
     sync_dir(parent)?;
@@ -1007,6 +1009,24 @@ fn unique_sibling_dir(parent: &Path, snap_name: &str, role: &str) -> PathBuf {
     ))
 }
 
+fn cleanup_stale_transaction_dirs(parent: &Path, snap_name: &str) -> io::Result<()> {
+    let staging_prefix = format!(".staging-{snap_name}-");
+    let trash_prefix = format!(".trash-{snap_name}-");
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if (name.starts_with(&staging_prefix) || name.starts_with(&trash_prefix))
+            && entry.file_type()?.is_dir()
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_dir(path: &Path) -> io::Result<()> {
     if let Ok(dir_file) = File::open(path) {
         let _ = dir_file.sync_all();
@@ -1148,7 +1168,11 @@ mod tests {
     fn transactional_write_verify_and_compat_checks() {
         let root = std::env::temp_dir().join(format!("cowsh-snap-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
         let snap_dir = root.join("demo");
+        let stale_staging = root.join(".staging-demo-crashed-1");
+        fs::create_dir(&stale_staging).unwrap();
+        fs::write(stale_staging.join("partial.mem"), b"partial").unwrap();
         let ram_size = HOST_PAGE_SIZE * 4;
         let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, ram_size).unwrap();
         mem.as_mut_slice()[HOST_PAGE_SIZE + 5] = 0x5A;
@@ -1164,6 +1188,7 @@ mod tests {
         };
 
         let manifest = write_snapshot(&snap_dir, &mem, &state, &meta).unwrap();
+        assert!(!stale_staging.exists(), "stale staging directory survived");
         assert_eq!(manifest.format_version, SNAPSHOT_FORMAT_VERSION);
         assert_eq!(manifest.vmm_version, env!("CARGO_PKG_VERSION"));
         verify_snapshot(&snap_dir, Some(&gic)).unwrap();
@@ -1197,6 +1222,16 @@ mod tests {
         };
         write_snapshot(&snap_dir, &mem, &state, &replace_meta).unwrap();
         verify_snapshot(&snap_dir, Some(&gic)).unwrap();
+
+        let stale_trash = root.join(".trash-demo-crashed-2");
+        fs::create_dir(&stale_trash).unwrap();
+        fs::write(stale_trash.join("old-base.mem"), b"old snapshot").unwrap();
+        remove_snapshot_dir(&snap_dir).unwrap();
+        assert!(!stale_trash.exists(), "stale trash directory survived");
+        assert!(
+            !snap_dir.exists(),
+            "snapshot removal left the published directory"
+        );
 
         // Simulate legacy format_version 2 manifest (without new compatibility fields).
         let legacy_dir = root.join("legacy-v2");

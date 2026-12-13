@@ -1,0 +1,22 @@
+size=1 run=1: start=14.51 ms, ready=5.753375 ms, stop=15.98 ms, complete=16.09 ms
+size=1 run=2: start=12.44 ms, ready=5.114125 ms, stop=15.98 ms, complete=16.06 ms
+size=1 run=3: start=12.34 ms, ready=5.0402499999999995 ms, stop=16.33 ms, complete=16.43 ms
+size=1 run=4: start=12.91 ms, ready=5.1704170000000005 ms, stop=15.90 ms, complete=16.00 ms
+size=1 run=5: start=13.29 ms, ready=5.445417 ms, stop=16.26 ms, complete=16.35 ms
+size=2 run=1: start=13.12 ms, ready=5.483584 ms, stop=16.32 ms, complete=16.40 ms
+size=2 run=2: start=13.19 ms, ready=5.6674999999999995 ms, stop=16.14 ms, complete=16.22 ms
+size=2 run=3: start=13.30 ms, ready=5.490290999999999 ms, stop=16.15 ms, complete=16.26 ms
+size=2 run=4: start=13.09 ms, ready=5.330583 ms, stop=16.24 ms, complete=16.32 ms
+size=2 run=5: start=13.74 ms, ready=6.011833 ms, stop=15.98 ms, complete=16.06 ms
+size=4 run=1: start=15.27 ms, ready=7.5995 ms, stop=16.11 ms, complete=16.20 ms
+size=4 run=2: start=14.63 ms, ready=7.30125 ms, stop=15.93 ms, complete=16.03 ms
+size=4 run=3: start=14.70 ms, ready=7.141291 ms, stop=16.05 ms, complete=16.13 ms
+size=4 run=4: start=14.24 ms, ready=6.922667000000001 ms, stop=16.25 ms, complete=16.33 ms
+size=4 run=5: start=13.75 ms, ready=6.945125 ms, stop=16.08 ms, complete=16.17 ms
+size=8 run=1: start=17.87 ms, ready=10.54925 ms, stop=17.29 ms, complete=17.36 ms
+size=8 run=2: start=19.24 ms, ready=12.059584 ms, stop=16.40 ms, complete=16.47 ms
+size=8 run=3: start=21.47 ms, ready=14.261042 ms, stop=16.37 ms, complete=16.46 ms
+size=8 run=4: start=20.07 ms, ready=12.0115 ms, stop=16.39 ms, complete=16.54 ms
+size=8 run=5: start=18.81 ms, ready=11.183083 ms, stop=16.60 ms, complete=16.68 ms
+Raw samples: benchmarks/pool-lifecycle-2026-12-13.csv
+Run metadata: benchmarks/pool-lifecycle-2026-12-13.metadata.json

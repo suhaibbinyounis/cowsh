@@ -1,0 +1,18 @@
+COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running ../../tests/m1_thaw_e2e.rs (target/debug/build/cowsh-vmm/a7ced98191ab2ee2/out/m1_thaw_e2e-a7ced98191ab2ee2)
+
+running 2 tests
+test m1_parallel_worker_hook ... ok
+test m1_freeze_and_cow_thaw_end_to_end ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+
+COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/pool_e2e.rs (target/debug/build/cowsh-cli/f0e93800d3572ad9/out/pool_e2e-f0e93800d3572ad9)
+
+running 1 test
+test pool_end_to_end_isolation_reliability_and_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.17s

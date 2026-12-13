@@ -5,6 +5,12 @@
 **Core Language:** Rust (Host VMM + CLI + Guest `/init` agent)  
 **License:** Apache-2.0
 
+## Current implementation status
+
+This document contains the current execution model and some future design sketches. The current `0.1.2-dev` source supports one ARM64 vCPU, GICv3, two emulated PL011 UARTs, a `COWSHST4` snapshot, and an optional one-shot worker pool. It does not currently implement VirtIO devices, persistent root disks, APFS `clonefile` storage, multiple vCPUs, or networking. The VirtIO address range and disk/transport flows below are reserved or planned; they are not active guest devices. Current snapshot fields and compatibility checks are defined in `crates/cowsh-vmm/src/snapshot.rs`.
+
+`cowsh freeze` currently boots the bundled Linux guest to its waiting `/init` state and snapshots it. It does not yet provide a workflow for freezing arbitrary user-prepared runtimes such as Python, PostgreSQL, or compiler caches.
+
 ---
 
 ## 1. The Core Idea
@@ -18,18 +24,18 @@ Every Linux workflow on macOS today forces a bad trade-off between speed and iso
 
 **`cowsh` breaks this trade-off by stopping kernel boot completely on normal runs.**
 
-Instead of wrapping Apple's high-level `Virtualization.framework` (which hides guest memory inside an opaque XPC service and encrypts VM snapshots through the Secure Enclave), `cowsh` builds a lean ARM64 Virtual Machine Monitor directly on Apple's raw **`Hypervisor.framework`**.
+Instead of wrapping Apple's high-level `Virtualization.framework`, `cowsh` builds an ARM64 Virtual Machine Monitor directly on Apple's **`Hypervisor.framework`**.
 
 Because the `cowsh` process directly owns the guest's physical memory buffer:
 
-1. **Boot once (`cowsh freeze`):** Boot an upstream ARM64 Linux kernel and userspace once until it reaches a clean, ready state (or after loading heavy runtimes into RAM). Freeze the entire machine (guest RAM, vCPU registers, SIMD/FP state, virtual timer, and GICv3 interrupt controller) to disk.
-2. **Thaw by Copy-on-Write (`cowsh`):** On every subsequent run, never boot Linux. Map the frozen RAM file with `mmap(..., MAP_PRIVATE)`, clone any backing disk instantaneously with APFS `clonefile(2)`, restore CPU and GICv3 state, adjust timers, inject fresh entropy plus the command payload, and call `hv_vcpu_run`.
+1. **Boot once (`cowsh freeze`):** Boot the bundled ARM64 Linux guest to its clean waiting state. Freeze guest RAM, the supported vCPU and SIMD/FP registers, virtual timer state, GICv3 state, and the two PL011 device states.
+2. **Thaw by Copy-on-Write (`cowsh`):** Map the frozen RAM file with `mmap(..., MAP_PRIVATE)`, restore the captured CPU and GICv3 state, rebase the virtual timer, inject fresh entropy and the command payload, and call `hv_vcpu_run`.
 3. **Vanish cleanly:** Untouched memory pages remain shared in the macOS page cache across parallel `cowsh` instances. Only 16 KB host pages that the guest actually modifies allocate private RAM. When the command exits, the process dies and every dirty page disappears.
 
 ### Why This Is Better Than Existing Tools
 
 - **Dedicated Linux kernel per command** with zero background daemon and zero idle RAM.
-- **Live memory caching:** Unlike Docker (which only caches filesystem layers), `cowsh` snapshots initialized RAM. A snapshot frozen after importing PyTorch, starting SQLite/Postgres, or warming a compiler wakes up hot in milliseconds.
+- **Live memory caching:** `cowsh` snapshots guest RAM. The current `freeze` workflow captures the waiting guest `/init`; freezing arbitrary preloaded application runtimes is future work.
 - **Native Unix composition:** Works like a normal shell (`cowsh`, `cowsh -c "..."`, stdin/stdout pipes, real exit codes) rather than a VM manager you SSH into.
 - **Zero Apple Developer Account needed to build from source:** By using `com.apple.security.hypervisor` and avoiding Apple's restricted `com.apple.vm.networking` entitlement, any developer can compile and ad-hoc sign `cowsh` locally with zero paid certificates.
 
@@ -41,8 +47,8 @@ Because the `cowsh` process directly owns the guest's physical memory buffer:
 
 `cowsh` operates in two distinct lifecycle paths:
 
-1. **Freeze Path (`cowsh freeze [name]`):** Cold-boots a real ARM64 Linux kernel once, waits for the guest `/init` process to finish setup and signal readiness on the control channel, pauses execution cleanly, and writes a portable snapshot bundle (`base.mem`, `base.state`, optional `base.ext4`, and `manifest.json`).
-2. **Thaw Path (`cowsh [flags] [-c cmd]`):** Skips kernel decompression, device probing, and init scripts entirely. Maps the frozen RAM copy-on-write, restores CPU and GIC state, patches wall-clock time and entropy, hands the command to the already-waiting guest `/init`, streams I/O, returns the exact exit code, and exits.
+1. **Freeze Path (`cowsh freeze [name]`):** Cold-boots the bundled ARM64 Linux kernel, waits for `/init` to prepare its control channel, pauses execution, and writes `base.mem`, `base.state`, and `manifest.json`.
+2. **Thaw Path (`cowsh [flags] [-c cmd]`):** Maps frozen RAM copy-on-write, restores the supported CPU and GIC state, rebases the virtual timer, injects fresh entropy, wall time, and the command payload, then runs the already-waiting guest `/init` and returns its exit code.
 
 ### 2.2 Guest Physical Address (IPA) Memory Map
 
@@ -54,7 +60,7 @@ Apple Silicon manages host virtual memory in **16 KB pages**. Every guest memory
 | `0x080A_0000` | Queried via `hv_gic_get_redistributor_region_size` (typ. 128 KB / vCPU) | **GICv3 Redistributor (GICR)** | Managed natively by Apple `Hypervisor.framework` |
 | `0x0900_0000` | 16 KB (active registers in first 4 KB) | **PL011 UART 0 (`ttyAMA0`)** | Interactive shell / command stdout, stderr, stdin. SPI 1 (INTID 33) |
 | `0x0901_0000` | 16 KB (active registers in first 4 KB) | **PL011 UART 1 (`ttyAMA1`)** | Dedicated guest-to-host control channel for Milestone 001 (freeze signal, wake packet, entropy seed, exit code). SPI 2 (INTID 34) |
-| `0x0A00_0000` | 8 x 16 KB slots (`0x0A00_0000` to `0x0A01_FFFF`) | **VirtIO-MMIO Transport Slots** | Milestone 002+: `virtio-vsock`, `virtio-blk`, `virtio-rng`, `virtio-net`. SPIs 16 to 23 (INTIDs 48 to 55) |
+| `0x0A00_0000` | 8 x 16 KB reserved slots (`0x0A00_0000` to `0x0A01_FFFF`) | **Reserved for future VirtIO-MMIO devices** | Not currently exposed in the FDT or emulated |
 | `0x4000_0000` | Configurable (default 128 MB = `0x0800_0000`) | **Guest RAM** | Mapped via `hv_vm_map` with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 
 #### Layout Inside Guest RAM (`0x4000_0000` to `0x4800_0000` for 128 MB default)
@@ -110,7 +116,7 @@ A classic pitfall when building a custom VMM is trying to execute an ARM64 `HVC`
    - Call `hv_vcpu_run(vcpu)`.
    - Inspect `exit_info.reason`:
      - `HV_EXIT_REASON_EXCEPTION`: Decode ESR_EL2 Exception Class (`EC = (syndrome >> 26) & 0x3F`):
-       - `EC == 0x24` (Data Abort from lower EL / MMIO): Read `physical_address`, decode ISS (write vs read, access size 1/2/4/8 bytes, target register `SRT`), dispatch to PL011-0, PL011-1, or VirtIO-MMIO handler, advance `PC += 4`.
+       - `EC == 0x24` (Data Abort from lower EL / MMIO): Read `physical_address`, decode ISS (write vs read, access size 1/2/4/8 bytes, target register `SRT`), dispatch to PL011-0 or PL011-1, advance `PC += 4`. VirtIO handling is planned and is not implemented.
        - `EC == 0x16` (HVC64): Handle PSCI calls (`PSCI_VERSION = 0x84000000`, `SYSTEM_OFF = 0x84000008`, `SYSTEM_RESET = 0x84000009`, `PSCI_FEATURES = 0x8400000A`). Note: ARM hardware already advances `PC` on `HVC`.
        - `EC == 0x01` (WFI / WFE trapped): Wait on host stdin/event condvar until an interrupt is ready, then resume.
      - `HV_EXIT_REASON_VTIMER_ACTIVATED`: Inject virtual timer PPI into GIC and unmask when serviced.
@@ -119,15 +125,15 @@ A classic pitfall when building a custom VMM is trying to execute an ARM64 `HVC`
    - When PL011-1 receives `COWSHFRZ`:
      - Write raw guest RAM (`128 MB`) to `~/.cowsh/snapshots/<name>/base.mem`.
      - Query `hv_gic_state_create()` -> `hv_gic_state_get_size()` -> `hv_gic_state_get_data()` to capture complete GICv3 distributor/redistributor state, plus GIC ICC CPU system registers (`hv_gic_get_icc_reg`).
-     - Capture all general registers (`X0`..`X30`, `PC`, `CPSR`), all `hv_sys_reg_t` registers, all 32 SIMD/FP registers (`Q0`..`Q31`, `FPCR`, `FPSR`), `hv_vcpu_get_vtimer_offset`, and current host monotonic counter (`mach_absolute_time`).
-     - Capture device state (PL011 control/mask/baud registers, VirtIO device descriptors if active).
+     - Capture all general registers (`X0`..`X30`, `PC`, `CPSR`), supported mutable system registers, all 32 SIMD/FP registers (`Q0`..`Q31`, `FPCR`, `FPSR`), virtual timer offset/mask, and current host monotonic counter.
+     - Capture GIC state, saved writable EL1 ICC registers, optional mailbox IPA, and PL011 control/mask/baud registers. There are no VirtIO device descriptors in the current format.
      - Write `base.state` (versioned binary blob with magic header + CRC32 checksum) and `manifest.json` atomically via temp file + `rename(2)`.
 
 ### 2.5 Exact Copy-on-Write Thaw Sequence (`cowsh`)
 
 1. Open `~/.cowsh/snapshots/<name>/base.mem` read-only (`O_RDONLY`).
 2. Call `mmap(NULL, mem_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0)`.
-3. If the snapshot includes a persistent root disk (`base.ext4`), clone it to a temp path in milliseconds using macOS `clonefile(base_path, run_disk_path, 0)`.
+3. Persistent root disks and APFS `clonefile` are not currently supported.
 4. Initialize `hv_vm_create` -> `hv_gic_create` -> `hv_vcpu_create` -> `hv_vm_map(mmap_ptr, 0x4000_0000, ...)`.
 5. Restore GIC state (`hv_gic_set_state`), GIC ICC CPU system registers (`hv_gic_set_icc_reg`), and all vCPU registers, system registers, and SIMD/FP registers from `base.state`.
 6. **Fix Virtual Timer Drift:**
@@ -136,10 +142,10 @@ A classic pitfall when building a custom VMM is trying to execute an ARM64 `HVC`
 7. **Inject Fresh Entropy, Wall-Clock Time, and Command Payload:**
    - Generate 64 cryptographic bytes on macOS via `getentropy(2)`.
    - Read current UTC `CLOCK_REALTIME` from macOS.
-   - Pack `WakePacket` into PL011-1 RX FIFO and assert SPI 2 via `hv_gic_set_spi(34, true)`.
+   - Pack `WakePacket` into PL011-1 RX FIFO and synchronize its interrupt line with the GIC before guest execution.
 8. Put host terminal into raw mode (if interactive TTY, saving original `termios` with an RAII Drop guard + panic hook).
 9. Start host stdin reader thread and enter `hv_vcpu_run`.
-10. On guest `ExitPacket` + PSCI `SYSTEM_OFF`, restore host `termios`, unlink temporary `clonefile` disk, and exit with the exact guest exit code.
+10. On guest `ExitPacket` + PSCI `SYSTEM_OFF`, restore host `termios` and exit with the exact guest exit code.
 
 ---
 
@@ -156,46 +162,15 @@ All runtime artifacts live under `$COWSH_HOME` (default `~/.cowsh/`).
 │       ├── initramfs.cpio.gz     # BusyBox + cowsh-init
 │       └── SHA256SUMS            # Verified on download
 ├── snapshots/
-│   └── default/                  # Named snapshots (default, python, rust, postgres, etc.)
-│       ├── manifest.json         # Format version, kernel hash, RAM size, created_at, arch
-│       ├── base.mem              # Raw 128 MB+ guest RAM (mapped MAP_PRIVATE on thaw)
-│       ├── base.state            # Binary vCPU regs + sysregs + SIMD + vTimer + GICv3 state
-│       └── base.ext4             # Optional persistent disk (cloned via APFS clonefile)
-└── tmp/                          # Ephemeral APFS clones per active PID (auto-cleaned)
-    └── run-<pid>.ext4
+│   └── default/
+│       ├── manifest.json         # Version, compatibility, hashes, RAM size, kernel/initrd identity
+│       ├── base.mem              # Guest RAM (mapped MAP_PRIVATE on thaw)
+│       └── base.state            # COWSHST4 vCPU, vTimer, GIC, mailbox, and PL011 state
+└── run/                          # Coordinator socket, PID, and lock files when pool mode is active
 ```
 
-### `base.state` Binary Schema (Version 1)
+### Current `base.state` Format
 
-```text
-Header:
-  magic:            [u8; 8]   = b"COWSHST1"
-  version:          u32       = 1
-  ram_size:         u64       = 0x0800_0000
-  host_freeze_tick: u64       = mach_absolute_time at freeze
-  vtimer_offset:    u64       = hv_vcpu_get_vtimer_offset()
-  vtimer_masked:    u8        = 0 or 1
-  vcpu_count:       u32       = 1
+The active format is version 4 (`COWSHST4`), not the historical version-1 sketch formerly shown here. It encodes one vCPU's 33 general registers, 32 SIMD/FP registers, FPCR/FPSR, supported mutable system registers, supported EL1 ICC registers, GIC state bytes, both PL011 states, an optional mailbox IPA, guest RAM size, timer offset/mask, and a CRC32. The manifest records format/device/GIC compatibility and SHA-256 hashes for memory and state files. The authoritative encoder/decoder and manifest definitions live in `crates/cowsh-vmm/src/snapshot.rs`.
 
-VcpuState (repeated vcpu_count times):
-  gp_regs:          [u64; 33] = X0..X30, PC, CPSR
-  simd_regs:        [u128; 32]= Q0..Q31
-  fpcr:             u64
-  fpsr:             u64
-  sys_reg_count:    u32
-  sys_regs:         [(u32, u64); sys_reg_count]  # (hv_sys_reg_t ID, value)
-  icc_reg_count:    u32
-  icc_regs:         [(u32, u64); icc_reg_count]  # (hv_gic_icc_reg_t ID, value)
-
-GicState:
-  gic_len:          u32
-  gic_blob:         [u8; gic_len]                # Raw bytes from hv_gic_state_get_data
-
-DeviceState:
-  pl011_0:          Pl011Regs
-  pl011_1:          Pl011Regs
-  virtio_count:     u32
-
-Footer:
-  crc32:            u32                          # IEEE CRC-32 checksum over preceding bytes
-```
+The format has no VirtIO device records or root disk. The current implementation rejects older `COWSHST1` through `COWSHST3` state files and requires a new freeze.

@@ -282,6 +282,97 @@ fn assert_signal_shutdown(env: &PoolTestEnv, signal: libc::c_int, label: &str) {
     );
 }
 
+fn assert_warming_shutdown(env: &PoolTestEnv) {
+    let mut starter = env
+        .base_cmd()
+        .env("COWSH_TEST_POOL_WARM_DELAY_MS", "5000")
+        .args(["pool", "start", "--size", "2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn delayed pool startup");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let warming_status = loop {
+        let status = env.status_json();
+        if status["warming"].as_u64().unwrap_or(0) >= 2 {
+            break Some(status);
+        }
+        if starter.try_wait().expect("check pool startup").is_some() {
+            break None;
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let Some(status) = warming_status else {
+        let _ = starter.kill();
+        let output = starter
+            .wait_with_output()
+            .expect("reap delayed pool startup");
+        panic!(
+            "pool did not expose two warming workers: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let coordinator_pid = status["pid"].as_u64().expect("coordinator pid") as libc::pid_t;
+    let warming_pids = pids_from_status(&status, "warming_pids");
+    assert_eq!(
+        warming_pids.len(),
+        2,
+        "warming worker PIDs missing: {status}"
+    );
+    assert_eq!(unsafe { libc::kill(coordinator_pid, libc::SIGTERM) }, 0);
+    let start_output = starter
+        .wait_with_output()
+        .expect("reap interrupted pool startup");
+    assert!(
+        !start_output.status.success(),
+        "pool startup must report coordinator shutdown"
+    );
+    for pid in warming_pids {
+        wait_pid_gone(pid);
+    }
+    wait_pid_gone(coordinator_pid);
+    assert!(!env.home.join("run/pool-default.sock").exists());
+    assert!(!env.home.join("run/pool-default.pid").exists());
+}
+
+fn assert_shutdown_during_client_cancellation(env: &PoolTestEnv) {
+    env.run_ok(&["pool", "start", "--size", "2"]);
+    env.wait_idle(2);
+    let (mut canceling_client, canceling_stdout, canceling_output) =
+        spawn_until_marker(env, "CLIENT_CANCELS_DURING_STOP");
+    let (executing_client, executing_stdout, executing_output) =
+        spawn_until_marker(env, "GUEST_EXECUTES_DURING_CANCEL_STOP");
+    let worker_pids = env.wait_busy_pids(2);
+    let status = env.status_json();
+    let coordinator_pid = status["pid"].as_u64().expect("coordinator pid") as libc::pid_t;
+
+    // Closing one client starts guest cancellation while the other worker is still executing.
+    canceling_client
+        .kill()
+        .expect("kill canceling guest client");
+    drop(canceling_stdout);
+    assert_eq!(unsafe { libc::kill(coordinator_pid, libc::SIGTERM) }, 0);
+
+    let canceling_status = canceling_client.wait().expect("reap canceled client");
+    let (executing_status, executing_output) =
+        collect_guest_output(executing_client, executing_stdout, executing_output);
+    assert!(!canceling_status.success());
+    assert_eq!(canceling_output, "CLIENT_CANCELS_DURING_STOP\n");
+    assert!(!executing_status.success());
+    assert_eq!(executing_output, "GUEST_EXECUTES_DURING_CANCEL_STOP\n");
+    for pid in worker_pids {
+        wait_pid_gone(pid);
+    }
+    wait_pid_gone(coordinator_pid);
+    assert!(!env.home.join("run/pool-default.sock").exists());
+    assert!(!env.home.join("run/pool-default.pid").exists());
+}
+
 impl Drop for PoolTestEnv {
     fn drop(&mut self) {
         let _ = self
@@ -490,6 +581,24 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     let batch_text = String::from_utf8_lossy(&batch_out.stdout);
     assert!(batch_text.contains("BATCH_ONE"), "{batch_text}");
     assert!(batch_text.contains("BATCH_TWO"), "{batch_text}");
+
+    // A write in one task's private restored RAM must not appear in the next dispatch.
+    let first_private_write = env.run_ok(&[
+        "pool",
+        "exec",
+        "--no-fallback",
+        "-c",
+        "echo PRIVATE_TASK_STATE > /tmp/cowsh-pool-isolation; cat /tmp/cowsh-pool-isolation",
+    ]);
+    assert_eq!(first_private_write.trim(), "PRIVATE_TASK_STATE");
+    let next_private_task = env.run_ok(&[
+        "pool",
+        "exec",
+        "--no-fallback",
+        "-c",
+        "if [ -e /tmp/cowsh-pool-isolation ]; then echo STATE_LEAKED; exit 1; else echo FRESH_STATE; fi",
+    ]);
+    assert_eq!(next_private_task.trim(), "FRESH_STATE");
 
     // Overflow `--batch` beyond pool capacity (4 lines on 2-worker pool) with default fallback,
     // verifying single-use VM isolation and exact exit code propagation.
@@ -825,10 +934,27 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
         let coordinator_pid = status["pid"].as_u64().expect("coordinator pid") as libc::pid_t;
         let coordinator_fd_baseline = open_fd_count(coordinator_pid);
         let mut worker_pids = pids_from_status(&status, "ready_pids");
+        let mut worker_fd_baseline = None;
 
         for request in 0..4 {
-            let result = env.run_ok(&["pool", "exec", "--no-fallback", "-c", "true"]);
-            assert!(result.is_empty(), "unexpected output: {result}");
+            let marker = format!("FD_CHECK_{cycle}_{request}");
+            let command = format!("echo {marker}; sleep 0.05; echo DONE");
+            let (client, stdout, output) =
+                spawn_guest_command_until_marker(&env, &marker, &command);
+            let worker_pid = env.wait_busy_pid();
+            worker_pids.push(worker_pid);
+            let fd_count = open_fd_count(worker_pid);
+            if let Some(baseline) = worker_fd_baseline {
+                assert_eq!(
+                    fd_count, baseline,
+                    "worker fd count changed in cycle {cycle}, request {request}"
+                );
+            } else {
+                worker_fd_baseline = Some(fd_count);
+            }
+            let (guest_status, output) = collect_guest_output(client, stdout, output);
+            assert!(guest_status.success());
+            assert_eq!(output, format!("{marker}\nDONE\n"));
             env.wait_idle(2);
             let status = env.status_json();
             worker_pids.extend(pids_from_status(&status, "ready_pids"));
@@ -855,6 +981,14 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
             "test process fd count grew after cycle {cycle}"
         );
     }
+
+    // Force the coordinator to own live warming workers when graceful shutdown begins.
+    if std::env::var_os("COWSH_TEST_SKIP_FAULT_INJECTION").is_none() {
+        assert_warming_shutdown(&env);
+    }
+
+    // Shutdown while one worker is canceling a disconnected client and its peer is executing.
+    assert_shutdown_during_client_cancellation(&env);
 
     // The normal release binary follows the same handled-signal cleanup path with two active VMs.
     assert_signal_shutdown(&env, libc::SIGTERM, "SIGTERM");

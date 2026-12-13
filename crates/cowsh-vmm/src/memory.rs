@@ -39,8 +39,12 @@ impl GuestMemory {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let nn = NonNull::new(ptr.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        let Some(nn) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, size);
+            }
+            return Err(io::Error::other("mmap returned null pointer"));
+        };
         Ok(Self {
             ptr: nn,
             size,
@@ -98,8 +102,12 @@ impl GuestMemory {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let nn = NonNull::new(ptr.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        let Some(nn) = NonNull::new(ptr.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(ptr, size);
+            }
+            return Err(io::Error::other("mmap returned null pointer"));
+        };
         Ok(Self {
             ptr: nn,
             size,

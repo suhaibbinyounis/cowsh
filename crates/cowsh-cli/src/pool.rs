@@ -418,7 +418,7 @@ unsafe fn extract_scm_rights(msg: &libc::msghdr, out: &mut Vec<OwnedFd>) -> io::
                         );
                         if fd >= 0 {
                             let owned = OwnedFd::from_raw_fd(fd);
-                            let _ = set_cloexec(owned.as_raw_fd());
+                            set_cloexec(owned.as_raw_fd())?;
                             if out.len() >= MAX_SCM_FDS {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -828,6 +828,8 @@ impl Coordinator {
                 Err(_) => {
                     failures += 1;
                     worker.supervisor.take();
+                    let _ = worker.child.kill();
+                    let _ = worker.child.wait();
                     false
                 }
                 Ok(None) => true,
@@ -1054,6 +1056,7 @@ impl Coordinator {
                     "ready_pids": self.ready.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
                     "busy_pids": self.busy.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
                     "warming": self.warming.len(),
+                    "warming_pids": self.warming.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
                     "busy": self.busy.len(),
                     "first_ready_ms": self.first_ready_ms,
                     "full_ready_ms": self.full_ready_ms,
@@ -1429,6 +1432,13 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         return Err(io::Error::other(
             "injected test snapshot preparation failure",
         ));
+    }
+
+    #[cfg(debug_assertions)]
+    if let Ok(delay_ms) = std::env::var("COWSH_TEST_POOL_WARM_DELAY_MS")
+        && let Ok(delay_ms) = delay_ms.parse::<u64>()
+    {
+        std::thread::sleep(Duration::from_millis(delay_ms.min(10_000)));
     }
 
     let store = Store::open()?;

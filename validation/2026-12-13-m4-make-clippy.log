@@ -1,0 +1,4 @@
+cargo clippy --workspace --all-targets -- -D warnings
+    Checking cowsh-vmm v0.1.2-dev (/Users/sby/Projects/cowsh/crates/cowsh-vmm)
+    Checking cowsh-cli v0.1.2-dev (/Users/sby/Projects/cowsh/crates/cowsh-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.72s

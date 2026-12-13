@@ -1,0 +1,31 @@
+{
+  "generated_at_utc": "2026-12-13T18:23:45+00:00",
+  "cowsh_version": "cowsh 0.1.2-dev",
+  "host": {
+    "machine_model": "Apple M4",
+    "os_version": "27.2.1",
+    "os_build": "26B131",
+    "kernel_version": "27.2.0"
+  },
+  "guest": {
+    "kernel_version": "7.3.8-0-virt",
+    "ram_bytes": 134217728
+  },
+  "pool_sizes": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "repetitions_per_size": 5,
+  "sample_count": 20,
+  "measurements": [
+    "CLI startup wall time",
+    "coordinator first/full readiness time",
+    "pool stop command wall time",
+    "process/socket/PID cleanup completion time",
+    "coordinator and worker physical footprint"
+  ],
+  "snapshot_freeze_ms": 231.0,
+  "raw_samples": "pool-lifecycle-2026-12-13.csv"
+}

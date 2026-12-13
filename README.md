@@ -4,7 +4,7 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot. On Apple M4, the latest main-branch run measured **7.7 ms daemonless thaw**, or **2.2 ms** through the direct pool socket and **4.6 ms** through the pool CLI.
+Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot. On Apple M4, the latest main-branch run measured **7.7 ms daemonless thaw**, or **2.3 ms** through the direct pool socket and **4.9 ms** through the pool CLI.
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
@@ -152,7 +152,7 @@ cowsh --trace-startup -c "true"
 ## Benchmarks
 
 <!-- BENCHMARKS:START -->
-> **Latest Benchmark Callout** (`cowsh v0.1.2-dev`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
+> **Latest Serial Benchmark Dataset** (`cowsh v0.1.2-dev`, source commit `677d646`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
 > - **Pooled direct socket (`cowsh pool` worker):** **2.3 ms** median / **3.0 ms** p95 / **3.3 ms** p99 (**41.8x** faster than cold boot, `n=100`, `100/100` pool hits)
 > - **Pooled CLI (`cowsh -s default -c true` with active pool):** **4.9 ms** median / **5.9 ms** p95 / **6.2 ms** p99 (**19.5x** faster than cold boot, `n=100`)
 > - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **7.7 ms** median / **9.2 ms** p95 / **9.8 ms** p99 (**12.5x** faster than cold boot, `n=100`)
@@ -161,11 +161,13 @@ cowsh --trace-startup -c "true"
 > - Raw samples: [`interleaved-2026-12-13.csv`](benchmarks/interleaved-2026-12-13.csv) (cold, thaw, pool CLI, direct pool); run metadata: [`interleaved-2026-12-13.metadata.json`](benchmarks/interleaved-2026-12-13.metadata.json)
 <!-- BENCHMARKS:END -->
 
-The cold and thaw figures measure full CLI wall-clock time for identical `-c true` commands after the base images are present. Each cold/thaw pair runs adjacent samples and alternates which mode runs first; pool CLI and direct socket samples follow with an active pool. The CSV records phase, iteration, order, mode, duration in milliseconds, and whether a pool worker handled each pooled sample. Its JSON sidecar records the host model, OS version and build, host and guest kernel versions, guest RAM, pool size, and sample counts. These measurements describe this run and do not attribute performance changes to a particular commit.
+The cold and thaw figures measure full CLI wall-clock time for identical `-c true` commands after the base images are present. Each cold/thaw pair runs adjacent samples and alternates which mode runs first; pool CLI and direct socket samples follow with an active pool. The CSV records phase, iteration, order, mode, duration in milliseconds, and whether a pool worker handled each pooled sample. Its JSON sidecar records the host model, OS version and build, host and guest kernel versions, guest RAM, pool size, and sample counts. p95/p99 and pool-path p50/p95 use nearest rank: after sorting, p is the sample at 1-based index `ceil(p × n / 100)`. The serial benchmark's even-sized median and the matrix's combined p50 average the two middle samples. These measurements describe this run and do not attribute performance changes to a particular commit.
 
 The **211 ms freeze measurement** is the time reported by `cowsh freeze` for cold guest boot, snapshot capture, and snapshot persistence, including its integrity work, once the kernel and initramfs have been resolved and read. It excludes base-bundle download and image-file loading, which occur before the freeze timer. The older 380–400 ms estimate did not include retained samples or enough run details for a like-for-like comparison; the 211 ms value is the measured result for this run, not evidence of a code-driven speedup.
 
 For a separate concurrent-load experiment, run `cowsh bench --pool-matrix -n 60`. It reports worker memory footprint, pool hits and fallbacks, per-path latency, readiness and replenishment, and worker failures. These results use a different workload from the serial latency callout above.
+
+The [M4 resource baseline](benchmarks/resource-baseline-2026-12-13.md) includes repeated pool startup/shutdown, memory by pool size, concurrency throughput, replenishment latency, raw samples, and the reproduction command. It is a dated measurement, not a performance guarantee. The next release gates are tracked in [docs/release-0.1.2.md](docs/release-0.1.2.md).
 
 Record a new full benchmark sample file with:
 
@@ -181,7 +183,7 @@ At a high level, `cowsh freeze` boots ARM64 Linux to a clean pause point and sav
 
 The optional pool keeps a coordinator and pre-warmed worker processes alive between commands. Each worker handles one command, exits, and is replaced. The coordinator owns the Unix socket and can stop, reload, and replenish workers.
 
-See [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, register state, timer restoration, entropy injection, and snapshot schema. See [docs/pool-protocol.md](docs/pool-protocol.md) for the pool socket protocol (`CWPL` v3).
+See [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, register state, timer restoration, entropy injection, and snapshot schema. See [docs/resource-lifecycle.md](docs/resource-lifecycle.md) for the ownership audit and fresh-dispatch invariant, and [docs/pool-protocol.md](docs/pool-protocol.md) for the pool socket protocol (`CWPL` v3).
 
 ## Roadmap
 
@@ -209,7 +211,7 @@ See [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, 
 ## Testing and CI boundaries
 
 - **Unit CI:** Runs formatting, clippy, guest `/init` cross-build, and workspace unit tests on `macos-15`.
-- **Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and guest artifacts. Covers direct snapshot lifecycle and pool startup/recovery fault injection, `SCM_RIGHTS` I/O, batch execution, worker crashes, CPU/sleep/output cancellation, concurrent cancellation, near-exit cancellation, reload, shutdown, and stale-socket recovery. It also checks descriptor counts and repeated start/stop cleanup, and sends SIGTERM and SIGINT while two workers are active.
+- **Apple Silicon E2E (`make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and guest artifacts. Covers direct snapshot lifecycle and pool startup/recovery fault injection, `SCM_RIGHTS` I/O, batch execution, worker crashes, CPU/sleep/output cancellation, concurrent cancellation, near-exit cancellation, reload, and stale-socket recovery. Shutdown checks cover idle, warming, executing, and cancellation states; they also verify descriptor counts, worker/coordinator exit, and socket/PID cleanup.
 - **Release pool smoke (`make test-release-pool`):** Builds and signs `target/release/cowsh`, then runs the pool lifecycle E2E against that binary with debug fault injection disabled. This checks normal release startup, execution, signal handling, and shutdown paths.
 - **Hosted-runner boundary:** Virtualized GitHub runners may report `kern.hv_support=0`; CI reports that hardware limitation separately instead of treating a hosted CI pass as a Hypervisor E2E pass.
 

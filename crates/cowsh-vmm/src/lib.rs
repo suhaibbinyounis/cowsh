@@ -200,15 +200,16 @@ fn read_self_rusage() -> (i64, i64, f64) {
     )
 }
 
-/// One Hypervisor.framework VM. Drop order is intentional: vCPU and mapped memory are
-/// released before the process-global VM handle.
+/// One Hypervisor.framework VM. Drop order is intentional: destroy the vCPU, destroy the
+/// process-global VM (which removes its guest mappings), then unmap the host RAM backing.
 struct Machine {
     vcpu: Vcpu,
     gic: Gic,
     devices: DeviceBus,
-    memory: GuestMemory,
     mailbox_ipa: Option<u64>,
     _vm: Vm,
+    // The VM's mapping must be destroyed before `GuestMemory` unmaps its host pages.
+    memory: GuestMemory,
 }
 
 impl Machine {
@@ -237,7 +238,7 @@ impl Machine {
         {
             tr.vm_gic_create_ms = elapsed_ms(t);
         }
-        // Keep the guest RAM mapping alive until after the vCPU has been destroyed.
+        // The Machine field order keeps this host mapping alive until after `hv_vm_destroy`.
         let t_map = trace.as_ref().map(|_| Instant::now());
         unsafe {
             vm.map(
@@ -274,9 +275,9 @@ impl Machine {
             vcpu,
             gic,
             devices: DeviceBus::new(stdout),
-            memory,
             mailbox_ipa: None,
             _vm: vm,
+            memory,
         })
     }
 

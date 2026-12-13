@@ -1,0 +1,28 @@
+{
+  "generated_at_utc": "2026-12-13T18:17:00Z",
+  "cowsh_version": "0.1.2-dev",
+  "host": {
+    "machine_model": "Apple M4",
+    "os_version": "27.2.1",
+    "os_build": "26B131",
+    "kernel_version": "27.2.0"
+  },
+  "guest": {
+    "kernel_version": "7.3.8-0-virt",
+    "ram_bytes": 134217728,
+    "ram_mib": 128
+  },
+  "pool_sizes": [1, 2, 4, 8],
+  "concurrency_levels": [1, 2, 4, 8, 16],
+  "runs": 3,
+  "iterations_per_window": 60,
+  "concurrency_16_window_iterations": 64,
+  "total_request_samples": 3648,
+  "workload": "direct pool socket with fallback on BUSY; each request restores a fresh one-shot worker VM and runs `true`",
+  "percentile_convention": "nearest-rank ceil(p*n/100), 1-based; combined even-n p50 averages the two center samples",
+  "raw_samples": [
+    "pool-matrix-2026-12-13-run1.txt",
+    "pool-matrix-2026-12-13-run2.txt",
+    "pool-matrix-2026-12-13-run3.txt"
+  ]
+}

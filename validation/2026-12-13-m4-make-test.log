@@ -1,0 +1,101 @@
+cargo test --workspace
+ Downloading crates ...
+  Downloaded zmij v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded itoa v1.0.19
+  Downloaded unicode-ident v1.0.27
+  Downloaded serde_core v1.0.230
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_derive v1.0.230
+  Downloaded serde v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded serde_json v1.0.157
+  Downloaded syn v3.0.10
+  Downloaded libc v0.2.191
+   Compiling cowsh-vmm v0.1.2-dev (/Users/sby/Projects/cowsh/crates/cowsh-vmm)
+   Compiling cowsh-cli v0.1.2-dev (/Users/sby/Projects/cowsh/crates/cowsh-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.29s
+     Running unittests src/main.rs (target/debug/build/cowsh-cli/d137e4af259f1198/out/cowsh-d137e4af259f1198)
+
+running 7 tests
+test fetch::tests::accepts_clean_tar_listing_and_rejects_traversal ... ok
+test args::tests::parses_freeze_force_verify_and_bench_iters ... ok
+test pool::tests::exec_request_roundtrips ... ok
+test fetch::tests::parses_valid_sha256sums ... ok
+test pool::tests::scm_rights_passes_multiple_fds_and_preserves_data ... ok
+test pool::tests::pending_client_handles_partial_writes_and_disconnects ... ok
+test pool::tests::poll_reports_half_close_as_readable_and_full_close_as_hangup ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/pool_e2e.rs (target/debug/build/cowsh-cli/f0e93800d3572ad9/out/pool_e2e-f0e93800d3572ad9)
+
+running 1 test
+test pool_end_to_end_isolation_reliability_and_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.57s
+
+     Running unittests src/lib.rs (target/debug/build/cowsh-fdt/19f31b93910cabf0/out/cowsh_fdt-19f31b93910cabf0)
+
+running 2 tests
+test tests::fdt_header_is_valid ... ok
+test machine::tests::builds_machine_fdt ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/cowsh-hv/a7570f5bd96dd63e/out/cowsh_hv-a7570f5bd96dd63e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/cowsh-vmm/1709cf59a17aaac6/out/cowsh_vmm-1709cf59a17aaac6)
+
+running 12 tests
+test exit::tests::decodes_valid_mmio_syndrome ... ok
+test exit::tests::rejects_mmio_without_isv ... ok
+test protocol::tests::exit_packet_roundtrip ... ok
+test devices::control::tests::parses_optional_mailbox_ipa_before_freeze ... ok
+test sha256::tests::matches_nist_sha256_vectors ... ok
+test protocol::tests::wake_packet_roundtrip ... ok
+test devices::control::tests::detects_freeze_and_exit_packets ... ok
+test sha256::tests::streams_file_digest_accurately ... ok
+test snapshot::tests::sparse_write_preserves_logical_size_and_content ... ok
+test snapshot::tests::rejects_symlinks_in_snapshot_dir_and_files ... ok
+test snapshot::tests::transactional_write_verify_and_compat_checks ... ok
+test snapshot::tests::concurrent_replace_and_readers_have_no_gap_or_cow_leak ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+     Running ../../tests/m1_thaw_e2e.rs (target/debug/build/cowsh-vmm/a7ced98191ab2ee2/out/m1_thaw_e2e-a7ced98191ab2ee2)
+
+running 2 tests
+test m1_parallel_worker_hook ... ok
+test m1_freeze_and_cow_thaw_end_to_end ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+
+     Running ../../tests/m1_vcpu_smoke.rs (target/debug/build/cowsh-vmm/31664f0e5f59a447/out/m1_vcpu_smoke-31664f0e5f59a447)
+
+running 1 test
+test m1_vcpu_executes_mov_and_hvc ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests cowsh_fdt
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cowsh_hv
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cowsh_vmm
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
