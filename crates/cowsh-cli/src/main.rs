@@ -814,14 +814,12 @@ fn bench(
             pool::start_daemon(&store, "default", pool_size)?;
             _pool_guard.active = true;
         }
-        benchmark_pool_size =
-            pool::query_status(&store, "default")?.map(|status| status.target_size);
+        let initial_status = pool::query_status_light(&store, "default")?;
+        benchmark_pool_size = initial_status.as_ref().map(|status| status.target_size);
 
         let mut pool_cli_ms = Vec::with_capacity(iterations);
+        let mut prev_hits = initial_status.map(|status| status.hits).unwrap_or(0);
         for iteration in 1..=iterations {
-            let hits_before = pool::query_status(&store, "default")?
-                .map(|status| status.hits)
-                .unwrap_or(0);
             let start = Instant::now();
             let status = Command::new(&executable)
                 .args(["-s", "default", "-c", "true"])
@@ -836,14 +834,15 @@ fn bench(
             }
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
             pool_cli_ms.push(duration_ms);
-            let hits_after = pool::query_status(&store, "default")?
-                .map(|status| status.hits)
-                .unwrap_or(hits_before);
             if let Some(writer) = raw_writer.as_mut() {
+                let hits_after = pool::query_status_light(&store, "default")?
+                    .map(|status| status.hits)
+                    .unwrap_or(prev_hits);
+                let pool_hit = hits_after > prev_hits;
+                prev_hits = hits_after;
                 writeln!(
                     writer,
-                    "pool,{iteration},1,pool_cli,{duration_ms:.6},{}",
-                    hits_after > hits_before
+                    "pool,{iteration},1,pool_cli,{duration_ms:.6},{pool_hit}"
                 )?;
                 writer.flush()?;
             }
@@ -920,15 +919,23 @@ fn bench(
 }
 
 fn wait_for_pool_idle(store: &Store, snapshot: &str, target_size: usize) {
-    for _ in 0..80 {
-        if let Ok(Some(st)) = pool::query_status(store, snapshot)
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let mut backoff = Duration::from_micros(500);
+    let max_backoff = Duration::from_millis(2);
+    loop {
+        if let Ok(Some(st)) = pool::query_status_light(store, snapshot)
             && st.ready >= target_size
             && st.warming == 0
             && st.busy == 0
         {
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+        backoff = (backoff * 2).min(max_backoff);
     }
 }
 
@@ -1033,15 +1040,17 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
                     barrier.wait();
                     while counter.fetch_add(1, Ordering::Relaxed) < total_reqs {
                         let t0 = Instant::now();
-                        match client.exec_once()? {
+                        let elapsed_ms = match client.exec_once()? {
                             Some(code) => {
                                 if code != 0 {
                                     return Err(io::Error::other(format!(
                                         "pooled guest exited {code}"
                                     )));
                                 }
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                                 hits.fetch_add(1, Ordering::Relaxed);
-                                local_pool_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                local_pool_lat.push(elapsed_ms);
+                                elapsed_ms
                             }
                             None => {
                                 let status = Command::new(&exe)
@@ -1055,11 +1064,13 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
                                         "fallback guest failed with {status}"
                                     )));
                                 }
+                                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                                 fallbacks.fetch_add(1, Ordering::Relaxed);
-                                local_fallback_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                                local_fallback_lat.push(elapsed_ms);
+                                elapsed_ms
                             }
-                        }
-                        local_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        };
+                        local_lat.push(elapsed_ms);
                     }
                     all_latencies.lock().unwrap().extend_from_slice(&local_lat);
                     pool_latencies

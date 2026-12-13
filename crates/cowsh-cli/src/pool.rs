@@ -81,12 +81,9 @@ fn install_stop_signals() {
     }
 }
 
-fn set_cloexec(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+/// Sets `FD_CLOEXEC` directly on newly created/received descriptors (POSIX defines only `FD_CLOEXEC`).
+fn set_cloexec_new(fd: RawFd) -> io::Result<()> {
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -211,6 +208,48 @@ impl ExecRequest {
         Ok(out)
     }
 
+    /// Validates frame framing, sizes, and UTF-8 strings without heap allocations.
+    fn validate_payload(mut buf: &[u8]) -> io::Result<()> {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
+            if b.len() < n {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated pool exec request",
+                ));
+            }
+            let (head, tail) = b.split_at(n);
+            *b = tail;
+            Ok(head)
+        }
+        let _ = WakeMode::from_u8(take(&mut buf, 1)?[0])?;
+        let _rows = take(&mut buf, 2)?;
+        let _cols = take(&mut buf, 2)?;
+        let _enable_stdin = take(&mut buf, 1)?;
+        let _timeout_ms = take(&mut buf, 8)?;
+        let _trace_startup = take(&mut buf, 1)?;
+        let _trace_client_ticks = take(&mut buf, 8)?;
+        let _trace_coord_recv_ticks = take(&mut buf, 8)?;
+        let _trace_coord_dispatch_ticks = take(&mut buf, 8)?;
+        let cmd_len = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+        let cmd_bytes = take(&mut buf, cmd_len)?;
+        std::str::from_utf8(cmd_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 pool command"))?;
+        let env_count = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+        for _ in 0..env_count {
+            let len = u32::from_le_bytes(take(&mut buf, 4)?.try_into().unwrap()) as usize;
+            let bytes = take(&mut buf, len)?;
+            std::str::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 pool env"))?;
+        }
+        if !buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in pool exec request",
+            ));
+        }
+        Ok(())
+    }
+
     fn decode_payload(mut buf: &[u8]) -> io::Result<Self> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
             if b.len() < n {
@@ -279,7 +318,7 @@ fn encode_control_frame(op: u8) -> [u8; 6] {
     ]
 }
 
-fn encode_status_frame(reset_window: bool) -> [u8; 7] {
+fn encode_status_frame(reset_window: bool, include_memory: bool) -> [u8; 8] {
     [
         POOL_MAGIC[0],
         POOL_MAGIC[1],
@@ -288,6 +327,7 @@ fn encode_status_frame(reset_window: bool) -> [u8; 7] {
         PROTOCOL_VERSION,
         OP_STATUS,
         u8::from(reset_window),
+        u8::from(include_memory),
     ]
 }
 
@@ -327,6 +367,9 @@ fn send_frame_with_fds(sock: &UnixStream, payload: &[u8], fds: &[RawFd]) -> io::
             "invalid pool frame or fd count",
         ));
     }
+    if fds.is_empty() {
+        return send_frame(sock, payload);
+    }
     let len_hdr = (payload.len() as u32).to_le_bytes();
     let total_len = 4 + payload.len();
 
@@ -346,24 +389,22 @@ fn send_frame_with_fds(sock: &UnixStream, payload: &[u8], fds: &[RawFd]) -> io::
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = 2;
 
-    if !fds.is_empty() {
-        let data_len = std::mem::size_of_val(fds) as libc::c_uint;
-        let space = unsafe { libc::CMSG_SPACE(data_len) } as usize;
-        assert!(space <= cmsg_buf.0.len());
-        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-        msg.msg_controllen = space as libc::socklen_t;
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            assert!(!cmsg.is_null());
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
-            std::ptr::copy_nonoverlapping(
-                fds.as_ptr().cast::<u8>(),
-                libc::CMSG_DATA(cmsg),
-                data_len as usize,
-            );
-        }
+    let data_len = std::mem::size_of_val(fds) as libc::c_uint;
+    let space = unsafe { libc::CMSG_SPACE(data_len) } as usize;
+    assert!(space <= cmsg_buf.0.len());
+    msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+    msg.msg_controllen = space as libc::socklen_t;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        assert!(!cmsg.is_null());
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as libc::socklen_t;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            data_len as usize,
+        );
     }
 
     let sent = loop {
@@ -418,7 +459,7 @@ unsafe fn extract_scm_rights(msg: &libc::msghdr, out: &mut Vec<OwnedFd>) -> io::
                         );
                         if fd >= 0 {
                             let owned = OwnedFd::from_raw_fd(fd);
-                            set_cloexec(owned.as_raw_fd())?;
+                            set_cloexec_new(owned.as_raw_fd())?;
                             if out.len() >= MAX_SCM_FDS {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -437,10 +478,11 @@ unsafe fn extract_scm_rights(msg: &libc::msghdr, out: &mut Vec<OwnedFd>) -> io::
 }
 
 fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
-    let mut first = [0u8; 4096];
+    // Read strictly the 4-byte header inside recvmsg so any subsequent stream frame stays untouched.
+    let mut len_hdr = [0u8; 4];
     let mut iov = [libc::iovec {
-        iov_base: first.as_mut_ptr().cast(),
-        iov_len: first.len(),
+        iov_base: len_hdr.as_mut_ptr().cast(),
+        iov_len: len_hdr.len(),
     }];
     let mut cmsg_buf = CmsgStorage([0u8; 128]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -479,15 +521,11 @@ fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)>
         ));
     }
 
-    let mut hdr_and_head = Vec::with_capacity(n.max(4));
-    hdr_and_head.extend_from_slice(&first[..n]);
     let mut s = sock;
-    if hdr_and_head.len() < 4 {
-        let old = hdr_and_head.len();
-        hdr_and_head.resize(4, 0);
-        s.read_exact(&mut hdr_and_head[old..4])?;
+    if n < 4 {
+        s.read_exact(&mut len_hdr[n..4])?;
     }
-    let payload_len = u32::from_le_bytes(hdr_and_head[..4].try_into().unwrap()) as usize;
+    let payload_len = u32::from_le_bytes(len_hdr) as usize;
     if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -495,16 +533,64 @@ fn recv_frame_with_fds(sock: &UnixStream) -> io::Result<(Vec<u8>, Vec<OwnedFd>)>
         ));
     }
     let mut payload = vec![0u8; payload_len];
-    let have = (hdr_and_head.len() - 4).min(payload_len);
-    payload[..have].copy_from_slice(&hdr_and_head[4..4 + have]);
-    if have < payload_len {
-        s.read_exact(&mut payload[have..])?;
-    }
+    s.read_exact(&mut payload)?;
     Ok((payload, received_fds))
 }
 
 fn send_frame(sock: &UnixStream, payload: &[u8]) -> io::Result<()> {
-    send_frame_with_fds(sock, payload, &[])
+    if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid pool frame length",
+        ));
+    }
+    let len_hdr = (payload.len() as u32).to_le_bytes();
+    if payload.len() <= 508 {
+        let mut stack_buf = [0u8; 512];
+        stack_buf[..4].copy_from_slice(&len_hdr);
+        stack_buf[4..4 + payload.len()].copy_from_slice(payload);
+        let mut s = sock;
+        return s.write_all(&stack_buf[..4 + payload.len()]);
+    }
+
+    let total_len = 4 + payload.len();
+    let iov = [
+        libc::iovec {
+            iov_base: len_hdr.as_ptr() as *mut libc::c_void,
+            iov_len: 4,
+        },
+        libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        },
+    ];
+    let sent = loop {
+        let rc = unsafe { libc::writev(sock.as_raw_fd(), iov.as_ptr(), 2) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break rc as usize;
+    };
+    if sent == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "zero-byte writev on pool stream",
+        ));
+    }
+    if sent < total_len {
+        let mut s = sock;
+        if sent < 4 {
+            s.write_all(&len_hdr[sent..])?;
+            s.write_all(payload)?;
+        } else {
+            s.write_all(&payload[sent - 4..])?;
+        }
+    }
+    Ok(())
 }
 
 fn create_cancel_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -512,7 +598,7 @@ fn create_cancel_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if let Err(err) = set_cloexec(fds[0]).and_then(|()| set_cloexec(fds[1])) {
+    if let Err(err) = set_cloexec_new(fds[0]).and_then(|()| set_cloexec_new(fds[1])) {
         unsafe {
             libc::close(fds[0]);
             libc::close(fds[1]);
@@ -523,8 +609,18 @@ fn create_cancel_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn recv_frame(sock: &UnixStream) -> io::Result<Vec<u8>> {
-    let (payload, fds) = recv_frame_with_fds(sock)?;
-    drop(fds);
+    let mut s = sock;
+    let mut len_hdr = [0u8; 4];
+    s.read_exact(&mut len_hdr)?;
+    let payload_len = u32::from_le_bytes(len_hdr) as usize;
+    if payload_len == 0 || payload_len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid pool frame length {payload_len}"),
+        ));
+    }
+    let mut payload = vec![0u8; payload_len];
+    s.read_exact(&mut payload)?;
     Ok(payload)
 }
 
@@ -538,8 +634,8 @@ struct ManifestStamp {
 }
 
 impl ManifestStamp {
-    fn capture(snapshot_dir: &Path) -> io::Result<Self> {
-        let meta = fs::metadata(snapshot_dir.join("manifest.json"))?;
+    fn capture(manifest_path: &Path) -> io::Result<Self> {
+        let meta = fs::metadata(manifest_path)?;
         Ok(Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -568,6 +664,7 @@ struct BusyWorker {
     child: Child,
     // Kept open for the duration of execution so coordinator death can cancel the guest.
     supervisor: Option<UnixStream>,
+    expected_exit: bool,
 }
 
 enum ClientReadState {
@@ -589,7 +686,7 @@ impl PendingClient {
         stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
-            buf: Vec::with_capacity(256),
+            buf: Vec::new(),
             expected_len: None,
             fds: Vec::new(),
             deadline: Instant::now() + CLIENT_HANDSHAKE_TIMEOUT,
@@ -631,6 +728,24 @@ impl PendingClient {
             if n == 0 {
                 return ClientReadState::Closed;
             }
+            if self.buf.is_empty() && self.expected_len.is_none() && n >= 4 {
+                let len = u32::from_le_bytes(scratch[..4].try_into().unwrap()) as usize;
+                if len == 0 || len > MAX_FRAME_BYTES {
+                    return ClientReadState::Closed;
+                }
+                if n == 4 + len {
+                    let payload = scratch[4..4 + len].to_vec();
+                    let fds = std::mem::take(&mut self.fds);
+                    return ClientReadState::Complete(payload, fds);
+                }
+                if n > 4 + len {
+                    return ClientReadState::Closed;
+                }
+                self.expected_len = Some(len);
+                self.buf.reserve(4 + len);
+                self.buf.extend_from_slice(&scratch[..n]);
+                continue;
+            }
             if self.buf.len() + n > 4 + MAX_FRAME_BYTES {
                 return ClientReadState::Closed;
             }
@@ -642,6 +757,9 @@ impl PendingClient {
                     return ClientReadState::Closed;
                 }
                 self.expected_len = Some(len);
+                self.buf.reserve((4 + len).saturating_sub(self.buf.len()));
+                self.buf
+                    .reserve((4 + len).saturating_sub(self.buf.len()));
             }
             if let Some(len) = self.expected_len {
                 if self.buf.len() == 4 + len {
@@ -659,7 +777,7 @@ impl PendingClient {
 
 struct Coordinator {
     snapshot: String,
-    snapshot_dir: PathBuf,
+    manifest_path: PathBuf,
     sock_path: PathBuf,
     pid_path: PathBuf,
     executable: PathBuf,
@@ -673,6 +791,10 @@ struct Coordinator {
     busy: Vec<BusyWorker>,
     pending: Vec<PendingClient>,
     reload_waiters: Vec<UnixStream>,
+    pollfds: Vec<libc::pollfd>,
+    ready_indices: Vec<usize>,
+    hup_indices: Vec<usize>,
+    pending_indices: Vec<usize>,
     ready_pipe: Option<File>,
     initial_failures: usize,
     started_at: Instant,
@@ -736,7 +858,7 @@ impl Coordinator {
         }
         let host_fd = fds[0];
         let child_fd = fds[1];
-        if let Err(err) = set_cloexec(host_fd).and_then(|()| set_cloexec(child_fd)) {
+        if let Err(err) = set_cloexec_new(host_fd).and_then(|()| set_cloexec_new(child_fd)) {
             unsafe {
                 libc::close(host_fd);
                 libc::close(child_fd);
@@ -821,12 +943,16 @@ impl Coordinator {
         self.busy
             .retain_mut(|worker| match worker.child.try_wait() {
                 Ok(Some(status)) => {
-                    failures += usize::from(!status.success());
+                    if !status.success() && !worker.expected_exit {
+                        failures += 1;
+                    }
                     worker.supervisor.take();
                     false
                 }
                 Err(_) => {
-                    failures += 1;
+                    if !worker.expected_exit {
+                        failures += 1;
+                    }
                     worker.supervisor.take();
                     let _ = worker.child.kill();
                     let _ = worker.child.wait();
@@ -844,6 +970,7 @@ impl Coordinator {
             self.busy.push(BusyWorker {
                 child: w.child,
                 supervisor: None,
+                expected_exit: true,
             });
         }
         self.window_min_ready = self.window_min_ready.min(self.ready.len());
@@ -853,6 +980,7 @@ impl Coordinator {
             self.busy.push(BusyWorker {
                 child: w.child,
                 supervisor: None,
+                expected_exit: true,
             });
         }
     }
@@ -907,9 +1035,9 @@ impl Coordinator {
         }
     }
 
-    fn handle_warming_events(&mut self, ready_indices: Vec<usize>) {
+    fn handle_warming_events(&mut self, ready_indices: &[usize]) {
         // Process in reverse index order so swap_remove preserves earlier indices.
-        for idx in ready_indices.into_iter().rev() {
+        for &idx in ready_indices.iter().rev() {
             let mut w = self.warming.swap_remove(idx);
             match recv_frame(&w.sock) {
                 Ok(frame) if frame.first() == Some(&WORKER_READY) => {
@@ -940,6 +1068,7 @@ impl Coordinator {
                         self.busy.push(BusyWorker {
                             child: w.child,
                             supervisor: None,
+                            expected_exit: true,
                         });
                     }
                 }
@@ -956,6 +1085,7 @@ impl Coordinator {
                     self.busy.push(BusyWorker {
                         child: w.child,
                         supervisor: None,
+                        expected_exit: false,
                     });
                 }
                 Ok(_) | Err(_) => {
@@ -967,20 +1097,22 @@ impl Coordinator {
                     self.busy.push(BusyWorker {
                         child: w.child,
                         supervisor: None,
+                        expected_exit: false,
                     });
                 }
             }
         }
     }
 
-    fn handle_ready_hup(&mut self, hup_indices: Vec<usize>) {
-        for idx in hup_indices.into_iter().rev() {
+    fn handle_ready_hup(&mut self, hup_indices: &[usize]) {
+        for &idx in hup_indices.iter().rev() {
             if let Some(mut w) = self.ready.remove(idx) {
                 drop(w.sock);
                 let _ = w.child.kill();
                 self.busy.push(BusyWorker {
                     child: w.child,
                     supervisor: None,
+                    expected_exit: false,
                 });
             }
         }
@@ -1043,8 +1175,28 @@ impl Coordinator {
                 drop(fds);
                 self.reap_children();
                 let reset_window = body.first().copied() == Some(1);
+                let include_memory = body.get(1).copied() != Some(0);
                 let (coord_phys, coord_rss, workers_phys, workers_rss, idle_phys_avg, idle_rss_avg) =
-                    self.collect_memory_metrics();
+                    if include_memory {
+                        self.collect_memory_metrics()
+                    } else {
+                        (0, 0, 0, 0, None, None)
+                    };
+                let ready_pids: Vec<u32> = if include_memory {
+                    self.ready.iter().map(|w| w.child.id()).collect()
+                } else {
+                    Vec::new()
+                };
+                let busy_pids: Vec<u32> = if include_memory {
+                    self.busy.iter().map(|w| w.child.id()).collect()
+                } else {
+                    Vec::new()
+                };
+                let warming_pids: Vec<u32> = if include_memory {
+                    self.warming.iter().map(|w| w.child.id()).collect()
+                } else {
+                    Vec::new()
+                };
                 let avg_replenish_ms = (self.replenish_count > 0)
                     .then(|| self.replenish_total_ms / self.replenish_count as f64);
                 let max_replenish_ms = (self.replenish_count > 0).then_some(self.max_replenish_ms);
@@ -1053,10 +1205,10 @@ impl Coordinator {
                     "pid": std::process::id(),
                     "target_size": self.target_size,
                     "ready": self.ready.len(),
-                    "ready_pids": self.ready.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
-                    "busy_pids": self.busy.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
+                    "ready_pids": ready_pids,
+                    "busy_pids": busy_pids,
                     "warming": self.warming.len(),
-                    "warming_pids": self.warming.iter().map(|w| w.child.id()).collect::<Vec<u32>>(),
+                    "warming_pids": warming_pids,
                     "busy": self.busy.len(),
                     "first_ready_ms": self.first_ready_ms,
                     "full_ready_ms": self.full_ready_ms,
@@ -1096,7 +1248,7 @@ impl Coordinator {
             }
             OP_RELOAD => {
                 drop(fds);
-                self.stamp = ManifestStamp::capture(&self.snapshot_dir).ok();
+                self.stamp = ManifestStamp::capture(&self.manifest_path).ok();
                 self.discard_stale_workers();
                 #[cfg(debug_assertions)]
                 if self.injected_reload_failures > 0 {
@@ -1117,11 +1269,11 @@ impl Coordinator {
                 }
             }
             OP_EXEC => {
-                if fds.len() != 3 || ExecRequest::decode_payload(body).is_err() {
+                if fds.len() != 3 || ExecRequest::validate_payload(body).is_err() {
                     let _ = send_frame(&client, &[RESP_ERROR]);
                     return;
                 }
-                match ManifestStamp::capture(&self.snapshot_dir) {
+                match ManifestStamp::capture(&self.manifest_path) {
                     Ok(cur) if self.stamp.as_ref() == Some(&cur) => {}
                     Ok(cur) => {
                         self.stale_rejects += 1;
@@ -1163,6 +1315,7 @@ impl Coordinator {
                         self.busy.push(BusyWorker {
                             child: worker.child,
                             supervisor: None,
+                            expected_exit: true,
                         });
                         continue;
                     }
@@ -1176,6 +1329,7 @@ impl Coordinator {
                         self.busy.push(BusyWorker {
                             child: worker.child,
                             supervisor: Some(worker.sock),
+                            expected_exit: false,
                         });
                         self.hits += 1;
                         dispatched = true;
@@ -1186,6 +1340,7 @@ impl Coordinator {
                     self.busy.push(BusyWorker {
                         child: worker.child,
                         supervisor: None,
+                        expected_exit: false,
                     });
                 }
                 self.window_min_ready = self.window_min_ready.min(self.ready.len());
@@ -1229,23 +1384,23 @@ impl Coordinator {
             let warming_start = usize::from(listen_listener);
             let ready_start = warming_start + self.warming.len();
             let pending_start = ready_start + self.ready.len();
-            let mut pollfds = Vec::with_capacity(pending_start + self.pending.len());
+            self.pollfds.clear();
             if listen_listener {
-                pollfds.push(libc::pollfd {
+                self.pollfds.push(libc::pollfd {
                     fd: self.listener.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 });
             }
             for w in &self.warming {
-                pollfds.push(libc::pollfd {
+                self.pollfds.push(libc::pollfd {
                     fd: w.sock.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 });
             }
             for w in &self.ready {
-                pollfds.push(libc::pollfd {
+                self.pollfds.push(libc::pollfd {
                     fd: w.sock.as_raw_fd(),
                     // XNU poll() ignores fds with `events = 0`; an idle worker sends zero bytes
                     // after WORKER_READY, so POLLIN fires immediately on EOF/crash (`POLLIN | POLLHUP`).
@@ -1254,7 +1409,7 @@ impl Coordinator {
                 });
             }
             for p in &self.pending {
-                pollfds.push(libc::pollfd {
+                self.pollfds.push(libc::pollfd {
                     fd: p.stream.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
@@ -1273,8 +1428,8 @@ impl Coordinator {
 
             let rc = unsafe {
                 libc::poll(
-                    pollfds.as_mut_ptr(),
-                    pollfds.len() as libc::nfds_t,
+                    self.pollfds.as_mut_ptr(),
+                    self.pollfds.len() as libc::nfds_t,
                     timeout_ms,
                 )
             };
@@ -1286,37 +1441,47 @@ impl Coordinator {
                 return Err(err);
             }
 
-            let ready_indices: Vec<usize> = (0..self.warming.len())
-                .filter(|&i| {
-                    pollfds[warming_start + i].revents
-                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)
-                        != 0
-                })
-                .collect();
-            let hup_indices: Vec<usize> = (0..self.ready.len())
-                .filter(|&i| {
-                    pollfds[ready_start + i].revents
-                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
-                        != 0
-                })
-                .collect();
-            let pending_indices: Vec<usize> = (0..self.pending.len())
-                .filter(|&i| {
-                    pollfds[pending_start + i].revents
-                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
-                        != 0
-                })
-                .collect();
+            let mut ready_indices = std::mem::take(&mut self.ready_indices);
+            let mut hup_indices = std::mem::take(&mut self.hup_indices);
+            let mut pending_indices = std::mem::take(&mut self.pending_indices);
+            ready_indices.clear();
+            hup_indices.clear();
+            pending_indices.clear();
+
+            for i in 0..self.warming.len() {
+                if self.pollfds[warming_start + i].revents
+                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)
+                    != 0
+                {
+                    ready_indices.push(i);
+                }
+            }
+            for i in 0..self.ready.len() {
+                if self.pollfds[ready_start + i].revents
+                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                    != 0
+                {
+                    hup_indices.push(i);
+                }
+            }
+            for i in 0..self.pending.len() {
+                if self.pollfds[pending_start + i].revents
+                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                    != 0
+                {
+                    pending_indices.push(i);
+                }
+            }
 
             if !ready_indices.is_empty() {
-                self.handle_warming_events(ready_indices);
+                self.handle_warming_events(&ready_indices);
             }
             if !hup_indices.is_empty() {
-                self.handle_ready_hup(hup_indices);
+                self.handle_ready_hup(&hup_indices);
                 self.refill(false);
             }
 
-            for idx in pending_indices.into_iter().rev() {
+            for idx in pending_indices.drain(..).rev() {
                 let state = self.pending[idx].try_read_step();
                 match state {
                     ClientReadState::Incomplete => {}
@@ -1329,8 +1494,11 @@ impl Coordinator {
                     }
                 }
             }
+            self.ready_indices = ready_indices;
+            self.hup_indices = hup_indices;
+            self.pending_indices = pending_indices;
 
-            if listen_listener && (pollfds[0].revents & libc::POLLIN) != 0 {
+            if listen_listener && (self.pollfds[0].revents & libc::POLLIN) != 0 {
                 while self.pending.len() < MAX_PENDING_CLIENTS {
                     match self.listener.accept() {
                         Ok((stream, _)) => {
@@ -1364,24 +1532,41 @@ impl Drop for Coordinator {
     fn drop(&mut self) {
         self.pending.clear();
         self.generation = self.generation.saturating_add(1);
-        for mut w in self.warming.drain(..) {
-            drop(w.sock);
-            let _ = w.child.kill();
-            let _ = w.child.wait();
-        }
-        for mut w in self.ready.drain(..) {
-            // Closing the channel socket tells idle standby workers to exit cleanly.
-            drop(w.sock);
-            let _ = w.child.wait();
-        }
+        // Tear down warming, standby, and active supervisor channels first so all workers exit concurrently.
+        let warming_children: Vec<Child> = self
+            .warming
+            .drain(..)
+            .map(|mut w| {
+                drop(w.sock);
+                let _ = w.child.kill();
+                w.child
+            })
+            .collect();
+        let ready_children: Vec<Child> = self
+            .ready
+            .drain(..)
+            .map(|w| {
+                // Closing the channel socket tells idle standby workers to exit cleanly.
+                drop(w.sock);
+                w.child
+            })
+            .collect();
         for worker in &mut self.busy {
             // Closing the supervisor channel asks the worker to cancel its guest.
             worker.supervisor.take();
         }
-        wait_for_busy_workers(&mut self.busy, BUSY_CANCEL_GRACE);
-        signal_busy_workers(&mut self.busy, libc::SIGTERM);
-        wait_for_busy_workers(&mut self.busy, BUSY_TERM_GRACE);
-        signal_busy_workers(&mut self.busy, libc::SIGKILL);
+        for mut child in warming_children {
+            let _ = child.wait();
+        }
+        for mut child in ready_children {
+            let _ = child.wait();
+        }
+        if !wait_for_busy_workers(&mut self.busy, BUSY_CANCEL_GRACE) {
+            signal_busy_workers(&mut self.busy, libc::SIGTERM);
+            if !wait_for_busy_workers(&mut self.busy, BUSY_TERM_GRACE) {
+                signal_busy_workers(&mut self.busy, libc::SIGKILL);
+            }
+        }
         for mut worker in self.busy.drain(..) {
             let _ = worker.child.wait();
         }
@@ -1390,16 +1575,26 @@ impl Drop for Coordinator {
     }
 }
 
-fn wait_for_busy_workers(workers: &mut [BusyWorker], grace: Duration) {
+fn wait_for_busy_workers(workers: &mut [BusyWorker], grace: Duration) -> bool {
+    if workers.is_empty() {
+        return true;
+    }
     let deadline = Instant::now() + grace;
+    let mut backoff = Duration::from_micros(200);
+    let max_backoff = Duration::from_millis(5);
     loop {
         let still_running = workers
             .iter_mut()
             .any(|worker| matches!(worker.child.try_wait(), Ok(None)));
-        if !still_running || Instant::now() >= deadline {
-            break;
+        if !still_running {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+        backoff = (backoff * 2).min(max_backoff);
     }
 }
 
@@ -1421,7 +1616,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
             "missing inherited pool worker channel fd",
         ));
     }
-    let _ = set_cloexec(WORKER_CHANNEL_FD);
+    let _ = set_cloexec_new(WORKER_CHANNEL_FD);
     let channel = unsafe { UnixStream::from_raw_fd(WORKER_CHANNEL_FD) };
 
     #[cfg(debug_assertions)]
@@ -1527,28 +1722,32 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 
     match vm.run_traced(wake, io_cfg, "pool-thaw") {
         Ok((code, trace_report)) => {
-            let worker_done_ticks = host_ticks();
-            let mut reply = Vec::with_capacity(96);
-            reply.push(RESP_EXIT);
-            reply.extend_from_slice(&code.to_le_bytes());
             if req.trace_startup {
+                let worker_done_ticks = host_ticks();
+                let report_bytes = trace_report.as_deref().map(str::as_bytes).unwrap_or(&[]);
+                let mut reply = Vec::with_capacity(46 + report_bytes.len());
+                reply.push(RESP_EXIT);
+                reply.extend_from_slice(&code.to_le_bytes());
                 reply.push(1);
                 reply.extend_from_slice(&req.trace_client_ticks.to_le_bytes());
                 reply.extend_from_slice(&req.trace_coord_recv_ticks.to_le_bytes());
                 reply.extend_from_slice(&req.trace_coord_dispatch_ticks.to_le_bytes());
                 reply.extend_from_slice(&worker_recv_ticks.to_le_bytes());
                 reply.extend_from_slice(&worker_done_ticks.to_le_bytes());
-                if let Some(report) = trace_report {
-                    reply.extend_from_slice(report.as_bytes());
-                }
+                reply.extend_from_slice(report_bytes);
+                let _ = send_frame(&client_sock, &reply);
             } else {
-                reply.push(0);
+                let c = code.to_le_bytes();
+                let reply = [RESP_EXIT, c[0], c[1], c[2], c[3], 0];
+                let _ = send_frame(&client_sock, &reply);
             }
-            let _ = send_frame(&client_sock, &reply);
         }
         Err(err) => {
             send_error_reply(&client_sock, &err);
-            if err.kind() != io::ErrorKind::ConnectionAborted {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionAborted | io::ErrorKind::TimedOut
+            ) {
                 return Err(err);
             }
         }
@@ -1592,7 +1791,7 @@ pub fn run_coordinator(
     let lock_path = store.pool_lock(snapshot_name)?;
 
     let ready_pipe = ready_fd.map(|fd| {
-        let _ = set_cloexec(fd);
+        let _ = set_cloexec_new(fd);
         unsafe { File::from_raw_fd(fd) }
     });
 
@@ -1615,7 +1814,7 @@ pub fn run_coordinator(
         Ok(f) => f,
         Err(e) => return fail(ready_pipe, e),
     };
-    let _ = set_cloexec(lock_file.as_raw_fd());
+    let _ = set_cloexec_new(lock_file.as_raw_fd());
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -1624,7 +1823,8 @@ pub fn run_coordinator(
         return fail(ready_pipe, err);
     }
 
-    let stamp = match ManifestStamp::capture(&snapshot_dir) {
+    let manifest_path = snapshot_dir.join("manifest.json");
+    let stamp = match ManifestStamp::capture(&manifest_path) {
         Ok(s) => s,
         Err(e) => {
             return fail(
@@ -1666,7 +1866,7 @@ pub fn run_coordinator(
 
     let coord = Coordinator {
         snapshot: snapshot_name.to_owned(),
-        snapshot_dir,
+        manifest_path,
         sock_path,
         pid_path,
         executable,
@@ -1675,11 +1875,15 @@ pub fn run_coordinator(
         _lock_file: lock_file,
         stamp: Some(stamp),
         generation: 1,
-        warming: Vec::new(),
+        warming: Vec::with_capacity(size),
         ready: VecDeque::with_capacity(size),
-        busy: Vec::new(),
+        busy: Vec::with_capacity(size),
         pending: Vec::new(),
         reload_waiters: Vec::new(),
+        pollfds: Vec::with_capacity(1 + size * 2),
+        ready_indices: Vec::with_capacity(size),
+        hup_indices: Vec::with_capacity(size),
+        pending_indices: Vec::with_capacity(8),
         ready_pipe,
         initial_failures: 0,
         started_at: Instant::now(),
@@ -1762,7 +1966,7 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
     }
     let ready_rd = pipe_fds[0];
     let ready_wr = pipe_fds[1];
-    if let Err(err) = set_cloexec(ready_rd).and_then(|()| set_cloexec(ready_wr)) {
+    if let Err(err) = set_cloexec_new(ready_rd).and_then(|()| set_cloexec_new(ready_wr)) {
         unsafe {
             libc::close(ready_rd);
             libc::close(ready_wr);
@@ -1866,7 +2070,7 @@ fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStr
 }
 
 pub fn query_status(store: &Store, snapshot_name: &str) -> io::Result<Option<PoolStatus>> {
-    query_status_with_reset(store, snapshot_name, false)
+    query_status_with_options(store, snapshot_name, false, true)
 }
 
 pub fn query_status_with_reset(
@@ -1874,13 +2078,26 @@ pub fn query_status_with_reset(
     snapshot_name: &str,
     reset_window: bool,
 ) -> io::Result<Option<PoolStatus>> {
+    query_status_with_options(store, snapshot_name, reset_window, true)
+}
+
+pub fn query_status_light(store: &Store, snapshot_name: &str) -> io::Result<Option<PoolStatus>> {
+    query_status_with_options(store, snapshot_name, false, false)
+}
+
+fn query_status_with_options(
+    store: &Store,
+    snapshot_name: &str,
+    reset_window: bool,
+    include_memory: bool,
+) -> io::Result<Option<PoolStatus>> {
     let sock_path = store.pool_socket(snapshot_name)?;
     let Some(stream) = connect_pool(store, snapshot_name)? else {
         return Ok(None);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    if send_frame(&stream, &encode_status_frame(reset_window)).is_err() {
+    if send_frame(&stream, &encode_status_frame(reset_window, include_memory)).is_err() {
         return Ok(None);
     }
     let Ok(reply) = recv_frame(&stream) else {
@@ -1933,11 +2150,12 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     send_frame(&stream, &encode_control_frame(OP_STOP))?;
     let _ = recv_frame(&stream);
-    for _ in 0..120 {
-        if !sock_path.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    let mut backoff = Duration::from_micros(250);
+    let max_backoff = Duration::from_millis(10);
+    while sock_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(max_backoff);
     }
     Ok(true)
 }
@@ -2409,5 +2627,78 @@ mod tests {
             0,
             "full peer drop must set POLLHUP"
         );
+    }
+
+    #[test]
+    fn coalesced_frames_on_stream_are_not_truncated() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let code_bytes = 42i32.to_le_bytes();
+        let exit_payload = [
+            RESP_EXIT,
+            code_bytes[0],
+            code_bytes[1],
+            code_bytes[2],
+            code_bytes[3],
+            0,
+        ];
+        send_frame(&a, &[RESP_DISPATCHED]).unwrap();
+        send_frame(&a, &exit_payload).unwrap();
+
+        assert_eq!(recv_frame(&b).unwrap(), vec![RESP_DISPATCHED]);
+        assert_eq!(recv_frame(&b).unwrap(), exit_payload.to_vec());
+    }
+
+    #[test]
+    fn scm_rights_frame_preserves_following_stream_frame() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pipe_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let pipe_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let first = vec![b'A'; 640];
+        let second = vec![b'B'; 128];
+        send_frame_with_fds(&a, &first, &[pipe_rd.as_raw_fd(), pipe_wr.as_raw_fd()]).unwrap();
+        send_frame(&a, &second).unwrap();
+        drop(pipe_rd);
+        drop(pipe_wr);
+
+        let (got_first, fds) = recv_frame_with_fds(&b).unwrap();
+        assert_eq!(got_first, first);
+        assert_eq!(fds.len(), 2);
+        assert_eq!(recv_frame(&b).unwrap(), second);
+    }
+
+    #[test]
+    fn coalesced_frames_on_stream_are_not_truncated() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let code_bytes = 42i32.to_le_bytes();
+        let exit_payload = [RESP_EXIT, code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3], 0];
+        send_frame(&a, &[RESP_DISPATCHED]).unwrap();
+        send_frame(&a, &exit_payload).unwrap();
+
+        assert_eq!(recv_frame(&b).unwrap(), vec![RESP_DISPATCHED]);
+        assert_eq!(recv_frame(&b).unwrap(), exit_payload.to_vec());
+    }
+
+    #[test]
+    fn scm_rights_frame_preserves_following_stream_frame() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pipe_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let pipe_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let first = vec![b'A'; 640];
+        let second = vec![b'B'; 128];
+        send_frame_with_fds(&a, &first, &[pipe_rd.as_raw_fd(), pipe_wr.as_raw_fd()]).unwrap();
+        send_frame(&a, &second).unwrap();
+        drop(pipe_rd);
+        drop(pipe_wr);
+
+        let (got_first, fds) = recv_frame_with_fds(&b).unwrap();
+        assert_eq!(got_first, first);
+        assert_eq!(fds.len(), 2);
+        assert_eq!(recv_frame(&b).unwrap(), second);
     }
 }
