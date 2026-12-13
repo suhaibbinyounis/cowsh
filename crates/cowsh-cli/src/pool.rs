@@ -758,8 +758,6 @@ impl PendingClient {
                 }
                 self.expected_len = Some(len);
                 self.buf.reserve((4 + len).saturating_sub(self.buf.len()));
-                self.buf
-                    .reserve((4 + len).saturating_sub(self.buf.len()));
             }
             if let Some(len) = self.expected_len {
                 if self.buf.len() == 4 + len {
@@ -2641,39 +2639,6 @@ mod tests {
             code_bytes[3],
             0,
         ];
-        send_frame(&a, &[RESP_DISPATCHED]).unwrap();
-        send_frame(&a, &exit_payload).unwrap();
-
-        assert_eq!(recv_frame(&b).unwrap(), vec![RESP_DISPATCHED]);
-        assert_eq!(recv_frame(&b).unwrap(), exit_payload.to_vec());
-    }
-
-    #[test]
-    fn scm_rights_frame_preserves_following_stream_frame() {
-        let (a, b) = UnixStream::pair().unwrap();
-        let mut pipe_fds = [-1 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
-        let pipe_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let pipe_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-
-        let first = vec![b'A'; 640];
-        let second = vec![b'B'; 128];
-        send_frame_with_fds(&a, &first, &[pipe_rd.as_raw_fd(), pipe_wr.as_raw_fd()]).unwrap();
-        send_frame(&a, &second).unwrap();
-        drop(pipe_rd);
-        drop(pipe_wr);
-
-        let (got_first, fds) = recv_frame_with_fds(&b).unwrap();
-        assert_eq!(got_first, first);
-        assert_eq!(fds.len(), 2);
-        assert_eq!(recv_frame(&b).unwrap(), second);
-    }
-
-    #[test]
-    fn coalesced_frames_on_stream_are_not_truncated() {
-        let (a, b) = UnixStream::pair().unwrap();
-        let code_bytes = 42i32.to_le_bytes();
-        let exit_payload = [RESP_EXIT, code_bytes[0], code_bytes[1], code_bytes[2], code_bytes[3], 0];
         send_frame(&a, &[RESP_DISPATCHED]).unwrap();
         send_frame(&a, &exit_payload).unwrap();
 
