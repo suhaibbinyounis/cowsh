@@ -2,14 +2,18 @@ mod protocol;
 
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{Ordering, fence};
 
-use protocol::{FREEZE_MAGIC, WakePacket, write_exit};
+use protocol::{
+    FREEZE_MAGIC, MAILBOX_DOORBELL, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC, MAILBOX_WAKE_OFFSET,
+    WakePacket, encode_exit, write_exit,
+};
 
 fn main() {
     let mut control = match OpenOptions::new()
@@ -60,16 +64,36 @@ fn run(control_slot: &mut Option<fs::File>) -> io::Result<()> {
         .read(true)
         .write(true)
         .open("/dev/ttyAMA0")?;
+    let urandom = OpenOptions::new().write(true).open("/dev/urandom")?;
+    let mailbox = GuestMailbox::allocate();
     // Default console tty to non-echoing clean line mode BEFORE freezing so piped
     // stdin on `-c` thaws never races with ECHO/ONLCR and `-c` runs avoid extra syscalls.
     let _ = configure_console_tty_fd(console.as_raw_fd(), 1, 0, 0);
     set_default_hostname();
 
+    if let Some(ref mb) = mailbox {
+        let mut msg = [0u8; 16];
+        msg[..8].copy_from_slice(MAILBOX_MAGIC);
+        msg[8..16].copy_from_slice(&mb.ipa.to_le_bytes());
+        control.write_all(&msg)?;
+    }
     control.write_all(FREEZE_MAGIC)?;
     control.flush()?;
 
-    let wake = WakePacket::read_from(control)?;
-    reseed_kernel_rng(&wake.entropy)?;
+    let mut doorbell = [0u8; 1];
+    control.read_exact(&mut doorbell)?;
+    let (wake, used_mailbox) = if doorbell[0] == MAILBOX_DOORBELL
+        && let Some(ref mb) = mailbox
+    {
+        fence(Ordering::Acquire);
+        (WakePacket::decode_slice(mb.wake_slice())?, true)
+    } else {
+        (
+            WakePacket::read_from_with_first(control, doorbell[0])?,
+            false,
+        )
+    };
+    reseed_kernel_rng(&urandom, &wake.entropy)?;
     set_clock(wake.unix_sec, wake.unix_nsec)?;
     configure_console_tty_fd(console.as_raw_fd(), wake.mode, wake.rows, wake.cols)?;
 
@@ -78,11 +102,104 @@ fn run(control_slot: &mut Option<fs::File>) -> io::Result<()> {
         let _ = libc::tcdrain(console.as_raw_fd());
     }
     drop(console);
-    write_exit(control, exit_code)?;
-    unsafe {
-        let _ = libc::tcdrain(control.as_raw_fd());
+    if used_mailbox && let Some(ref mb) = mailbox {
+        mb.write_exit_packet(encode_exit(exit_code));
+        // Signal host control sink with 1 byte so ttyAMA0 is muted before kernel `reboot: Power down`.
+        let _ = control.write_all(&[MAILBOX_EXIT_DOORBELL]);
+        let _ = control.flush();
+    } else {
+        write_exit(control, exit_code)?;
+        unsafe {
+            let _ = libc::tcdrain(control.as_raw_fd());
+        }
     }
     poweroff();
+}
+
+struct GuestMailbox {
+    ptr: *mut u8,
+    size: usize,
+    ipa: u64,
+}
+
+impl GuestMailbox {
+    fn allocate() -> Option<Self> {
+        let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if raw_ps < 4096 {
+            return None;
+        }
+        let page_size = raw_ps as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let byte_ptr = ptr.cast::<u8>();
+        if unsafe { libc::mlock(ptr, page_size) } != 0 {
+            unsafe {
+                let _ = libc::munmap(ptr, page_size);
+            }
+            return None;
+        }
+        unsafe {
+            std::ptr::write_volatile(byte_ptr, 0);
+        }
+        let vaddr = byte_ptr as u64;
+        let pagemap_off = (vaddr / page_size as u64).checked_mul(8)?;
+        let mut pagemap = fs::File::open("/proc/self/pagemap").ok()?;
+        pagemap.seek(SeekFrom::Start(pagemap_off)).ok()?;
+        let mut raw = [0u8; 8];
+        pagemap.read_exact(&mut raw).ok()?;
+        let entry = u64::from_le_bytes(raw);
+        let present = (entry >> 63) != 0;
+        let pfn = entry & ((1u64 << 55) - 1);
+        let ipa = present.then(|| pfn.checked_mul(page_size as u64))??;
+        if pfn == 0 || ipa == 0 {
+            unsafe {
+                let _ = libc::munmap(ptr, page_size);
+            }
+            return None;
+        }
+        Some(Self {
+            ptr: byte_ptr,
+            size: page_size,
+            ipa,
+        })
+    }
+
+    fn wake_slice(&self) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                self.ptr.add(MAILBOX_WAKE_OFFSET),
+                self.size.saturating_sub(MAILBOX_WAKE_OFFSET),
+            )
+        }
+    }
+
+    fn write_exit_packet(&self, bytes: [u8; 16]) {
+        unsafe {
+            for (i, &b) in bytes.iter().enumerate() {
+                std::ptr::write_volatile(self.ptr.add(i), b);
+            }
+        }
+        fence(Ordering::Release);
+    }
+}
+
+impl Drop for GuestMailbox {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::munmap(self.ptr.cast(), self.size);
+        }
+    }
 }
 
 fn mount_pseudo_filesystems() -> io::Result<()> {
@@ -176,7 +293,7 @@ fn set_raw_tty(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-fn reseed_kernel_rng(seed: &[u8; 64]) -> io::Result<()> {
+fn reseed_kernel_rng(urandom: &fs::File, seed: &[u8; 64]) -> io::Result<()> {
     #[repr(C)]
     struct RandPoolInfo {
         entropy_count: i32,
@@ -188,9 +305,8 @@ fn reseed_kernel_rng(seed: &[u8; 64]) -> io::Result<()> {
         buf_size: seed.len() as i32,
         entropy: *seed,
     };
-    let file = OpenOptions::new().write(true).open("/dev/urandom")?;
     const RNDADDENTROPY: libc::Ioctl = 0x4008_5203_u32 as libc::Ioctl;
-    let rc = unsafe { libc::ioctl(file.as_raw_fd(), RNDADDENTROPY, &info) };
+    let rc = unsafe { libc::ioctl(urandom.as_raw_fd(), RNDADDENTROPY, &info) };
     if rc != 0 {
         return Err(io::Error::new(
             io::Error::last_os_error().kind(),

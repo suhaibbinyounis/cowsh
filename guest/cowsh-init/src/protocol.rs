@@ -1,6 +1,10 @@
 use std::io::{self, Read, Write};
 
 pub const FREEZE_MAGIC: &[u8; 8] = b"COWSHFRZ";
+pub const MAILBOX_MAGIC: &[u8; 8] = b"COWSHMB1";
+pub const MAILBOX_DOORBELL: u8 = b'M';
+pub const MAILBOX_EXIT_DOORBELL: u8 = b'E';
+pub const MAILBOX_WAKE_OFFSET: usize = 64;
 const WAKE_MAGIC: &[u8; 8] = b"COWSHWK1";
 const EXIT_MAGIC: &[u8; 8] = b"COWSHEX1";
 const MAX_PACKET_SIZE: usize = 4 * 1024 * 1024;
@@ -18,9 +22,10 @@ pub struct WakePacket {
 }
 
 impl WakePacket {
-    pub fn read_from(reader: &mut impl Read) -> io::Result<Self> {
+    pub fn read_from_with_first(reader: &mut impl Read, first: u8) -> io::Result<Self> {
         let mut header = [0u8; 12];
-        reader.read_exact(&mut header)?;
+        header[0] = first;
+        reader.read_exact(&mut header[1..])?;
         if &header[..8] != WAKE_MAGIC {
             return Err(invalid("wake packet magic mismatch"));
         }
@@ -33,7 +38,29 @@ impl WakePacket {
         let mut full = Vec::with_capacity(12 + body_and_crc.len());
         full.extend_from_slice(&header);
         full.extend_from_slice(&body_and_crc);
-        let crc_at = full.len() - 4;
+        Self::decode_slice(&full)
+    }
+
+    pub fn decode_slice(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < 16 {
+            return Err(invalid("wake packet shorter than header"));
+        }
+        if &bytes[..8] != WAKE_MAGIC {
+            return Err(invalid("wake packet magic mismatch"));
+        }
+        let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if payload_len > MAX_PACKET_SIZE {
+            return Err(invalid("wake packet exceeds size limit"));
+        }
+        let total = 12usize
+            .checked_add(payload_len)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| invalid("wake packet length overflow"))?;
+        if bytes.len() < total {
+            return Err(invalid("truncated wake packet"));
+        }
+        let full = &bytes[..total];
+        let crc_at = total - 4;
         let expected = u32::from_le_bytes(full[crc_at..].try_into().unwrap());
         if crc32(&full[..crc_at]) != expected {
             return Err(invalid("wake packet CRC32 mismatch"));
@@ -77,12 +104,17 @@ impl WakePacket {
     }
 }
 
-pub fn write_exit(writer: &mut impl Write, code: i32) -> io::Result<()> {
+pub fn encode_exit(code: i32) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(EXIT_MAGIC);
     bytes[8..12].copy_from_slice(&code.to_le_bytes());
     let checksum = crc32(&bytes[..12]);
     bytes[12..].copy_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+pub fn write_exit(writer: &mut impl Write, code: i32) -> io::Result<()> {
+    let bytes = encode_exit(code);
     writer.write_all(&bytes)?;
     writer.flush()
 }

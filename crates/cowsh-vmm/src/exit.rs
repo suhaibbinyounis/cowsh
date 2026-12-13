@@ -5,6 +5,8 @@ use cowsh_hv::{Gic, Reg, Vcpu, VcpuExit, ffi, sys_reg};
 
 use crate::devices::DeviceBus;
 use crate::host_ticks;
+use crate::memory::GuestMemory;
+use crate::protocol::ExitPacket;
 
 const EC_WFX: u8 = 0x01;
 const EC_HVC64: u8 = 0x16;
@@ -75,6 +77,7 @@ pub fn handle_exit(
     vcpu: &Vcpu,
     gic: &Gic,
     devices: &mut DeviceBus,
+    mailbox: Option<(&GuestMemory, u64)>,
     vtimer_pending_eoi: &mut bool,
 ) -> io::Result<Option<RunExit>> {
     if *vtimer_pending_eoi {
@@ -96,7 +99,7 @@ pub fn handle_exit(
                     if devices.uart1.take_freeze_requested() {
                         return Ok(Some(RunExit::Freeze));
                     }
-                    if devices.uart1.exit_code().is_some() {
+                    if devices.uart1.exit_signaled() {
                         devices.uart0.set_muted(true);
                     }
                 }
@@ -157,12 +160,18 @@ pub fn handle_exit(
                             vcpu.set_reg(Reg::X0, result).map_err(io::Error::other)?;
                         }
                         PSCI_SYSTEM_OFF => {
-                            let code = devices.uart1.exit_code().ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "guest powered off without sending an ExitPacket",
-                                )
-                            })?;
+                            let code = devices
+                                .uart1
+                                .exit_code()
+                                .or_else(|| {
+                                    mailbox.and_then(|(mem, ipa)| read_mailbox_exit(mem, ipa))
+                                })
+                                .ok_or_else(|| {
+                                    io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "guest powered off without sending an ExitPacket",
+                                    )
+                                })?;
                             return Ok(Some(RunExit::Shutdown(code)));
                         }
                         PSCI_SYSTEM_RESET => return Ok(Some(RunExit::Reset)),
@@ -327,6 +336,12 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
         }
     }
     Ok(())
+}
+
+fn read_mailbox_exit(memory: &GuestMemory, mailbox_ipa: u64) -> Option<i32> {
+    let mut buf = [0u8; ExitPacket::SIZE];
+    memory.read_at_ipa(mailbox_ipa, &mut buf).ok()?;
+    ExitPacket::decode(&buf).ok().map(|pkt| pkt.exit_code)
 }
 
 #[cfg(test)]

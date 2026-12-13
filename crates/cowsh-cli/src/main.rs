@@ -29,6 +29,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<u8, Box<dyn std::error::Error>> {
+    let process_start = Instant::now();
     let action = args::parse(std::env::args().skip(1)).map_err(invalid_input)?;
     match action {
         Action::Help => {
@@ -75,7 +76,16 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             cold,
             memory_mb,
             timeout_secs,
-        } => run_guest(&name, command, cold, memory_mb, timeout_secs),
+            trace_startup,
+        } => run_guest(
+            &name,
+            command,
+            cold,
+            memory_mb,
+            timeout_secs,
+            trace_startup,
+            process_start,
+        ),
         Action::Bench { iterations } => {
             bench(iterations)?;
             Ok(0)
@@ -186,7 +196,11 @@ fn run_guest(
     cold: bool,
     memory_mb: usize,
     timeout_secs: Option<f64>,
+    trace_startup: bool,
+    process_start: Instant,
 ) -> Result<u8, Box<dyn std::error::Error>> {
+    let trace_start = (trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some())
+        .then_some(process_start);
     let store = Store::open()?;
     if !cold {
         ensure_snapshot(name, &store)?;
@@ -215,6 +229,7 @@ fn run_guest(
         stdout: Box::new(io::stdout()),
         enable_stdin: true,
         timeout: timeout_secs.map(Duration::from_secs_f64),
+        trace_startup: trace_start,
     };
     let result = if cold {
         let (kernel, initrd) = resolve_base_images(&store)?;

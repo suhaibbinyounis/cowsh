@@ -25,7 +25,10 @@ use crate::exit::{RunExit, handle_exit};
 use crate::layout::{GICD_BASE, GICR_BASE, RAM_BASE};
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
-use crate::protocol::{WakeMode, WakePacket};
+use crate::protocol::{
+    ExitPacket, MAILBOX_DOORBELL, MAILBOX_MAX_WAKE_BYTES, MAILBOX_PAGE_SIZE, MAILBOX_WAKE_OFFSET,
+    WakeMode, WakePacket,
+};
 use crate::sha256::sha256_hex;
 use crate::snapshot::{
     FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotLock, SnapshotManifest, SnapshotState,
@@ -52,6 +55,7 @@ pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
     pub enable_stdin: bool,
     pub timeout: Option<Duration>,
+    pub trace_startup: Option<Instant>,
 }
 
 impl Default for RunIo {
@@ -60,8 +64,106 @@ impl Default for RunIo {
             stdout: Box::new(io::stdout()),
             enable_stdin: true,
             timeout: None,
+            trace_startup: None,
         }
     }
+}
+
+#[derive(Default)]
+struct StartupTrace {
+    cli_ms: f64,
+    gic_params_ms: f64,
+    snapshot_open_ms: f64,
+    snapshot_manifest_ms: f64,
+    snapshot_state_ms: f64,
+    mmap_cow_ms: f64,
+    vm_gic_create_ms: f64,
+    hv_vm_map_ms: f64,
+    vcpu_create_ms: f64,
+    restore_sys_regs_ms: f64,
+    restore_gic_ms: f64,
+    restore_icc_ms: f64,
+    restore_core_ms: f64,
+    restore_vtimer_uart_ms: f64,
+    vcpu_run_ms: f64,
+    time_to_exit_pkt_ms: Option<f64>,
+    teardown_ms: f64,
+    total_ms: f64,
+    exits_total: u64,
+    exits_mmio: u64,
+    exits_hvc: u64,
+    exits_msr: u64,
+    exits_wfx: u64,
+    exits_vtimer: u64,
+    exits_canceled: u64,
+}
+
+impl StartupTrace {
+    fn print_stderr(&self, kind: &str) {
+        let (minflt, majflt, maxrss_mb) = read_self_rusage();
+        eprintln!("[cowsh --trace-startup ({kind})]");
+        eprintln!("  cli_startup:         {:7.3} ms", self.cli_ms);
+        eprintln!("  gic_params:          {:7.3} ms", self.gic_params_ms);
+        eprintln!(
+            "  snapshot_open:       {:7.3} ms  (lock+manifest={:.3}, sha256+decode={:.3})",
+            self.snapshot_open_ms, self.snapshot_manifest_ms, self.snapshot_state_ms
+        );
+        eprintln!("  mmap_cow_fd:         {:7.3} ms", self.mmap_cow_ms);
+        eprintln!(
+            "  vm_setup:            {:7.3} ms  (vm+gic={:.3}, hv_vm_map={:.3}, vcpu_create={:.3})",
+            self.vm_gic_create_ms + self.hv_vm_map_ms + self.vcpu_create_ms,
+            self.vm_gic_create_ms,
+            self.hv_vm_map_ms,
+            self.vcpu_create_ms
+        );
+        eprintln!(
+            "  state_restore:       {:7.3} ms  (sys={:.3}, gic={:.3}, icc={:.3}, core={:.3}, timer+uart={:.3})",
+            self.restore_sys_regs_ms
+                + self.restore_gic_ms
+                + self.restore_icc_ms
+                + self.restore_core_ms
+                + self.restore_vtimer_uart_ms,
+            self.restore_sys_regs_ms,
+            self.restore_gic_ms,
+            self.restore_icc_ms,
+            self.restore_core_ms,
+            self.restore_vtimer_uart_ms
+        );
+        eprintln!(
+            "  vcpu_run:            {:7.3} ms  (to_exit_pkt={:.3}, exits={}, mmio={}, hvc={}, msr={}, wfx={}, vtimer={}, canceled={})",
+            self.vcpu_run_ms,
+            self.time_to_exit_pkt_ms.unwrap_or(self.vcpu_run_ms),
+            self.exits_total,
+            self.exits_mmio,
+            self.exits_hvc,
+            self.exits_msr,
+            self.exits_wfx,
+            self.exits_vtimer,
+            self.exits_canceled
+        );
+        eprintln!("  vm_teardown:         {:7.3} ms", self.teardown_ms);
+        eprintln!("  total_in_process:    {:7.3} ms", self.total_ms);
+        eprintln!(
+            "  rusage:              minflt={minflt}, majflt={majflt}, maxrss={maxrss_mb:.2} MiB"
+        );
+    }
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+fn read_self_rusage() -> (i64, i64, f64) {
+    let mut ru = unsafe { std::mem::zeroed::<libc::rusage>() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    if rc != 0 {
+        return (0, 0, 0.0);
+    }
+    (
+        ru.ru_minflt as i64,
+        ru.ru_majflt as i64,
+        (ru.ru_maxrss as f64) / (1024.0 * 1024.0),
+    )
 }
 
 /// One Hypervisor.framework VM. Drop order is intentional: vCPU and mapped memory are
@@ -71,6 +173,7 @@ struct Machine {
     gic: Gic,
     devices: DeviceBus,
     memory: GuestMemory,
+    mailbox_ipa: Option<u64>,
     _vm: Vm,
 }
 
@@ -80,12 +183,28 @@ impl Machine {
         params: cowsh_hv::GicParams,
         stdout: Box<dyn Write + Send>,
     ) -> io::Result<Self> {
+        Self::new_traced(memory, params, stdout, None)
+    }
+
+    fn new_traced(
+        memory: GuestMemory,
+        params: cowsh_hv::GicParams,
+        stdout: Box<dyn Write + Send>,
+        mut trace: Option<&mut StartupTrace>,
+    ) -> io::Result<Self> {
+        let t_vm = trace.as_ref().map(|_| Instant::now());
         let config = VmConfig::new().map_err(io::Error::other)?;
         let vm = Vm::new(Some(&config)).map_err(io::Error::other)?;
         let gic = vm
             .create_gic(GICD_BASE, GICR_BASE)
             .map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_vm
+        {
+            tr.vm_gic_create_ms = elapsed_ms(t);
+        }
         // Keep the guest RAM mapping alive until after the vCPU has been destroyed.
+        let t_map = trace.as_ref().map(|_| Instant::now());
         unsafe {
             vm.map(
                 memory.host_ptr(),
@@ -95,7 +214,18 @@ impl Machine {
             )
             .map_err(io::Error::other)?;
         }
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_map
+        {
+            tr.hv_vm_map_ms = elapsed_ms(t);
+        }
+        let t_vcpu = trace.as_ref().map(|_| Instant::now());
         let vcpu = Vcpu::new().map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_vcpu
+        {
+            tr.vcpu_create_ms = elapsed_ms(t);
+        }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
             || spi_end <= crate::layout::UART1_INTID
@@ -111,6 +241,7 @@ impl Machine {
             gic,
             devices: DeviceBus::new(stdout),
             memory,
+            mailbox_ipa: None,
             _vm: vm,
         })
     }
@@ -146,22 +277,53 @@ impl Machine {
         Ok(())
     }
 
-    fn restore_state(&mut self, state: &SnapshotState) -> io::Result<()> {
+    fn restore_state(
+        &mut self,
+        state: &SnapshotState,
+        mut trace: Option<&mut StartupTrace>,
+    ) -> io::Result<()> {
+        let t_sys = trace.as_ref().map(|_| Instant::now());
         state
             .vcpu
             .restore_sys_regs(&self.vcpu)
             .map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_sys
+        {
+            tr.restore_sys_regs_ms = elapsed_ms(t);
+        }
+
+        let t_gic = trace.as_ref().map(|_| Instant::now());
         self.gic
             .restore_state(&state.gic)
             .map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_gic
+        {
+            tr.restore_gic_ms = elapsed_ms(t);
+        }
+
+        let t_icc = trace.as_ref().map(|_| Instant::now());
         state
             .vcpu
             .restore_icc_regs(&self.vcpu, &self.gic)
             .map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_icc
+        {
+            tr.restore_icc_ms = elapsed_ms(t);
+        }
+
+        let t_core = trace.as_ref().map(|_| Instant::now());
         state
             .vcpu
             .restore_core_regs(&self.vcpu)
             .map_err(io::Error::other)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_core
+        {
+            tr.restore_core_ms = elapsed_ms(t);
+        }
 
         let delta = host_ticks().saturating_sub(state.host_freeze_tick);
         self.vcpu
@@ -171,6 +333,7 @@ impl Machine {
             .set_vtimer_mask(state.vtimer_masked)
             .map_err(io::Error::other)?;
         self.devices.restore_uart_state(state.uart0, state.uart1);
+        self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
     }
 
@@ -178,7 +341,9 @@ impl Machine {
         &mut self,
         input: Option<&Receiver<Vec<u8>>>,
         deadline: Option<Instant>,
+        mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<RunExit> {
+        let t_run = trace.as_ref().map(|_| Instant::now());
         let mut vtimer_pending_eoi = false;
         loop {
             if let Some(dl) = deadline
@@ -202,15 +367,44 @@ impl Machine {
                 .sync_irqs(&self.gic)
                 .map_err(io::Error::other)?;
             let exit = self.vcpu.run().map_err(io::Error::other)?;
+            if let Some(ref mut tr) = trace {
+                tr.exits_total += 1;
+                match exit {
+                    VcpuExit::Exception { syndrome, .. } => match ((syndrome >> 26) & 0x3f) as u8 {
+                        0x24 | 0x25 => tr.exits_mmio += 1,
+                        0x16 => tr.exits_hvc += 1,
+                        0x18 => tr.exits_msr += 1,
+                        0x01 => tr.exits_wfx += 1,
+                        _ => {}
+                    },
+                    VcpuExit::VtimerActivated => tr.exits_vtimer += 1,
+                    VcpuExit::Canceled => tr.exits_canceled += 1,
+                    VcpuExit::Unknown(_) => {}
+                }
+            }
+            let mailbox = self.mailbox_ipa.map(|ipa| (&self.memory, ipa));
             if let Some(outcome) = handle_exit(
                 exit,
                 &self.vcpu,
                 &self.gic,
                 &mut self.devices,
+                mailbox,
                 &mut vtimer_pending_eoi,
             )? {
                 self.devices.uart0.flush_tx();
+                if let Some(ref mut tr) = trace
+                    && let Some(t) = t_run
+                {
+                    tr.vcpu_run_ms = elapsed_ms(t);
+                }
                 return Ok(outcome);
+            }
+            if let Some(ref mut tr) = trace
+                && tr.time_to_exit_pkt_ms.is_none()
+                && self.devices.uart1.exit_signaled()
+                && let Some(t) = t_run
+            {
+                tr.time_to_exit_pkt_ms = Some(elapsed_ms(t));
             }
             if exit == VcpuExit::Canceled
                 && let Some(receiver) = input
@@ -329,16 +523,19 @@ pub fn boot_and_freeze_with_options(
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None, None)? {
+    match machine.run(None, None, None)? {
         RunExit::Freeze => {
             machine.devices.uart0.set_muted(false);
             let vcpu =
                 VcpuSnapshot::capture(&machine.vcpu, &machine.gic).map_err(io::Error::other)?;
+            let mailbox_ipa =
+                validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
             let state = SnapshotState::capture(
                 machine.memory.size(),
                 host_ticks(),
                 machine.vcpu.get_vtimer_offset().map_err(io::Error::other)?,
                 machine.vcpu.get_vtimer_mask().map_err(io::Error::other)?,
+                mailbox_ipa,
                 vcpu,
                 machine.gic.save_state().map_err(io::Error::other)?,
                 machine.devices.uart0.snapshot(),
@@ -395,9 +592,11 @@ pub fn cold_boot_and_run_with_io(
         .map_err(io::Error::other)?;
     {
         let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
-        match machine.run(None, deadline)? {
+        match machine.run(None, deadline, None)? {
             RunExit::Freeze => {
                 machine.devices.uart0.set_muted(false);
+                machine.mailbox_ipa =
+                    validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
             }
             RunExit::Shutdown(code) => {
                 return Err(io::Error::new(
@@ -413,13 +612,13 @@ pub fn cold_boot_and_run_with_io(
             }
         }
     }
-    machine.devices.uart1.uart.push_rx(&wake.encode());
+    inject_wake_packet(&mut machine, &wake)?;
     machine
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
 
-    run_machine_session(&mut machine, io_cfg.enable_stdin, deadline)
+    run_machine_session(&mut machine, io_cfg.enable_stdin, deadline, None)
 }
 
 fn boot_machine(
@@ -481,34 +680,114 @@ pub fn thaw_and_run_with_io(
     io_cfg: RunIo,
 ) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
+    let mut trace = io_cfg.trace_startup.map(|t0| StartupTrace {
+        cli_ms: elapsed_ms(t0),
+        ..StartupTrace::default()
+    });
+
+    let t_gic = trace.as_ref().map(|_| Instant::now());
     let params = Gic::parameters().map_err(io::Error::other)?;
+    if let Some(ref mut tr) = trace
+        && let Some(t) = t_gic
+    {
+        tr.gic_params_ms = elapsed_ms(t);
+    }
+
     let gic_compat = SnapshotGicCompat::from(&params);
     let (state, memory) = {
+        let t_open = trace.as_ref().map(|_| Instant::now());
         let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_open
+        {
+            tr.snapshot_open_ms = elapsed_ms(t);
+            tr.snapshot_manifest_ms = opened.timings.manifest_ms;
+            tr.snapshot_state_ms = opened.timings.state_ms;
+        }
+        let t_mmap = trace.as_ref().map(|_| Instant::now());
         let memory = GuestMemory::map_cow_fd(
             RAM_BASE,
             &opened.memory_file,
             opened.manifest.ram_size as usize,
         )?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_mmap
+        {
+            tr.mmap_cow_ms = elapsed_ms(t);
+        }
         // Release LOCK_SH once base.mem is mmap'd MAP_PRIVATE onto the validated file descriptor.
         (opened.state, memory)
     };
 
-    let mut machine = Machine::new(memory, params, io_cfg.stdout)?;
-    machine.restore_state(&state)?;
-    machine.devices.uart1.uart.push_rx(&wake.encode());
+    let mut machine = Machine::new_traced(memory, params, io_cfg.stdout, trace.as_mut())?;
+    machine.restore_state(&state, trace.as_mut())?;
+    let t_wake = trace.as_ref().map(|_| Instant::now());
+    inject_wake_packet(&mut machine, &wake)?;
     machine
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
+    if let Some(ref mut tr) = trace
+        && let Some(t) = t_wake
+    {
+        tr.restore_vtimer_uart_ms = elapsed_ms(t);
+    }
 
-    run_machine_session(&mut machine, io_cfg.enable_stdin, deadline)
+    let code = run_machine_session(&mut machine, io_cfg.enable_stdin, deadline, trace.as_mut())?;
+    let t_drop = trace.as_ref().map(|_| Instant::now());
+    drop(machine);
+    if let Some(mut tr) = trace {
+        if let Some(t) = t_drop {
+            tr.teardown_ms = elapsed_ms(t);
+        }
+        if let Some(t0) = io_cfg.trace_startup {
+            tr.total_ms = elapsed_ms(t0);
+        }
+        tr.print_stderr("thaw");
+    }
+    Ok(code)
+}
+
+fn validated_mailbox_ipa(memory: &GuestMemory, raw_ipa: Option<u64>) -> Option<u64> {
+    let ipa = raw_ipa?;
+    let base = memory.base_ipa();
+    let end = base.saturating_add(memory.size() as u64);
+    if ipa != 0
+        && ipa.is_multiple_of(MAILBOX_PAGE_SIZE as u64)
+        && ipa >= base
+        && ipa
+            .checked_add(MAILBOX_PAGE_SIZE as u64)
+            .is_some_and(|e| e <= end)
+    {
+        Some(ipa)
+    } else {
+        None
+    }
+}
+
+fn inject_wake_packet(machine: &mut Machine, wake: &WakePacket) -> io::Result<()> {
+    let encoded = wake.encode();
+    if let Some(ipa) = machine.mailbox_ipa
+        && encoded.len() <= MAILBOX_MAX_WAKE_BYTES
+    {
+        machine.memory.write_at_ipa(ipa, &[0u8; ExitPacket::SIZE])?;
+        machine
+            .memory
+            .write_at_ipa(ipa + MAILBOX_WAKE_OFFSET as u64, &encoded)?;
+        machine.devices.uart1.set_mailbox_active(true);
+        machine.devices.uart1.uart.push_rx(&[MAILBOX_DOORBELL]);
+    } else {
+        machine.devices.uart1.set_mailbox_active(false);
+        machine.devices.uart1.uart.push_rx(&encoded);
+    }
+    Ok(())
 }
 
 fn run_machine_session(
     machine: &mut Machine,
     enable_stdin: bool,
     deadline: Option<Instant>,
+    trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
     let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
     let mut pump = if enable_stdin {
@@ -517,7 +796,7 @@ fn run_machine_session(
         None
     };
     let rx = pump.as_ref().and_then(|p| p.receiver.as_ref());
-    let outcome = machine.run(rx, deadline);
+    let outcome = machine.run(rx, deadline, trace);
     if let Some(ref mut p) = pump {
         p.stop_and_join();
     }

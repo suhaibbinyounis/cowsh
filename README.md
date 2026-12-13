@@ -17,10 +17,10 @@ Boot a real ARM64 Linux kernel once, freeze its live memory and machine state, a
 
 <!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v0.1.1`, `Apple M4`, macOS `27.2.1`, `2026-12-13`):
-> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **15.4 ms** median / **17.7 ms** p95 / **19.8 ms** p99 (`n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **196.1 ms** median / **205.5 ms** p95 / **698.5 ms** p99 (`n=100`)
-> - **Speedup:** **12.7x** faster than cold boot
-> - **Initial snapshot freeze (`cowsh freeze`):** **392 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> - **CoW thaw from existing snapshot (`cowsh -s default -c true`):** **12.7 ms** median / **19.6 ms** p95 / **54.5 ms** p99 (`n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **194.2 ms** median / **203.2 ms** p95 / **214.5 ms** p99 (`n=100`)
+> - **Speedup:** **15.3x** faster than cold boot
+> - **Initial snapshot freeze (`cowsh freeze`):** **367 ms** one-time setup (sparse `base.mem`: `73M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 <!-- BENCHMARKS:END -->
 
 ## What Is `cowsh`?
@@ -85,16 +85,16 @@ Running Linux workloads on macOS typically forces a trade-off between warm reuse
 
 ## What `cowsh` Does Today (`v0.1.1`)
 
-- **Transactional snapshot engine (`COWSHST3`):**
+- **Transactional snapshot engine (`COWSHST4`):**
   - Reader/writer advisory locking (`LOCK_SH`/`LOCK_EX` on `.freeze-<name>.lock`) paired with macOS `RENAME_SWAP` atomic directory replacement (`--force`) and `dir_fd` + `openat(O_NOFOLLOW)` descriptor-bound `mmap` to close TOCTOU gaps between validation and restore.
-  - SHA-256 integrity digests for `base.mem`, `base.state`, kernel `Image`, and `initramfs.cpio.gz` alongside `cowsh snapshot verify <name>`.
+  - SHA-256 integrity digests for `base.mem`, `base.state`, kernel `Image`, and `initramfs.cpio.gz` alongside `cowsh snapshot verify <name>`, plus single-pass `mincore` sparse write/hashing during freeze.
   - Compatibility fingerprint validation (`format_version`, `vmm_version`, `device_layout_version`, `memory_page_size`, `vcpu_count`, `gic_version`, and live Hypervisor.framework GIC topology).
 - **Hardened base bundle bootstrap & installer:**
   - `cowsh` auto-downloads and verifies the pinned ARM64 Linux `7.3.8-0-virt` + BusyBox `1.38.0` + `cowsh-init` archive (`cowsh-base-arm64.tar.gz`) with archive member traversal/symlink validation and atomic installation.
   - `scripts/install.sh` validates release tarball members, verifies SHA-256 checksums, signs with bundled/pinned `entitlements.plist`, and verifies `codesign` entitlement presence before moving the binary into place.
 - **Zero-boot CoW thaw & diagnostics:**
-  - `cowsh` interactive shell and `cowsh -c "<cmd>"` with `MAP_PRIVATE` RAM mapping, GP/SIMD/sysreg + GICv3 + `ICC_*` restore, `mach_absolute_time()` vTimer drift compensation, `RNDADDENTROPY` kernel CSPRNG reseeding, bounded stdin backpressure, optional execution timeout watchdog (`-T, --timeout`), and PSCI `SYSTEM_OFF` shutdown.
-  - `cowsh freeze [--force]`, `cowsh snapshot list|inspect|verify|rm`, `cowsh --cold`, `cowsh doctor`, and `cowsh bench [-n ITERS]`.
+  - `cowsh` interactive shell and `cowsh -c "<cmd>"` with `MAP_PRIVATE` RAM mapping, optional `COWSHMB1` shared-memory control mailbox (`85` vs `384` MMIO exits on empty commands with automatic UART1 fallback), pre-opened `/dev/urandom` reseeding (`RNDADDENTROPY`), GP/SIMD/sysreg + GICv3 + `ICC_*` restore, `mach_absolute_time()` vTimer drift compensation, bounded stdin backpressure, optional execution timeout watchdog (`-T, --timeout`), and PSCI `SYSTEM_OFF` shutdown.
+  - `cowsh freeze [--force]`, `cowsh snapshot list|inspect|verify|rm`, `cowsh --cold`, `cowsh --trace-startup`, `cowsh doctor`, and `cowsh bench [-n ITERS]`.
 
 ## Install
 
@@ -170,8 +170,9 @@ cowsh snapshot inspect default
 cowsh snapshot verify default          # Verify compatibility + full SHA-256 of base.mem & base.state
 cowsh snapshot rm my-snap
 
-# Benchmark cold Linux boot vs Copy-on-Write thaw (default n=100)
+# Benchmark & profile startup phases (`cli`, `snapshot_open`, `vm_setup`, `state_restore`, `vcpu_run`, VM exits, `getrusage`)
 cowsh --cold -c "uname -r"
+cowsh --trace-startup -c "true"
 cowsh bench
 cowsh bench -n 200
 ```
@@ -181,11 +182,14 @@ cowsh bench -n 200
 - `COWSH_HOME`: Override runtime/snapshot storage directory (default `~/.cowsh`).
 - `COWSH_KERNEL` / `COWSH_INITRD`: Override kernel `Image` / initramfs paths during `freeze` or `--cold`.
 - `COWSH_BENCH_ITERS`: Override default iteration count for `cowsh bench` (default `100`).
+- `COWSH_TRACE_STARTUP=1`: Emit `--trace-startup` phase, VM exit, and `getrusage` telemetry to `stderr`.
 - `COWSH_DEBUG=1`: Print guest kernel boot console logs during `freeze` and `--cold`.
 
 ## Benchmarks
 
 `cowsh bench` measures full wall-clock time from host CLI process spawn to guest exit for identical commands (`--cold -c true` vs `-s default -c true`, `n=100` iterations each after snapshot preparation, Linux `7.3.8-0-virt`, 128 MiB guest RAM). These numbers establish `cowsh`'s own cold-boot vs CoW-thaw speedup on Apple M4; they are not cross-tool microbenchmarks against Docker, OrbStack, or `libkrun`.
+
+Use `--trace-startup` to inspect where time and memory go inside each run (separating the ~6.3 ms macOS process-spawn floor from ~8–9 ms of in-process restore/execution, `ru_minflt` CoW faults, and ~17.4 MiB peak host RSS).
 
 Every commit updating the codebase refreshes the callout at the top of this README via:
 
@@ -196,9 +200,9 @@ make bench-update
 ## How It Works
 
 1. **Native ARM64 execution:** Apple Silicon executes upstream ARM64 Linux machine code directly via `Hypervisor.framework` with zero binary translation.
-2. **Freeze once:** `cowsh freeze` cold-boots ARM64 Linux until guest `/init` (`cowsh-init`, PID 1) mounts pseudo-filesystems, installs BusyBox applets, configures serial lines, and writes `COWSHFRZ` to the control PL011 UART (`ttyAMA1`). The host captures sparse guest RAM (`base.mem`), vCPU GP/SIMD/system registers, vTimer state, GICv3 distributor/redistributor state (`hv_gic_state_get_data`), and `ICC_*` CPU interface registers (`base.state`), computes SHA-256 + CRC32 checksums, and publishes the snapshot directory atomically.
-3. **Copy-on-Write thaw:** On invocation, `cowsh` validates compatibility metadata and `base.state`, maps `base.mem` with `mmap(..., MAP_PRIVATE)`, restores vCPU/GIC/ICC state, compensates virtual timer drift via `mach_absolute_time()`, queues a binary `WakePacket` (64-byte CSPRNG seed, UTC time, terminal size, command, environment) on `ttyAMA1` RX + asserts SPI 2, and enters `hv_vcpu_run`.
-4. **Clean exit:** Guest `/init` wakes from `read(/dev/ttyAMA1)`, reseeds the kernel CSPRNG via `RNDADDENTROPY`, sets `CLOCK_REALTIME`, runs `/bin/sh` on `ttyAMA0`, drains output, writes `ExitPacket`, and powers off cleanly via PSCI `SYSTEM_OFF`.
+2. **Freeze once:** `cowsh freeze` cold-boots ARM64 Linux until guest `/init` (`cowsh-init`, PID 1) mounts pseudo-filesystems, installs BusyBox applets, pre-opens `/dev/urandom`, locks a 4 KiB mailbox page via `/proc/self/pagemap` (`COWSHMB1`), and writes `COWSHFRZ` to the control PL011 UART (`ttyAMA1`). The host captures sparse guest RAM (`base.mem` via single-pass `mincore` + SHA-256), vCPU GP/SIMD/system registers, vTimer state, GICv3 distributor/redistributor state (`hv_gic_state_get_data`), and `ICC_*` CPU interface registers (`base.state`), computes Slice-by-8 CRC-32 + SHA-256 checksums, and publishes the snapshot directory atomically.
+3. **Copy-on-Write thaw:** On invocation, `cowsh` acquires `LOCK_SH`, opens snapshot artifacts via `dir_fd` + `openat(O_NOFOLLOW)`, validates compatibility metadata and `base.state`, maps `base.mem` directly from the opened fd with `mmap(..., MAP_PRIVATE)`, restores vCPU/GIC/ICC state, compensates virtual timer drift via `mach_absolute_time()`, writes the binary `WakePacket` (64-byte CSPRNG seed, UTC time, terminal size, command, environment) into the guest mailbox page (falling back to PL011-1 RX FIFO for payloads `> 4032` bytes), rings the 1-byte `ttyAMA1` doorbell (`'M'`), and enters `hv_vcpu_run`.
+4. **Clean exit:** Guest `/init` wakes on `ttyAMA1`, reseeds the kernel CSPRNG via pre-opened `/dev/urandom` (`RNDADDENTROPY`), sets `CLOCK_REALTIME`, runs `/bin/sh` on `ttyAMA0`, drains output, writes CRC-protected `ExitPacket` to the mailbox (`'E'` doorbell muting `ttyAMA0`), and powers off cleanly via PSCI `SYSTEM_OFF`.
 
 ## Architecture
 
@@ -216,7 +220,7 @@ See [DESIGN.md](DESIGN.md) for the technical architecture, IPA memory map, and s
 - [x] Bare-metal `Hypervisor.framework` vCPU harness + `com.apple.security.hypervisor` signing
 - [x] Fixed guest IPA memory map and minimal Flattened Device Tree (FDT) builder
 - [x] PL011 UART MMIO device and interactive BusyBox ARM64 Linux boot
-- [x] Transactional, compatibility-checked snapshot serialization (`COWSHST3`, SHA-256 + CRC32)
+- [x] Transactional, compatibility-checked snapshot serialization (`COWSHST4`, SHA-256 + CRC32)
 - [x] `cowsh` CoW thaw via `MAP_PRIVATE` `mmap` + wall-clock `n=100` cold vs thaw benchmarks
 
 ### Milestone 002: Real Unix Ergonomics

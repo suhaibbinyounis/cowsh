@@ -5,16 +5,16 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cowsh_hv::{GP_REGS_ALL, Gic, GicParams, HvError, Reg, SimdFpReg, Vcpu, gic_icc_reg, sys_reg};
 use serde::{Deserialize, Serialize};
 
 use crate::devices::pl011::Pl011State;
-use crate::layout::HOST_PAGE_SIZE;
+use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
 use crate::memory::GuestMemory;
-use crate::protocol::crc32;
-use crate::sha256::{sha256_hex, sha256_reader_hex};
+use crate::protocol::{MAILBOX_PAGE_SIZE, crc32};
+use crate::sha256::{Sha256, sha256_hex, sha256_reader_hex};
 
 const RENAME_SWAP: libc::c_uint = 0x0000_0002;
 const RENAME_EXCL: libc::c_uint = 0x0000_0004;
@@ -27,15 +27,17 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
 pub const DEVICE_LAYOUT_VERSION: u32 = 1;
 pub const HOST_OS_MINIMUM: &str = "15.0";
 pub const GIC_VERSION: u32 = 3;
 pub const VCPU_COUNT: u32 = 1;
 
-const STATE_MAGIC: &[u8; 8] = b"COWSHST3";
+const STATE_MAGIC: &[u8; 8] = b"COWSHST4";
 const STATE_VERSION: u32 = SNAPSHOT_FORMAT_VERSION;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const MINCORE_TOUCHED_MASK: u8 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
+static ZERO_HOST_PAGE: [u8; HOST_PAGE_SIZE] = [0u8; HOST_PAGE_SIZE];
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +204,7 @@ pub struct SnapshotState {
     pub host_freeze_tick: u64,
     pub vtimer_offset: u64,
     pub vtimer_masked: bool,
+    pub mailbox_ipa: Option<u64>,
     pub vcpu: VcpuSnapshot,
     pub gic: Vec<u8>,
     pub uart0: Pl011State,
@@ -215,6 +218,7 @@ impl SnapshotState {
         host_freeze_tick: u64,
         vtimer_offset: u64,
         vtimer_masked: bool,
+        mailbox_ipa: Option<u64>,
         vcpu: VcpuSnapshot,
         gic: Vec<u8>,
         uart0: Pl011State,
@@ -225,6 +229,7 @@ impl SnapshotState {
             host_freeze_tick,
             vtimer_offset,
             vtimer_masked,
+            mailbox_ipa,
             vcpu,
             gic,
             uart0,
@@ -240,6 +245,7 @@ impl SnapshotState {
         put_u64(&mut out, self.host_freeze_tick);
         put_u64(&mut out, self.vtimer_offset);
         out.push(u8::from(self.vtimer_masked));
+        put_u64(&mut out, self.mailbox_ipa.unwrap_or(0));
         put_u32(&mut out, VCPU_COUNT);
         for value in self.vcpu.gp_regs {
             put_u64(&mut out, value);
@@ -305,7 +311,7 @@ impl SnapshotState {
         }
         let mut c = Cursor::new(&bytes[..checksum_at]);
         let magic = c.take(8)?;
-        if magic == b"COWSHST1" || magic == b"COWSHST2" {
+        if magic == b"COWSHST1" || magic == b"COWSHST2" || magic == b"COWSHST3" {
             return Err(invalid(
                 "outdated snapshot state format; rebuild it with `cowsh freeze <name> --force`",
             ));
@@ -326,6 +332,22 @@ impl SnapshotState {
             0 => false,
             1 => true,
             _ => return Err(invalid("invalid vtimer mask value")),
+        };
+        let mailbox_raw = c.u64()?;
+        let mailbox_ipa = if mailbox_raw == 0 {
+            None
+        } else {
+            let aligned = mailbox_raw.is_multiple_of(MAILBOX_PAGE_SIZE as u64);
+            let in_bounds = mailbox_raw >= RAM_BASE
+                && mailbox_raw
+                    .checked_add(MAILBOX_PAGE_SIZE as u64)
+                    .is_some_and(|end| end <= RAM_BASE.saturating_add(ram_size));
+            if !aligned || !in_bounds {
+                return Err(invalid(
+                    "snapshot mailbox IPA is out of bounds or unaligned",
+                ));
+            }
+            Some(mailbox_raw)
         };
         if c.u32()? != VCPU_COUNT {
             return Err(invalid("only single-vCPU snapshots are supported"));
@@ -380,6 +402,7 @@ impl SnapshotState {
             host_freeze_tick,
             vtimer_offset,
             vtimer_masked,
+            mailbox_ipa,
             vcpu: VcpuSnapshot {
                 gp_regs,
                 simd_regs,
@@ -461,11 +484,18 @@ impl Drop for SnapshotLock {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnapshotOpenTimings {
+    pub manifest_ms: f64,
+    pub state_ms: f64,
+}
+
 /// Validated snapshot handles bound via `dir_fd` + `openat(O_NOFOLLOW)` under `LOCK_SH`.
 pub struct OpenedSnapshot {
     pub manifest: SnapshotManifest,
     pub state: SnapshotState,
     pub memory_file: File,
+    pub timings: SnapshotOpenTimings,
     _lock: Option<SnapshotLock>,
 }
 
@@ -528,12 +558,11 @@ pub(crate) fn write_snapshot_locked(
     let state_path = staging_dir.join("base.state");
     let manifest_path = staging_dir.join("manifest.json");
 
-    let memory_sha256 = sha256_hex(memory.as_slice());
     let mut mem_file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&memory_path)?;
-    write_sparse_pages(&mut mem_file, memory.as_slice())?;
+    let memory_sha256 = write_sparse_and_hash(&mut mem_file, memory)?;
     mem_file.sync_all()?;
     drop(mem_file);
 
@@ -631,36 +660,66 @@ pub fn remove_snapshot_dir(dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(&trash_dir)
 }
 
-/// Writes guest RAM as a sparse APFS file by skipping all-zero 16 KB host pages.
-fn write_sparse_pages(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    let mut offset = 0usize;
+/// Writes guest RAM sparsely (skipping zero 16 KB host pages) and computes SHA-256 in a single
+/// pass. Uses `mincore(2)` on anonymous VM allocations so untouched pages stay un-faulted.
+fn write_sparse_and_hash(file: &mut File, memory: &GuestMemory) -> io::Result<String> {
+    let bytes = memory.as_slice();
     let total = bytes.len();
+    let page_count = total.div_ceil(HOST_PAGE_SIZE);
+    let mut incore = if memory.is_anonymous() {
+        let mut vec = vec![0u8; page_count];
+        let rc = unsafe { libc::mincore(memory.host_ptr().cast(), total, vec.as_mut_ptr().cast()) };
+        if rc == 0 { Some(vec) } else { None }
+    } else {
+        None
+    };
+
+    let mut hasher = Sha256::new();
+    let mut offset = 0usize;
+    let mut page_idx = 0usize;
     while offset < total {
-        // Find start of next non-zero 16 KB page.
+        // Find start of next non-zero 16 KB page, hashing skipped holes using static ZERO_HOST_PAGE.
         while offset < total {
             let end = (offset + HOST_PAGE_SIZE).min(total);
-            if !is_all_zero(&bytes[offset..end]) {
+            let page_len = end - offset;
+            if !page_is_zero(&bytes[offset..end], incore.as_deref(), page_idx) {
                 break;
             }
+            hasher.update(&ZERO_HOST_PAGE[..page_len]);
             offset = end;
+            page_idx += 1;
         }
         if offset >= total {
             break;
         }
-        // Coalesce contiguous non-zero pages into one write_all call.
+        // Coalesce contiguous non-zero pages into one write_all and one SHA-256 update.
         let run_start = offset;
         while offset < total {
             let end = (offset + HOST_PAGE_SIZE).min(total);
-            if is_all_zero(&bytes[offset..end]) {
+            if page_is_zero(&bytes[offset..end], incore.as_deref(), page_idx) {
                 break;
             }
             offset = end;
+            page_idx += 1;
         }
+        let chunk = &bytes[run_start..offset];
+        hasher.update(chunk);
         file.seek(SeekFrom::Start(run_start as u64))?;
-        file.write_all(&bytes[run_start..offset])?;
+        file.write_all(chunk)?;
     }
+    let _ = &mut incore;
     file.set_len(total as u64)?;
-    Ok(())
+    Ok(hasher.finalize_hex())
+}
+
+fn page_is_zero(slice: &[u8], incore: Option<&[u8]>, page_idx: usize) -> bool {
+    if let Some(flags) = incore
+        && let Some(&flag) = flags.get(page_idx)
+        && (flag & MINCORE_TOUCHED_MASK) == 0
+    {
+        return true;
+    }
+    is_all_zero(slice)
 }
 
 fn is_all_zero(slice: &[u8]) -> bool {
@@ -699,22 +758,28 @@ pub(crate) fn open_snapshot_unlocked(
     dir: &Path,
     expected_gic: Option<&SnapshotGicCompat>,
 ) -> io::Result<OpenedSnapshot> {
+    let t0 = Instant::now();
     let dir_fd = open_dir_nofollow(dir)?;
     let manifest_bytes = read_bounded_at(&dir_fd, "manifest.json", 256 * 1024)?;
-    let raw_value: serde_json::Value =
-        serde_json::from_slice(&manifest_bytes).map_err(io::Error::other)?;
-    if let Some(version) = raw_value.get("format_version").and_then(|v| v.as_u64())
-        && version != u64::from(STATE_VERSION)
-    {
-        return Err(invalid(format!(
-            "unsupported snapshot format version {version} (expected {STATE_VERSION}); rebuild with `cowsh freeze <name> --force`"
-        )));
-    }
-    let manifest: SnapshotManifest =
-        serde_json::from_value(raw_value).map_err(|e| invalid(format!("invalid manifest: {e}")))?;
+    let manifest: SnapshotManifest = match serde_json::from_slice(&manifest_bytes) {
+        Ok(m) => m,
+        Err(err) => {
+            if let Ok(raw_value) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes)
+                && let Some(version) = raw_value.get("format_version").and_then(|v| v.as_u64())
+                && version != u64::from(STATE_VERSION)
+            {
+                return Err(invalid(format!(
+                    "unsupported snapshot format version {version} (expected {STATE_VERSION}); rebuild with `cowsh freeze <name> --force`"
+                )));
+            }
+            return Err(invalid(format!("invalid manifest: {err}")));
+        }
+    };
 
     validate_manifest_compat(&manifest, expected_gic)?;
+    let manifest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let t_state = Instant::now();
     let state_bytes = read_bounded_at(&dir_fd, &manifest.state_file, MAX_STATE_BYTES)?;
     let actual_state_sha = sha256_hex(&state_bytes);
     if !actual_state_sha.eq_ignore_ascii_case(&manifest.state_sha256) {
@@ -738,10 +803,15 @@ pub(crate) fn open_snapshot_unlocked(
             manifest.ram_size
         )));
     }
+    let state_ms = t_state.elapsed().as_secs_f64() * 1000.0;
     Ok(OpenedSnapshot {
         manifest,
         state,
         memory_file,
+        timings: SnapshotOpenTimings {
+            manifest_ms,
+            state_ms,
+        },
         _lock: None,
     })
 }
@@ -809,8 +879,8 @@ fn read_bounded_at(dir_fd: &File, name: &str, max_bytes: usize) -> io::Result<Ve
             "snapshot component `{name}` exceeds maximum supported size ({max_bytes} bytes)"
         )));
     }
-    let mut out = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut out)?;
+    let mut out = vec![0u8; len as usize];
+    file.read_exact(&mut out)?;
     Ok(out)
 }
 
@@ -1039,6 +1109,7 @@ mod tests {
             1234,
             56,
             false,
+            None,
             VcpuSnapshot {
                 gp_regs: [0; 33],
                 simd_regs: [0; 32],
@@ -1058,15 +1129,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cowsh-sparse-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.mem");
-        let mut buf = vec![0u8; HOST_PAGE_SIZE * 6];
-        buf[HOST_PAGE_SIZE + 17] = 0xAB;
-        buf[HOST_PAGE_SIZE * 4 + 100] = 0xCD;
-        {
+        let size = HOST_PAGE_SIZE * 6;
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, size).unwrap();
+        mem.as_mut_slice()[HOST_PAGE_SIZE + 17] = 0xAB;
+        mem.as_mut_slice()[HOST_PAGE_SIZE * 4 + 100] = 0xCD;
+        let expected_sha = sha256_hex(mem.as_slice());
+        let actual_sha = {
             let mut f = File::create(&path).unwrap();
-            write_sparse_pages(&mut f, &buf).unwrap();
-        }
+            write_sparse_and_hash(&mut f, &mem).unwrap()
+        };
+        assert_eq!(actual_sha, expected_sha);
         let read_back = fs::read(&path).unwrap();
-        assert_eq!(read_back, buf);
+        assert_eq!(read_back, mem.as_slice());
         let _ = fs::remove_dir_all(&dir);
     }
 

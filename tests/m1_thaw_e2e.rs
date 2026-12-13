@@ -58,6 +58,7 @@ fn run_captured_thaw(snap_dir: &Path, cmd: &str) -> (i32, String) {
             stdout: Box::new(SharedBuffer(Arc::clone(&out))),
             enable_stdin: false,
             timeout: None,
+            trace_startup: None,
         },
     )
     .expect("thaw_and_run_with_io failed");
@@ -277,10 +278,17 @@ fn m1_freeze_and_cow_thaw_end_to_end() {
             stdout: Box::new(io::sink()),
             enable_stdin: false,
             timeout: Some(Duration::from_millis(200)),
+            trace_startup: None,
         },
     )
     .unwrap_err();
     assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
     verify_snapshot(&snap_dir, Some(&gic_compat))
         .expect("backing snapshot modified or corrupted after thaws");
+
+    // 10. Verify >4 KB wake payloads fall back cleanly to UART1 control channel.
+    let padding = "x".repeat(5000);
+    let (big_code, big_out) = run_captured_thaw(&snap_dir, &format!("_p='{padding}'; echo BIG_OK"));
+    assert_eq!(big_code, 0);
+    assert_eq!(big_out.trim(), "BIG_OK");
 }

@@ -17,6 +17,7 @@ pub struct GuestMemory {
     ptr: NonNull<u8>,
     size: usize,
     base_ipa: u64,
+    is_anonymous: bool,
 }
 
 unsafe impl Send for GuestMemory {}
@@ -44,6 +45,7 @@ impl GuestMemory {
             ptr: nn,
             size,
             base_ipa,
+            is_anonymous: true,
         })
     }
 
@@ -102,6 +104,7 @@ impl GuestMemory {
             ptr: nn,
             size,
             base_ipa,
+            is_anonymous: false,
         })
     }
 
@@ -121,6 +124,10 @@ impl GuestMemory {
 
     pub fn base_ipa(&self) -> u64 {
         self.base_ipa
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.is_anonymous
     }
 
     pub fn size(&self) -> usize {

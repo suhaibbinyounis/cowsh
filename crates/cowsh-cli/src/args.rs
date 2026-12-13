@@ -8,6 +8,7 @@ pub enum Action {
         cold: bool,
         memory_mb: usize,
         timeout_secs: Option<f64>,
+        trace_startup: bool,
     },
     Freeze {
         name: String,
@@ -43,6 +44,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             cold: false,
             memory_mb: 128,
             timeout_secs: None,
+            trace_startup: false,
         }),
         Some("--help" | "-h" | "help") => Ok(Action::Help),
         Some("--version" | "-V") => Ok(Action::Version),
@@ -60,6 +62,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut cold = false;
     let mut memory_mb = 128usize;
     let mut timeout_secs = None;
+    let mut trace_startup = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
@@ -74,6 +77,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                     args.next().ok_or("missing value for --timeout")?,
                 )?);
             }
+            "--trace-startup" => trace_startup = true,
             "--" => {
                 if args.next().is_some() {
                     return Err("use `-c` to pass a command string".into());
@@ -89,6 +93,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         cold,
         memory_mb,
         timeout_secs,
+        trace_startup,
     })
 }
 
@@ -234,6 +239,7 @@ OPTIONS:
     --initrd PATH         Initramfs for freeze
     -m, --memory MB       Guest RAM size in MiB (default: 128)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
+    --trace-startup       Print phase-by-phase restore, exit, and memory fault timings to stderr
     -f, --force           Replace an existing snapshot atomically during freeze
     -h, --help            Show this help
 
@@ -274,8 +280,15 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        match parse_vec(&["-T", "2.5", "-c", "true"]).unwrap() {
-            Action::Run { timeout_secs, .. } => assert_eq!(timeout_secs, Some(2.5)),
+        match parse_vec(&["-T", "2.5", "--trace-startup", "-c", "true"]).unwrap() {
+            Action::Run {
+                timeout_secs,
+                trace_startup,
+                ..
+            } => {
+                assert_eq!(timeout_secs, Some(2.5));
+                assert!(trace_startup);
+            }
             other => panic!("unexpected action: {other:?}"),
         }
     }

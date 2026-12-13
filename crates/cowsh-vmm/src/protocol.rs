@@ -1,6 +1,12 @@
 use std::io;
 
 pub const FREEZE_MAGIC: &[u8; 8] = b"COWSHFRZ";
+pub const MAILBOX_MAGIC: &[u8; 8] = b"COWSHMB1";
+pub const MAILBOX_DOORBELL: u8 = b'M';
+pub const MAILBOX_EXIT_DOORBELL: u8 = b'E';
+pub const MAILBOX_WAKE_OFFSET: usize = 64;
+pub const MAILBOX_PAGE_SIZE: usize = 4096;
+pub const MAILBOX_MAX_WAKE_BYTES: usize = MAILBOX_PAGE_SIZE - MAILBOX_WAKE_OFFSET;
 pub const WAKE_MAGIC: &[u8; 8] = b"COWSHWK1";
 pub const EXIT_MAGIC: &[u8; 8] = b"COWSHEX1";
 
@@ -203,15 +209,56 @@ impl ExitPacket {
     }
 }
 
-/// Standard IEEE 802.3 CRC-32 checksum.
+const fn generate_crc32_table() -> [[u32; 256]; 8] {
+    let mut table = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = table[t - 1][idx];
+            table[t][idx] = (prev >> 8) ^ table[0][(prev & 0xff) as usize];
+            idx += 1;
+        }
+        t += 1;
+    }
+    table
+}
+
+static CRC32_TABLES: [[u32; 256]; 8] = generate_crc32_table();
+
+/// Standard IEEE 802.3 CRC-32 checksum using compile-time slice-by-8 tables.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        crc ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let upper = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(crc & 0xff) as usize]
+            ^ CRC32_TABLES[6][((crc >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[5][((crc >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[4][((crc >> 24) & 0xff) as usize]
+            ^ CRC32_TABLES[3][(upper & 0xff) as usize]
+            ^ CRC32_TABLES[2][((upper >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((upper >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][((upper >> 24) & 0xff) as usize];
+    }
+    for &b in remainder {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize];
     }
     !crc
 }

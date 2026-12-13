@@ -2,12 +2,15 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::devices::pl011::Pl011;
-use crate::protocol::{EXIT_MAGIC, ExitPacket, FREEZE_MAGIC};
+use crate::protocol::{EXIT_MAGIC, ExitPacket, FREEZE_MAGIC, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC};
 
 #[derive(Default)]
 struct ControlEvents {
     buf: Vec<u8>,
     freeze_requested: bool,
+    mailbox_active: bool,
+    mailbox_ipa: Option<u64>,
+    mailbox_exit_signaled: bool,
     exit_code: Option<i32>,
 }
 
@@ -20,7 +23,22 @@ impl Write for ControlSink {
         let mut guard = self.events.lock().unwrap();
         guard.buf.extend_from_slice(data);
 
-        if guard.buf.ends_with(FREEZE_MAGIC) {
+        if guard.mailbox_active && data.contains(&MAILBOX_EXIT_DOORBELL) {
+            guard.mailbox_exit_signaled = true;
+            guard.buf.clear();
+        } else if guard.buf.ends_with(FREEZE_MAGIC) {
+            let prefix_len = MAILBOX_MAGIC.len() + 8;
+            let total_needed = prefix_len + FREEZE_MAGIC.len();
+            if guard.buf.len() >= total_needed {
+                let start = guard.buf.len() - total_needed;
+                if &guard.buf[start..start + MAILBOX_MAGIC.len()] == MAILBOX_MAGIC {
+                    let ipa_bytes: [u8; 8] = guard.buf
+                        [start + MAILBOX_MAGIC.len()..start + prefix_len]
+                        .try_into()
+                        .unwrap();
+                    guard.mailbox_ipa = Some(u64::from_le_bytes(ipa_bytes));
+                }
+            }
             guard.freeze_requested = true;
             guard.buf.clear();
         } else if let Some(pos) = find_subslice(&guard.buf, EXIT_MAGIC)
@@ -76,6 +94,19 @@ impl ControlUart {
         flag
     }
 
+    pub fn mailbox_ipa(&self) -> Option<u64> {
+        self.events.lock().unwrap().mailbox_ipa
+    }
+
+    pub fn set_mailbox_active(&self, active: bool) {
+        self.events.lock().unwrap().mailbox_active = active;
+    }
+
+    pub fn exit_signaled(&self) -> bool {
+        let guard = self.events.lock().unwrap();
+        guard.exit_code.is_some() || guard.mailbox_exit_signaled
+    }
+
     pub fn exit_code(&self) -> Option<i32> {
         self.events.lock().unwrap().exit_code
     }
@@ -104,5 +135,22 @@ mod tests {
             ctl.uart.write(0x000, 4, b as u64);
         }
         assert_eq!(ctl.exit_code(), Some(7));
+    }
+
+    #[test]
+    fn parses_optional_mailbox_ipa_before_freeze() {
+        let mut ctl = ControlUart::new();
+        let ipa: u64 = 0x4123_4000;
+        for &b in MAILBOX_MAGIC {
+            ctl.uart.write(0x000, 4, u64::from(b));
+        }
+        for b in ipa.to_le_bytes() {
+            ctl.uart.write(0x000, 4, u64::from(b));
+        }
+        for &b in FREEZE_MAGIC {
+            ctl.uart.write(0x000, 4, u64::from(b));
+        }
+        assert!(ctl.take_freeze_requested());
+        assert_eq!(ctl.mailbox_ipa(), Some(ipa));
     }
 }
