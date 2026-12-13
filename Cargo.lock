@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cowsh-cli"
-version = "0.1.1"
+version = "0.1.2-dev"
 dependencies = [
  "cowsh-hv",
  "cowsh-vmm",
@@ -14,15 +14,15 @@ dependencies = [
 
 [[package]]
 name = "cowsh-fdt"
-version = "0.1.1"
+version = "0.1.2-dev"
 
 [[package]]
 name = "cowsh-hv"
-version = "0.1.1"
+version = "0.1.2-dev"
 
 [[package]]
 name = "cowsh-vmm"
-version = "0.1.1"
+version = "0.1.2-dev"
 dependencies = [
  "cowsh-fdt",
  "cowsh-hv",

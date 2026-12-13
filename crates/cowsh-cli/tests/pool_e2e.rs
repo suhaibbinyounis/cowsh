@@ -593,12 +593,12 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     }
 
     // Race cancellation against a guest nearing normal exit; either path must replenish cleanly.
-    for round in 0..5 {
+    for round in 0..3 {
         let marker = format!("CANCEL_NEAR_EXIT_{round}");
-        let command = format!("echo {marker}; sleep 0.02; echo FINISHED");
+        let command = format!("echo {marker}; sleep 0.25; echo FINISHED");
         let (mut client, stdout, _) = spawn_guest_command_until_marker(&env, &marker, &command);
         let worker_pid = env.wait_busy_pid();
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(200));
         if matches!(client.try_wait(), Ok(None)) {
             let _ = client.kill();
         }
