@@ -10,6 +10,20 @@ const CONTENT_DIR = path.join(__dirname, "content");
 const ASSETS_DIR = path.join(__dirname, "assets");
 const DIST_DIR = path.join(__dirname, "dist");
 
+const ANALYTICS_HEAD_HTML = `  <script async src="https://www.googletagmanager.com/gtm.js?id=GTM-57SJ7WR9"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+  </script>
+  <script type="text/javascript">
+    (function(c,l,a,r,i,t,y){
+        c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};
+        t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;
+        y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);
+    })(window, document, "clarity", "script", "zst3nn60x4");
+  </script>`;
+
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
@@ -502,6 +516,7 @@ function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix }) 
     })();
   </script>
   <link rel="stylesheet" href="${rootPrefix}assets/style.css">
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -636,6 +651,7 @@ function renderNotFoundHtml() {
   <title>Page Not Found — ${escapeHtml(SITE.name)}</title>
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./assets/style.css">
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
   <main id="main-content" class="not-found">
