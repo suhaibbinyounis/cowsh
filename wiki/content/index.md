@@ -19,11 +19,11 @@ keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, v
 Install the latest signed release and run your first Linux command:
 
 ```bash
-# Install latest tagged release (v0.2.0) via Homebrew or curl script:
+# Install latest tagged release (v0.3.0) via Homebrew or 7-step progress curl script:
 brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh && brew install cowsh
-# Or build latest Milestone 003 (0.3.0) directly from main HEAD:
+# Or build HEAD directly from main:
 # brew install --HEAD suhaibbinyounis/cowsh/cowsh
-# Or zero-dependency curl installer (v0.2.0):
+# Or zero-dependency curl installer (resolves latest v* release with live progress):
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 
 # First invocation downloads the verified Linux 6.12.11 bundle, freezes `default`, and runs uname

@@ -31,18 +31,18 @@ Look for `kern.hv_support: 1` and `arm64`.
 
 ### Homebrew
 
-Tap the repository directly (`Formula/cowsh.rb` applies `codesign` with `entitlements.plist` during installation). `brew install cowsh` installs the latest tagged binary release (`v0.2.0`), while `--HEAD` builds `main` (`0.3.0`, Milestone 003) from source using Rust:
+Tap the repository directly (`Formula/cowsh.rb` applies `codesign` with `entitlements.plist` during installation). `brew install cowsh` installs the latest tagged binary release, while `--HEAD` builds `main` from source using Rust:
 
 ```bash
 brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh
 brew install cowsh
-# Or build Milestone 003 HEAD from main:
+# Or build HEAD from main:
 # brew install --HEAD suhaibbinyounis/cowsh/cowsh
 ```
 
 ### One-line install script
 
-The install script downloads `cowsh-darwin-arm64.tar.gz`, verifies its SHA-256 checksum, checks archive paths safely, applies the Hypervisor entitlement with `codesign`, installs to `/usr/local/bin`, and runs `cowsh doctor`:
+The install script runs a clear 7-step flow: checks macOS 15+ arm64 prerequisites, resolves the newest stable `v*` release carrying `cowsh-darwin-arm64.tar.gz` via the GitHub Releases API (with `Cache-Control: no-cache`, falling back to a cache-busted `/releases/latest` probe if rate-limited), downloads directly from the immutable release tag URL with live `curl` progress (size, speed, ETA, and final transfer summary), verifies the SHA-256 checksum and archive entries, signs the binary with `com.apple.security.hypervisor`, stops any running worker pool before replacing `/usr/local/bin/cowsh`, warns if another `cowsh` earlier on `PATH` shadows the new install, and runs `cowsh doctor`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
@@ -52,31 +52,26 @@ Install into `~/.local/bin` (without `sudo`) or pin a specific version with envi
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | \
-  COWSH_VERSION=v0.2.0 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
+  COWSH_VERSION=v0.3.0 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Verify the install and run your first Linux command:
 
 ```bash
+cowsh --version
 cowsh doctor
 cowsh -c "uname -a"
-```
-
-### Release checksum (`v0.2.0`)
-
-```text
-0f1e2e4dd9b77e75d439963f11e713028ad0d46f4a59ce1888ce1bd6b8a7d661  cowsh-darwin-arm64.tar.gz
 ```
 
 ## Updating cowsh
 
 ### Self-update (`cowsh --update`)
 
-On builds from `main` (and releases after `v0.2.0`), `cowsh` updates itself atomically—downloading the tarball, verifying its SHA-256 digest and archive entries, signing with `com.apple.security.hypervisor`, stopping running pools, replacing the binary, refreshing any outdated plain `default` snapshot, and running `cowsh doctor`:
+On `v0.3.0` and builds from `main`, `cowsh` updates itself atomically with `Cache-Control: no-cache` release probing, live download progress, and step-by-step status output (verifying SHA-256 and archive entries, signing with `com.apple.security.hypervisor`, stopping running pools, replacing the binary, refreshing any outdated plain `default` snapshot, and running `cowsh doctor`):
 
 ```bash
 cowsh --update                 # or: cowsh update
-cowsh --update --version v0.2.0
+cowsh --update --version v0.3.0
 cowsh --update --refresh       # also clears ~/.cowsh/kernels/linux-arm64 and rebuilds `default`
 cowsh --update --force         # reinstall even when already on the latest tag
 ```

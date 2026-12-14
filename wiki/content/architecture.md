@@ -59,3 +59,12 @@ Apple Silicon manages host virtual memory in **16 KiB pages** (`HOST_PAGE_SIZE =
 
 > [!IMPORTANT]
 > `RNDADDENTROPY` reseeds Linux's kernel CSPRNG (`getrandom()`, `/dev/urandom`, `/proc/sys/kernel/random/uuid`) on every VM restore. Note that any application PRNG state already initialized in userspace *before* a freeze would remain inherited until re-seeded in userspace.
+
+## VMM execution hot path (`exit.rs`, `lib.rs`, `devices/mod.rs`)
+
+To keep VM exits and I/O overhead minimal during short-lived runs:
+
+* **Event-driven WFI wakeup (`WfiWake`):** Instead of polling on fixed sleeps when a guest vCPU executes `WFI`, `wait_for_wfi_or_timer` waits on a `Mutex<u64>` + `Condvar` epoch (`WfiWake`) bounded by the next vTimer deadline. Host I/O pumps (`StdinPump`, `NetPump`), `RunWatchdog`, and stop/cancel guards bump the epoch and notify the condvar so waiting vCPUs wake immediately.
+* **Atomic I/O gating (`io_pending`):** `Machine::run` checks an `Arc<AtomicBool>` before acquiring the device mutex, calling `process_virtio`, or syncing IRQ lines on each exit, avoiding redundant lock/IRQ work when no host I/O is pending.
+* **Single-pass MMIO dispatch & write gating:** `DeviceBus::try_read` and `DeviceBus::try_write` resolve MMIO ranges in a single pass, and `dev.process_virtio(memory)` runs only on MMIO writes (`access.is_write`).
+* **Release build optimizations:** Release builds enable `lto = "fat"` and `panic = "abort"` in `Cargo.toml` for cross-crate inlining across `cowsh-hv`, `cowsh-vmm`, and `cowsh-sdk`.

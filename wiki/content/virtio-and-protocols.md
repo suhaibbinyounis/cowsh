@@ -16,7 +16,7 @@ related:
 
 ## Hardened split virtqueues (`virtio_queue.rs`)
 
-Before copying or allocating host memory on any device request, `virtio_queue.rs` checks every descriptor address range `[addr, addr + len)` against valid guest RAM bounds with checked arithmetic and fallible `try_reserve()` allocations:
+Before copying or allocating host memory on any device request, `virtio_queue.rs` checks every descriptor address range `[addr, addr + len)` against valid guest RAM bounds with checked arithmetic and fallible `try_reserve()` allocations. Descriptor chains up to 8 segments stay stack-allocated in `SegList::Inline` (spilling to `Vec` only for longer chains), `read_all_bounded` copies directly from guest RAM slices without zero-fill `resize`, and `write_slices` / `push_used` batch relaxed DMA writes (`write_dma_relaxed_at_ipa`) behind a single `Release` fence before updating `used_idx`:
 
 * `MAX_VIRTQ_INDIRECT_DESCS = 1024`
 * `MAX_VIRTQ_CHAIN_BYTES = 16 MiB`
@@ -26,7 +26,7 @@ Before copying or allocating host memory on any device request, `virtio_queue.rs
 
 ## `virtio-vsock` (`0x0A00_0000`, Slot 0, SPI 16)
 
-Guest `/init` connects on port `1024` between guest CID `3` and host CID `2` across three queues (`RX`, `TX`, `Event`), with credit flow control (`HOST_BUF_ALLOC = 256 KiB`, credit update threshold `64 KiB`, max RX chunk `32 KiB`).
+Guest `/init` connects on port `1024` between guest CID `3` and host CID `2` across three queues (`RX`, `TX`, `Event`), with credit flow control (`HOST_BUF_ALLOC = 256 KiB`, credit update threshold `64 KiB`, max RX chunk `32 KiB`). Single-segment TX chains read directly from guest RAM (`host_slice_at_ipa`) without copying into a scratch vector, and RX delivery writes directly from `outbound_stream.as_slices()` into guest descriptors.
 
 ### Length-prefixed stream frames (`VS_FRAME_*`)
 
@@ -54,6 +54,10 @@ Every frame starts with `[kind: u8][payload_len: u32 LE]`, processed incremental
 8. `crc32`: `u32` LE checksum across preceding bytes
 
 </details>
+
+## `virtio-blk` (`0x0A00_4000`, Slot 1, SPI 17)
+
+When a snapshot or run attaches an ext4 disk, `virtio_blk.rs` services read and write chains directly against guest RAM using scatter/gather `libc::preadv` and `libc::pwritev` without intermediate host scratch buffers. Ephemeral CoW disk clones (`!keep_disk`) skip `sync_data()` on `VIRTIO_BLK_T_FLUSH` and teardown, while `--keep-disk` runs preserve full flush durability.
 
 ## `virtio-net` user-space NAT (`0x0A00_8000`, Slot 2, SPI 18)
 

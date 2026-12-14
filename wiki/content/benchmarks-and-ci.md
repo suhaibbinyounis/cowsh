@@ -30,6 +30,14 @@ Measured **2026-12-14** on **Apple M4**, **macOS 27.2.1** (`26B131`), guest **Li
 
 Cold and thaw runs interleave pairwise (`n=100`, alternating which runs first). Percentiles (`p95`, `p99`) use nearest rank; even-sized medians average the two middle samples.
 
+### Post-optimization M4 verification (`v0.3.0`, commit `a0da3c5`, 2026-12-14)
+
+Measured on the same Apple M4 after enabling fat LTO + `panic = "abort"`, event-driven `WfiWake` / `io_pending` exit gating, stack-allocated `SegList`, zero-copy `virtio-blk`/`virtio-vsock`, and `posix_spawn` + `kqueue` pool lifecycle:
+
+* **Built-in `cowsh bench --iters 20`:** Cold boot median **72.4 ms** (p95 **76.0 ms**, min **69.5 ms**); daemonless CoW thaw median **13.8 ms** (min **12.0 ms**, p95 **14.9 ms**, **5.2x** speedup vs. cold).
+* **Warm-cache `--trace-startup -c "echo hi"`:** `vcpu_run` **2.011 ms**, `total_in_process` **6.186 ms**, `minflt=1300`, `maxrss=14.80 MiB` (down from 2.294–2.733 ms `vcpu_run`, `minflt=1313`, `maxrss=15.03 MiB` before `a0da3c5`).
+* **Pool shutdown (`cowsh pool stop`, 3 runs per pool size):** Median **7.46 ms** (size 4), **8.10 ms** (size 8), and **9.87 ms** (size 1) with `kqueue` `EVFILT_PROC`/`NOTE_EXIT`, down from **16.09–16.54 ms** in the `2026-12-13` baseline.
+
 ### Run your own benchmarks
 
 ```bash

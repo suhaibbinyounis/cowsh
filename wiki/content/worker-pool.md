@@ -48,6 +48,7 @@ cowsh pool stop
 * **Daemonless bypass cases:** Invocations passing `--keep-disk`, `--net`, `-p/--publish`, `--cold`, or `COWSH_NO_POOL=1` bypass the pool automatically so network NAT sockets or preserved disk clones run cleanly in the direct VMM path.
 * **No silent retry after dispatch:** Once a worker accepts execution, the coordinator writes `RESP_DISPATCHED` (`6`). Subsequent transport failures surface as errors so guest side effects never execute twice.
 * **Live snapshot updates (`freeze --force`):** Standby workers snapshot `manifest.json` metadata when warming. Re-freezing triggers `OP_RELOAD` cleanly (and stale workers return `RESP_STALE`), while any in-flight busy worker finishes safely on its already-mapped snapshot.
+* **Fast worker spawn & shutdown (`posix_spawn` + `kqueue`):** On macOS, the coordinator spawns replacement workers via `libc::posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` (`0x4000`) and explicit `file_actions` (inheriting only `stderr` and `WORKER_CHANNEL_FD`, eliminating `fork` + 4096-FD close loops). `cowsh pool stop` waits for coordinator exit using `kqueue` (`EVFILT_PROC` / `NOTE_EXIT`) rather than fixed sleep polling, cutting shutdown latency from ~16 ms to ~7.5–9.9 ms on Apple M4.
 * **Crash & disconnect handling:**
   * Killing an idle standby worker causes immediate `POLLIN`/EOF reap and replenishment.
   * Disconnecting a client closes its `fds[3]` liveness pipe, cancelling the running vCPU cleanly.
