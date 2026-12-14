@@ -60,34 +60,55 @@ impl DeviceBus {
         }
     }
 
-    pub fn read(&mut self, ipa: u64, size: usize) -> u64 {
-        if (UART0_BASE..UART0_BASE + UART0_SIZE).contains(&ipa) {
-            self.uart0.read(ipa - UART0_BASE, size)
-        } else if (UART1_BASE..UART1_BASE + UART1_SIZE).contains(&ipa) {
-            self.uart1.uart.read(ipa - UART1_BASE, size)
-        } else if (VIRTIO_VSOCK_BASE..VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE).contains(&ipa) {
-            self.vsock.read(ipa - VIRTIO_VSOCK_BASE, size)
-        } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&ipa) {
-            self.blk.read(ipa - VIRTIO_BLK_BASE, size)
-        } else if (VIRTIO_NET_BASE..VIRTIO_NET_BASE + VIRTIO_NET_SIZE).contains(&ipa) {
-            self.net.read(ipa - VIRTIO_NET_BASE, size)
+    pub fn try_read(&mut self, ipa: u64, size: usize) -> Option<u64> {
+        let end = size
+            .checked_sub(1)
+            .and_then(|d| ipa.checked_add(d as u64))?;
+        if ipa >= UART0_BASE && end < UART0_BASE + UART0_SIZE {
+            Some(self.uart0.read(ipa - UART0_BASE, size))
+        } else if ipa >= UART1_BASE && end < UART1_BASE + UART1_SIZE {
+            Some(self.uart1.uart.read(ipa - UART1_BASE, size))
+        } else if ipa >= VIRTIO_VSOCK_BASE && end < VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE {
+            Some(self.vsock.read(ipa - VIRTIO_VSOCK_BASE, size))
+        } else if ipa >= VIRTIO_BLK_BASE && end < VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE {
+            Some(self.blk.read(ipa - VIRTIO_BLK_BASE, size))
+        } else if ipa >= VIRTIO_NET_BASE && end < VIRTIO_NET_BASE + VIRTIO_NET_SIZE {
+            Some(self.net.read(ipa - VIRTIO_NET_BASE, size))
         } else {
-            0
+            None
         }
     }
 
-    pub fn write(&mut self, ipa: u64, size: usize, value: u64) {
-        if (UART0_BASE..UART0_BASE + UART0_SIZE).contains(&ipa) {
+    pub fn try_write(&mut self, ipa: u64, size: usize, value: u64) -> bool {
+        let Some(end) = size.checked_sub(1).and_then(|d| ipa.checked_add(d as u64)) else {
+            return false;
+        };
+        if ipa >= UART0_BASE && end < UART0_BASE + UART0_SIZE {
             self.uart0.write(ipa - UART0_BASE, size, value);
-        } else if (UART1_BASE..UART1_BASE + UART1_SIZE).contains(&ipa) {
+            true
+        } else if ipa >= UART1_BASE && end < UART1_BASE + UART1_SIZE {
             self.uart1.uart.write(ipa - UART1_BASE, size, value);
-        } else if (VIRTIO_VSOCK_BASE..VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE).contains(&ipa) {
+            true
+        } else if ipa >= VIRTIO_VSOCK_BASE && end < VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE {
             self.vsock.write(ipa - VIRTIO_VSOCK_BASE, size, value);
-        } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&ipa) {
+            true
+        } else if ipa >= VIRTIO_BLK_BASE && end < VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE {
             self.blk.write(ipa - VIRTIO_BLK_BASE, size, value);
-        } else if (VIRTIO_NET_BASE..VIRTIO_NET_BASE + VIRTIO_NET_SIZE).contains(&ipa) {
+            true
+        } else if ipa >= VIRTIO_NET_BASE && end < VIRTIO_NET_BASE + VIRTIO_NET_SIZE {
             self.net.write(ipa - VIRTIO_NET_BASE, size, value);
+            true
+        } else {
+            false
         }
+    }
+
+    pub fn read(&mut self, ipa: u64, size: usize) -> u64 {
+        self.try_read(ipa, size).unwrap_or(0)
+    }
+
+    pub fn write(&mut self, ipa: u64, size: usize, value: u64) {
+        let _ = self.try_write(ipa, size, value);
     }
 
     pub fn process_virtio(&mut self, mem: &GuestMemory) -> io::Result<()> {

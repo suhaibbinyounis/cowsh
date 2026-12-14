@@ -33,6 +33,7 @@ pub fn update(
         .filter(|s| !s.is_empty());
 
     let resolved_tag = if custom_base.is_none() && version == "latest" {
+        eprintln!("Checking latest cowsh release...");
         probe_latest_release_tag(RELEASE_REPO_URL)?
     } else {
         None
@@ -64,14 +65,17 @@ pub fn update(
     let sha_file = work_dir.join("cowsh-darwin-arm64.tar.gz.sha256");
 
     eprintln!("Downloading cowsh ({display_target}) from {asset_url}...");
-    download_file(&asset_url, &archive)?;
-    download_file(&sha_url, &sha_file)?;
+    download_file(&asset_url, &archive, true)?;
+    eprintln!("Downloading SHA-256 checksum...");
+    download_file(&sha_url, &sha_file, false)?;
 
+    eprintln!("Verifying SHA-256 checksum and archive contents...");
     let sha_contents = fs::read_to_string(&sha_file)?;
     let expected_sha = parse_release_sha256(&sha_contents)?;
     verify_sha256_file(&archive, &expected_sha)?;
     inspect_tar_archive(&archive, &[".", "cowsh", "entitlements.plist"], &["cowsh"])?;
 
+    eprintln!("Extracting and signing cowsh binary...");
     let extract_dir = work_dir.join("extract");
     fs::create_dir_all(&extract_dir)?;
     let tar_status = Command::new("/usr/bin/tar")
@@ -109,6 +113,7 @@ pub fn update(
 
     let raw_exe = std::env::current_exe()?;
     let target_exe = raw_exe.canonicalize().unwrap_or(raw_exe);
+    eprintln!("Installing cowsh to {}...", target_exe.display());
     install_binary_atomically(&staged_bin, &entitlements_path, &target_exe)?;
     println!("Updated cowsh at {}", target_exe.display());
 
@@ -235,7 +240,17 @@ fn resolve_asset_urls(
 fn probe_latest_release_tag(base_url: &str) -> io::Result<Option<String>> {
     let latest_url = format!("{base_url}/latest");
     let out = Command::new("/usr/bin/curl")
-        .args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}"])
+        .args([
+            "-fsSLI",
+            "--connect-timeout",
+            "15",
+            "-H",
+            "Cache-Control: no-cache",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+        ])
         .arg(&latest_url)
         .output()?;
     if !out.status.success() {
@@ -268,9 +283,23 @@ fn create_private_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn download_file(url: &str, dest: &Path) -> io::Result<()> {
-    let status = Command::new("/usr/bin/curl")
-        .args(["-fSL", "--retry", "2", "-o"])
+fn download_file(url: &str, dest: &Path, show_progress: bool) -> io::Result<()> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    if show_progress {
+        cmd.arg("-fL");
+    } else {
+        cmd.arg("-fsSL");
+    }
+    let status = cmd
+        .args([
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "15",
+            "-H",
+            "Cache-Control: no-cache",
+            "-o",
+        ])
         .arg(dest)
         .arg(url)
         .status()?;

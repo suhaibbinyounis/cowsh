@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use cowsh_hv::{Gic, Reg, Vcpu, VcpuExit, ffi, sys_reg};
@@ -79,6 +79,45 @@ pub trait PsciHandler {
     fn affinity_info(&self, target_cpu: u64) -> u64;
 }
 
+/// Event-driven wakeup primitive for WFI waits so external I/O, network packets,
+/// timeouts, and cancellation wake halted vCPUs immediately without sleeping 200us.
+pub struct WfiWake {
+    epoch: Mutex<u64>,
+    cvar: Condvar,
+}
+
+impl Default for WfiWake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WfiWake {
+    pub fn new() -> Self {
+        Self {
+            epoch: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap()
+    }
+
+    pub fn notify(&self) {
+        let mut g = self.epoch.lock().unwrap();
+        *g = g.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    pub fn wait_timeout(&self, seen_epoch: u64, dur: Duration) {
+        let g = self.epoch.lock().unwrap();
+        if *g == seen_epoch {
+            let _ = self.cvar.wait_timeout(g, dur);
+        }
+    }
+}
+
 /// Handles one Hypervisor.framework exit. Returns `Some` when guest execution or this vCPU ended.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_exit(
@@ -92,6 +131,7 @@ pub fn handle_exit(
     vtimer_pending_eoi: &mut bool,
     warm_setup_active: bool,
     psci: &dyn PsciHandler,
+    wfi_wake: &WfiWake,
 ) -> io::Result<Option<RunExit>> {
     if *vtimer_pending_eoi {
         maybe_unmask_vtimer(vcpu, gic, vtimer_pending_eoi)?;
@@ -110,7 +150,9 @@ pub fn handle_exit(
                     let mut dev = devices.lock().unwrap();
                     emulate_mmio(access, vcpu, &mut dev)?;
                     advance_pc(vcpu, "MMIO")?;
-                    dev.process_virtio(memory)?;
+                    if access.is_write {
+                        dev.process_virtio(memory)?;
+                    }
                     dev.sync_irqs(gic).map_err(io::Error::other)?;
                     if dev.uart1.take_freeze_requested() {
                         dev.vsock.flush_outputs();
@@ -231,9 +273,10 @@ pub fn handle_exit(
                     advance_pc(vcpu, "WFI/WFE")?;
                     let is_wfe = (syndrome & 1) != 0;
                     if !is_wfe {
+                        let seen_epoch = wfi_wake.epoch();
                         let irq_pending = devices.lock().unwrap().any_irq_pending();
                         if !irq_pending {
-                            wait_for_wfi_or_timer(vcpu, gic);
+                            wait_for_wfi_or_timer(vcpu, gic, wfi_wake, seen_epoch);
                         }
                     }
                 }
@@ -281,7 +324,7 @@ fn maybe_unmask_vtimer(vcpu: &Vcpu, gic: &Gic, vtimer_pending_eoi: &mut bool) ->
     Ok(())
 }
 
-fn wait_for_wfi_or_timer(vcpu: &Vcpu, gic: &Gic) {
+fn wait_for_wfi_or_timer(vcpu: &Vcpu, gic: &Gic, wfi_wake: &WfiWake, seen_epoch: u64) {
     let pend = gic
         .get_redistributor_reg(vcpu, ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0)
         .unwrap_or(0);
@@ -307,10 +350,10 @@ fn wait_for_wfi_or_timer(vcpu: &Vcpu, gic: &Gic) {
             ((cval - guest_now) as u128).saturating_mul(1_000_000_000) / (freq as u128);
         let wait = Duration::from_nanos(remaining_ns.min(250_000) as u64);
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            wfi_wake.wait_timeout(seen_epoch, wait);
         }
     } else {
-        std::thread::sleep(Duration::from_micros(200));
+        wfi_wake.wait_timeout(seen_epoch, Duration::from_micros(200));
     }
 }
 
@@ -325,45 +368,12 @@ fn advance_pc(vcpu: &Vcpu, context: &str) -> io::Result<()> {
     vcpu.set_reg(Reg::Pc, next).map_err(io::Error::other)
 }
 
-fn in_mmio_window(base: u64, size: u64, start: u64, end: u64) -> bool {
-    let range = base..base + size;
-    range.contains(&start) && range.contains(&end)
-}
-
 fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io::Result<()> {
     let end_addr = access
         .width
         .checked_sub(1)
         .and_then(|d| access.address.checked_add(d as u64))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid MMIO access bounds"))?;
-    let in_known_window = [
-        (crate::layout::UART0_BASE, crate::layout::UART0_SIZE),
-        (crate::layout::UART1_BASE, crate::layout::UART1_SIZE),
-        (
-            crate::layout::VIRTIO_VSOCK_BASE,
-            crate::layout::VIRTIO_VSOCK_SIZE,
-        ),
-        (
-            crate::layout::VIRTIO_BLK_BASE,
-            crate::layout::VIRTIO_BLK_SIZE,
-        ),
-        (
-            crate::layout::VIRTIO_NET_BASE,
-            crate::layout::VIRTIO_NET_SIZE,
-        ),
-    ]
-    .into_iter()
-    .any(|(base, size)| in_mmio_window(base, size, access.address, end_addr));
-    if !in_known_window {
-        let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "unmapped or boundary-crossing guest MMIO at 0x{:x}..=0x{end_addr:x}, PC=0x{pc:x}, width={}, write={}",
-                access.address, access.width, access.is_write
-            ),
-        ));
-    }
     let reg = Reg::from_gpr_index(access.target_register);
     if access.is_write {
         let value = match reg {
@@ -382,9 +392,27 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
                 ));
             }
         };
-        devices.write(access.address, access.width, value & mask);
+        if !devices.try_write(access.address, access.width, value & mask) {
+            let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unmapped or boundary-crossing guest MMIO at 0x{:x}..=0x{end_addr:x}, PC=0x{pc:x}, width={}, write=true",
+                    access.address, access.width
+                ),
+            ));
+        }
     } else {
-        let value = devices.read(access.address, access.width);
+        let Some(value) = devices.try_read(access.address, access.width) else {
+            let pc = vcpu.get_reg(Reg::Pc).unwrap_or(0);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unmapped or boundary-crossing guest MMIO at 0x{:x}..=0x{end_addr:x}, PC=0x{pc:x}, width={}, write=false",
+                    access.address, access.width
+                ),
+            ));
+        };
         if let Some(reg) = reg {
             let value = if access.sign_extend && access.width < 8 {
                 let shift = 64 - access.width * 8;

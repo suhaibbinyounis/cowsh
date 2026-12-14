@@ -1,13 +1,15 @@
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -399,6 +401,254 @@ unsafe fn mark_extra_fds_cloexec(keep_fd: libc::c_int, max_fd: libc::c_int) {
     }
 }
 
+/// macOS `<spawn.h>` flag: close every fd not explicitly named in `file_actions` on exec.
+const POSIX_SPAWN_CLOEXEC_DEFAULT: libc::c_short = 0x4000;
+
+unsafe extern "C" {
+    static environ: *const *mut libc::c_char;
+}
+
+struct WorkerProc {
+    pid: libc::pid_t,
+    reaped: Option<libc::c_int>,
+}
+
+impl WorkerProc {
+    fn id(&self) -> u32 {
+        self.pid as u32
+    }
+
+    fn status_success(status: libc::c_int) -> bool {
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<bool>> {
+        if let Some(status) = self.reaped {
+            return Ok(Some(Self::status_success(status)));
+        }
+        let mut status: libc::c_int = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
+            if rc == 0 {
+                return Ok(None);
+            }
+            if rc == self.pid {
+                self.reaped = Some(status);
+                return Ok(Some(Self::status_success(status)));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<bool> {
+        if let Some(status) = self.reaped {
+            return Ok(Self::status_success(status));
+        }
+        let mut status: libc::c_int = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(self.pid, &raw mut status, 0) };
+            if rc == self.pid {
+                self.reaped = Some(status);
+                return Ok(Self::status_success(status));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        if self.reaped.is_some() {
+            return Ok(());
+        }
+        let rc = unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
+fn spawn_worker_posix_spawn(
+    executable: &Path,
+    snapshot: &str,
+    child_fd: RawFd,
+    #[cfg(debug_assertions)] inject_warm_failure: bool,
+) -> io::Result<WorkerProc> {
+    let exe_c = CString::new(executable.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid executable path"))?;
+    let snap_c = CString::new(snapshot)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid snapshot name"))?;
+    let arg_cmd = c"__pool-worker";
+    let arg_flag = c"--snapshot";
+    let argv: [*mut libc::c_char; 5] = [
+        exe_c.as_ptr().cast_mut(),
+        arg_cmd.as_ptr().cast_mut(),
+        arg_flag.as_ptr().cast_mut(),
+        snap_c.as_ptr().cast_mut(),
+        std::ptr::null_mut(),
+    ];
+
+    let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+    let rc = unsafe { libc::posix_spawnattr_init(&raw mut attr) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    struct AttrGuard(libc::posix_spawnattr_t);
+    impl Drop for AttrGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::posix_spawnattr_destroy(&raw mut self.0);
+            }
+        }
+    }
+    let mut attr_guard = AttrGuard(attr);
+    let rc = unsafe {
+        libc::posix_spawnattr_setflags(&raw mut attr_guard.0, POSIX_SPAWN_CLOEXEC_DEFAULT)
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+
+    let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+    let rc = unsafe { libc::posix_spawn_file_actions_init(&raw mut actions) };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    struct ActionsGuard(libc::posix_spawn_file_actions_t);
+    impl Drop for ActionsGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::posix_spawn_file_actions_destroy(&raw mut self.0);
+            }
+        }
+    }
+    let mut actions_guard = ActionsGuard(actions);
+
+    let dev_null = c"/dev/null";
+    for rc in unsafe {
+        [
+            libc::posix_spawn_file_actions_addopen(
+                &raw mut actions_guard.0,
+                0,
+                dev_null.as_ptr(),
+                libc::O_RDONLY,
+                0,
+            ),
+            libc::posix_spawn_file_actions_addopen(
+                &raw mut actions_guard.0,
+                1,
+                dev_null.as_ptr(),
+                libc::O_WRONLY,
+                0,
+            ),
+            libc::posix_spawn_file_actions_adddup2(&raw mut actions_guard.0, 2, 2),
+            libc::posix_spawn_file_actions_adddup2(
+                &raw mut actions_guard.0,
+                child_fd,
+                WORKER_CHANNEL_FD,
+            ),
+        ]
+    } {
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    let (_custom_env_strings, custom_env_ptrs): (Vec<CString>, Vec<*mut libc::c_char>) =
+        if inject_warm_failure {
+            let mut strings = Vec::new();
+            for (k, v) in std::env::vars_os() {
+                if k == "COWSH_TEST_POOL_FAIL_WORKER_WARMUP" {
+                    continue;
+                }
+                let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
+                bytes.extend_from_slice(k.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(v.as_bytes());
+                if let Ok(c) = CString::new(bytes) {
+                    strings.push(c);
+                }
+            }
+            strings.push(CString::new("COWSH_TEST_POOL_FAIL_WORKER_WARMUP=1").unwrap());
+            let mut ptrs: Vec<*mut libc::c_char> =
+                strings.iter().map(|s| s.as_ptr().cast_mut()).collect();
+            ptrs.push(std::ptr::null_mut());
+            (strings, ptrs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+    let envp: *const *mut libc::c_char = {
+        #[cfg(debug_assertions)]
+        if inject_warm_failure {
+            custom_env_ptrs.as_ptr()
+        } else {
+            unsafe { environ }
+        }
+        #[cfg(not(debug_assertions))]
+        unsafe {
+            environ
+        }
+    };
+
+    let mut pid: libc::pid_t = 0;
+    let rc = unsafe {
+        libc::posix_spawn(
+            &raw mut pid,
+            exe_c.as_ptr(),
+            &raw const actions_guard.0,
+            &raw const attr_guard.0,
+            argv.as_ptr(),
+            envp,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    Ok(WorkerProc { pid, reaped: None })
+}
+
+fn wait_pid_exit_kqueue(pid: libc::pid_t, timeout: Duration) {
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return;
+    }
+    let _kq_guard = unsafe { OwnedFd::from_raw_fd(kq) };
+    let kev = libc::kevent {
+        ident: pid as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_nsec: timeout.subsec_nanos() as libc::c_long,
+    };
+    loop {
+        let rc = unsafe { libc::kevent(kq, &raw const kev, 1, &raw mut out, 1, &raw const ts) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
+
 fn decode_header(frame: &[u8]) -> io::Result<(u8, &[u8])> {
     if frame.len() < 6 || &frame[0..4] != POOL_MAGIC || frame[4] != PROTOCOL_VERSION {
         return Err(io::Error::new(
@@ -737,7 +987,7 @@ impl ManifestStamp {
 }
 
 struct WarmingWorker {
-    child: Child,
+    child: WorkerProc,
     sock: UnixStream,
     generation: u64,
     spawned_at: Instant,
@@ -745,13 +995,13 @@ struct WarmingWorker {
 }
 
 struct ReadyWorker {
-    child: Child,
+    child: WorkerProc,
     sock: UnixStream,
     generation: u64,
 }
 
 struct BusyWorker {
-    child: Child,
+    child: WorkerProc,
     // Kept open for the duration of execution so coordinator death can cancel the guest.
     supervisor: Option<UnixStream>,
     expected_exit: bool,
@@ -952,33 +1202,13 @@ impl Coordinator {
         }
 
         let spawned_at = Instant::now();
-        let mut cmd = Command::new(&self.executable);
-        cmd.arg("__pool-worker")
-            .arg("--snapshot")
-            .arg(&self.snapshot)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        #[cfg(debug_assertions)]
-        if inject_warm_failure {
-            cmd.env("COWSH_TEST_POOL_FAIL_WORKER_WARMUP", "1");
-        }
-
-        let max_fd = current_nofile_scan_limit();
-        unsafe {
-            cmd.pre_exec(move || {
-                if child_fd != WORKER_CHANNEL_FD && libc::dup2(child_fd, WORKER_CHANNEL_FD) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::fcntl(WORKER_CHANNEL_FD, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                mark_extra_fds_cloexec(WORKER_CHANNEL_FD, max_fd);
-                Ok(())
-            });
-        }
-
-        let child = match cmd.spawn() {
+        let child = match spawn_worker_posix_spawn(
+            &self.executable,
+            &self.snapshot,
+            child_fd,
+            #[cfg(debug_assertions)]
+            inject_warm_failure,
+        ) {
             Ok(child) => child,
             Err(err) => {
                 unsafe {
@@ -1029,8 +1259,8 @@ impl Coordinator {
         let mut failures = 0;
         self.busy
             .retain_mut(|worker| match worker.child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() && !worker.expected_exit {
+                Ok(Some(succeeded)) => {
+                    if !succeeded && !worker.expected_exit {
                         failures += 1;
                     }
                     worker.supervisor.take();
@@ -1629,7 +1859,7 @@ impl Drop for Coordinator {
         self.pending.clear();
         self.generation = self.generation.saturating_add(1);
         // Tear down warming, standby, and active supervisor channels first so all workers exit concurrently.
-        let warming_children: Vec<Child> = self
+        let warming_children: Vec<WorkerProc> = self
             .warming
             .drain(..)
             .map(|mut w| {
@@ -1638,7 +1868,7 @@ impl Drop for Coordinator {
                 w.child
             })
             .collect();
-        let ready_children: Vec<Child> = self
+        let ready_children: Vec<WorkerProc> = self
             .ready
             .drain(..)
             .map(|w| {
@@ -2368,6 +2598,12 @@ fn query_status_with_options(
 
 pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let sock_path = store.pool_socket(snapshot_name)?;
+    let coord_pid = store
+        .pool_pid(snapshot_name)
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+        .filter(|&pid| pid > 0);
     let Some(stream) = connect_pool(store, snapshot_name)? else {
         cleanup_stale_pool_files(store, snapshot_name);
         return Ok(false);
@@ -2376,7 +2612,11 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     send_frame(&stream, &encode_control_frame(OP_STOP))?;
     let _ = recv_frame(&stream);
+    drop(stream);
     let deadline = Instant::now() + Duration::from_millis(1200);
+    if let Some(pid) = coord_pid {
+        wait_pid_exit_kqueue(pid, Duration::from_millis(1200));
+    }
     let mut backoff = Duration::from_micros(250);
     let max_backoff = Duration::from_millis(10);
     while sock_path.exists() && Instant::now() < deadline {

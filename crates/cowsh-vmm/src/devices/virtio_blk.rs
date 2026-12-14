@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::fd::AsRawFd;
 
 use crate::devices::MmioDevice;
 use crate::devices::virtio_queue::{Virtqueue, VirtqueueState};
@@ -52,6 +52,7 @@ pub struct VirtioBlk {
     disk_len: u64,
     capacity_sectors: u64,
     read_only: bool,
+    ephemeral: bool,
     device_features_sel: u32,
     driver_features: u64,
     driver_features_sel: u32,
@@ -60,8 +61,6 @@ pub struct VirtioBlk {
     status: u32,
     queue: Virtqueue,
     work_pending: bool,
-    scratch_req: Vec<u8>,
-    scratch_data: Vec<u8>,
 }
 
 impl Default for VirtioBlk {
@@ -77,6 +76,7 @@ impl VirtioBlk {
             disk_len: 0,
             capacity_sectors: 0,
             read_only: false,
+            ephemeral: false,
             device_features_sel: 0,
             driver_features: 0,
             driver_features_sel: 0,
@@ -85,8 +85,6 @@ impl VirtioBlk {
             status: 0,
             queue: Virtqueue::new(128),
             work_pending: false,
-            scratch_req: Vec::new(),
-            scratch_data: Vec::new(),
         }
     }
 
@@ -97,11 +95,18 @@ impl VirtioBlk {
         self.read_only = read_only;
     }
 
+    pub fn set_ephemeral(&mut self, ephemeral: bool) {
+        self.ephemeral = ephemeral;
+    }
+
     pub fn is_attached(&self) -> bool {
         self.backing.is_some()
     }
 
     pub fn flush_backing(&mut self) -> io::Result<()> {
+        if self.ephemeral {
+            return Ok(());
+        }
         if let Some(ref file) = self.backing {
             file.sync_data()?;
         }
@@ -193,53 +198,35 @@ impl VirtioBlk {
         if total_w == 0 {
             return Ok(0);
         }
-        let mut scratch = std::mem::take(&mut self.scratch_req);
-        scratch.clear();
-        if let Err(err) =
-            chain.read_all_bounded(mem, &mut scratch, BLK_REQ_HDR_LEN + MAX_BLK_IO_BYTES)
-        {
-            self.scratch_req = scratch;
-            return Err(err);
+        let total_r = chain.checked_total_readable()?;
+        if total_r > BLK_REQ_HDR_LEN + MAX_BLK_IO_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("virtio-blk readable chain {total_r} bytes exceeds limit"),
+            ));
         }
-        if scratch.len() < BLK_REQ_HDR_LEN {
-            self.scratch_req = scratch;
+        let Some(hdr) = read_blk_header(mem, &chain.readable)? else {
             chain.write_last_byte(mem, VIRTIO_BLK_S_IOERR)?;
             return Ok(1);
-        }
-        let req_type = u32::from_le_bytes(scratch[0..4].try_into().unwrap());
-        let sector = u64::from_le_bytes(scratch[8..16].try_into().unwrap());
+        };
+        let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
 
-        let result = match req_type {
+        match req_type {
             VIRTIO_BLK_T_IN => {
                 let data_len = total_w - 1;
-                if scratch.len() != BLK_REQ_HDR_LEN
+                if total_r != BLK_REQ_HDR_LEN
                     || data_len > MAX_BLK_IO_BYTES
                     || !data_len.is_multiple_of(SECTOR_SIZE as usize)
                 {
                     chain.write_last_byte(mem, VIRTIO_BLK_S_IOERR)?;
                     Ok(1)
                 } else if let Some(byte_off) = checked_disk_range(sector, data_len, self.disk_len) {
-                    let mut data_buf = std::mem::take(&mut self.scratch_data);
-                    data_buf.clear();
-                    data_buf.try_reserve(data_len).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            "virtio-blk read buffer allocation failed",
-                        )
-                    })?;
-                    data_buf.resize(data_len, 0);
-                    let io_ok = self
-                        .backing
-                        .as_ref()
-                        .unwrap()
-                        .read_exact_at(&mut data_buf, byte_off)
-                        .is_ok();
-                    if io_ok {
-                        let written = chain.write_slices(mem, &[&data_buf, &[VIRTIO_BLK_S_OK]])?;
-                        self.scratch_data = data_buf;
-                        Ok(written as u32)
+                    let fd = self.backing.as_ref().unwrap().as_raw_fd();
+                    if preadv_into_guest(fd, mem, &chain.writable, data_len, byte_off).is_ok() {
+                        chain.write_last_byte(mem, VIRTIO_BLK_S_OK)?;
+                        Ok((data_len + 1) as u32)
                     } else {
-                        self.scratch_data = data_buf;
                         chain.write_last_byte(mem, VIRTIO_BLK_S_IOERR)?;
                         Ok(1)
                     }
@@ -249,17 +236,23 @@ impl VirtioBlk {
                 }
             }
             VIRTIO_BLK_T_OUT => {
-                let data = &scratch[BLK_REQ_HDR_LEN..];
-                if self.read_only || !data.len().is_multiple_of(SECTOR_SIZE as usize) {
+                let data_len = total_r - BLK_REQ_HDR_LEN;
+                if self.read_only || !data_len.is_multiple_of(SECTOR_SIZE as usize) {
                     chain.write_last_byte(mem, VIRTIO_BLK_S_IOERR)?;
                     Ok(1)
-                } else if let Some(byte_off) = checked_disk_range(sector, data.len(), self.disk_len)
-                {
-                    let status = match self.backing.as_ref().unwrap().write_all_at(data, byte_off) {
+                } else if let Some(byte_off) = checked_disk_range(sector, data_len, self.disk_len) {
+                    let fd = self.backing.as_ref().unwrap().as_raw_fd();
+                    let status = match pwritev_from_guest(
+                        fd,
+                        mem,
+                        &chain.readable,
+                        BLK_REQ_HDR_LEN,
+                        byte_off,
+                    ) {
                         Ok(()) => VIRTIO_BLK_S_OK,
                         Err(_) => VIRTIO_BLK_S_IOERR,
                     };
-                    chain.write_slices(mem, &[&[status]])?;
+                    chain.write_last_byte(mem, status)?;
                     Ok(1)
                 } else {
                     chain.write_last_byte(mem, VIRTIO_BLK_S_IOERR)?;
@@ -267,11 +260,15 @@ impl VirtioBlk {
                 }
             }
             VIRTIO_BLK_T_FLUSH => {
-                let status = match self.backing.as_ref().unwrap().sync_data() {
-                    Ok(()) => VIRTIO_BLK_S_OK,
-                    Err(_) => VIRTIO_BLK_S_IOERR,
+                let status = if self.ephemeral {
+                    VIRTIO_BLK_S_OK
+                } else {
+                    match self.backing.as_ref().unwrap().sync_data() {
+                        Ok(()) => VIRTIO_BLK_S_OK,
+                        Err(_) => VIRTIO_BLK_S_IOERR,
+                    }
                 };
-                chain.write_slices(mem, &[&[status]])?;
+                chain.write_last_byte(mem, status)?;
                 Ok(1)
             }
             VIRTIO_BLK_T_GET_ID => {
@@ -285,9 +282,7 @@ impl VirtioBlk {
                 chain.write_last_byte(mem, VIRTIO_BLK_S_UNSUPP)?;
                 Ok(1)
             }
-        };
-        self.scratch_req = scratch;
-        result
+        }
     }
 
     fn read_config(&self, off: u64, size: usize) -> u64 {
@@ -434,6 +429,202 @@ fn checked_disk_range(sector: u64, len: usize, disk_len: u64) -> Option<u64> {
     let off = sector.checked_mul(SECTOR_SIZE)?;
     let end = off.checked_add(len as u64)?;
     (end <= disk_len).then_some(off)
+}
+
+fn read_blk_header(
+    mem: &GuestMemory,
+    readable: &[(u64, u32)],
+) -> io::Result<Option<[u8; BLK_REQ_HDR_LEN]>> {
+    if let Some(&(addr, len)) = readable.first()
+        && (len as usize) >= BLK_REQ_HDR_LEN
+    {
+        let slice = mem.host_slice_at_ipa(addr, BLK_REQ_HDR_LEN)?;
+        return Ok(Some(slice.try_into().unwrap()));
+    }
+    let mut hdr = [0u8; BLK_REQ_HDR_LEN];
+    let mut copied = 0usize;
+    for &(addr, len) in readable {
+        let take = (len as usize).min(BLK_REQ_HDR_LEN - copied);
+        if take > 0 {
+            let slice = mem.host_slice_at_ipa(addr, take)?;
+            hdr[copied..copied + take].copy_from_slice(slice);
+            copied += take;
+            if copied == BLK_REQ_HDR_LEN {
+                return Ok(Some(hdr));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn preadv_into_guest(
+    fd: libc::c_int,
+    mem: &GuestMemory,
+    writable: &[(u64, u32)],
+    mut remaining: usize,
+    mut offset: u64,
+) -> io::Result<()> {
+    if remaining == 0 {
+        return Ok(());
+    }
+    let mut iov_stack = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; 16];
+    let mut iov_heap: Vec<libc::iovec> = Vec::new();
+    let mut count = 0usize;
+    for &(addr, len) in writable {
+        if remaining == 0 {
+            break;
+        }
+        let take = (len as usize).min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let ptr = mem.host_mut_ptr_at_ipa(addr, take)?;
+        let iov = libc::iovec {
+            iov_base: ptr.cast::<libc::c_void>(),
+            iov_len: take,
+        };
+        if iov_heap.is_empty() && count < iov_stack.len() {
+            iov_stack[count] = iov;
+            count += 1;
+        } else {
+            if iov_heap.is_empty() {
+                iov_heap.reserve(writable.len());
+                iov_heap.extend_from_slice(&iov_stack[..count]);
+            }
+            iov_heap.push(iov);
+        }
+        remaining -= take;
+    }
+    let iovs: &mut [libc::iovec] = if iov_heap.is_empty() {
+        &mut iov_stack[..count]
+    } else {
+        iov_heap.as_mut_slice()
+    };
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let rc = unsafe {
+            libc::preadv(
+                fd,
+                iovs[idx..].as_ptr(),
+                (iovs.len() - idx) as libc::c_int,
+                offset as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF during virtio-blk preadv",
+            ));
+        }
+        let mut n = rc as usize;
+        offset += n as u64;
+        while n > 0 && idx < iovs.len() {
+            if n >= iovs[idx].iov_len {
+                n -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(n).cast() };
+                iovs[idx].iov_len -= n;
+                n = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pwritev_from_guest(
+    fd: libc::c_int,
+    mem: &GuestMemory,
+    readable: &[(u64, u32)],
+    mut skip: usize,
+    mut offset: u64,
+) -> io::Result<()> {
+    let mut iov_stack = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; 16];
+    let mut iov_heap: Vec<libc::iovec> = Vec::new();
+    let mut count = 0usize;
+    for &(addr, len) in readable {
+        let len = len as usize;
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        let start = skip;
+        let take = len - start;
+        skip = 0;
+        if take == 0 {
+            continue;
+        }
+        let slice = mem.host_slice_at_ipa(addr + start as u64, take)?;
+        let iov = libc::iovec {
+            iov_base: slice.as_ptr() as *mut libc::c_void,
+            iov_len: take,
+        };
+        if iov_heap.is_empty() && count < iov_stack.len() {
+            iov_stack[count] = iov;
+            count += 1;
+        } else {
+            if iov_heap.is_empty() {
+                iov_heap.reserve(readable.len());
+                iov_heap.extend_from_slice(&iov_stack[..count]);
+            }
+            iov_heap.push(iov);
+        }
+    }
+    let iovs: &mut [libc::iovec] = if iov_heap.is_empty() {
+        &mut iov_stack[..count]
+    } else {
+        iov_heap.as_mut_slice()
+    };
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let rc = unsafe {
+            libc::pwritev(
+                fd,
+                iovs[idx..].as_ptr(),
+                (iovs.len() - idx) as libc::c_int,
+                offset as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write during virtio-blk pwritev",
+            ));
+        }
+        let mut n = rc as usize;
+        offset += n as u64;
+        while n > 0 && idx < iovs.len() {
+            if n >= iovs[idx].iov_len {
+                n -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(n).cast() };
+                iovs[idx].iov_len -= n;
+                n = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -598,8 +789,11 @@ mod tests {
         mem.write_at_ipa(status_ipa, &[0xff]).unwrap();
         let big_chain = crate::devices::virtio_queue::VirtqChain {
             head_index: 0,
-            readable: vec![(hdr_ipa, 16)],
-            writable: vec![(read_ipa, (MAX_BLK_IO_BYTES + 512) as u32), (status_ipa, 1)],
+            readable: crate::devices::virtio_queue::SegList::from(vec![(hdr_ipa, 16)]),
+            writable: crate::devices::virtio_queue::SegList::from(vec![
+                (read_ipa, (MAX_BLK_IO_BYTES + 512) as u32),
+                (status_ipa, 1),
+            ]),
         };
         assert_eq!(blk.handle_chain(&mem, &big_chain).unwrap(), 1);
         mem.read_at_ipa(status_ipa, &mut st).unwrap();

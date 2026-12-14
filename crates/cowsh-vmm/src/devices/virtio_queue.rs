@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Deref;
 use std::sync::atomic::{Ordering, fence};
 
 use crate::memory::GuestMemory;
@@ -10,6 +11,75 @@ const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
 const DESC_SIZE: u64 = 16;
 pub const MAX_VIRTQ_INDIRECT_DESCS: u16 = 1024;
 pub const MAX_VIRTQ_CHAIN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Stack-allocated descriptor segment list for the common case of <= 8 segments per chain,
+/// spilling to heap only for unusually fragmented scatter-gather chains.
+#[derive(Debug, Clone)]
+pub enum SegList {
+    Inline { buf: [(u64, u32); 8], len: u8 },
+    Heap(Vec<(u64, u32)>),
+}
+
+impl SegList {
+    pub fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0); 8],
+            len: 0,
+        }
+    }
+
+    pub fn push(&mut self, seg: (u64, u32)) {
+        match self {
+            Self::Inline { buf, len } => {
+                let idx = *len as usize;
+                if idx < buf.len() {
+                    buf[idx] = seg;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(16);
+                    vec.extend_from_slice(&buf[..]);
+                    vec.push(seg);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(seg),
+        }
+    }
+}
+
+impl Default for SegList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deref for SegList {
+    type Target = [(u64, u32)];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl From<Vec<(u64, u32)>> for SegList {
+    fn from(vec: Vec<(u64, u32)>) -> Self {
+        if vec.len() <= 8 {
+            let mut buf = [(0, 0); 8];
+            for (dst, &src) in buf.iter_mut().zip(vec.iter()) {
+                *dst = src;
+            }
+            Self::Inline {
+                buf,
+                len: vec.len() as u8,
+            }
+        } else {
+            Self::Heap(vec)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VirtqueueState {
@@ -49,8 +119,8 @@ impl RawDesc {
 #[derive(Debug, Clone)]
 pub struct VirtqChain {
     pub head_index: u16,
-    pub readable: Vec<(u64, u32)>,
-    pub writable: Vec<(u64, u32)>,
+    pub readable: SegList,
+    pub writable: SegList,
 }
 
 impl VirtqChain {
@@ -91,7 +161,7 @@ impl VirtqChain {
                 format!("virtqueue readable chain {total} bytes exceeds limit {max_bytes}"),
             ));
         }
-        for &(addr, len) in &self.readable {
+        for &(addr, len) in self.readable.iter() {
             let len = usize::try_from(len)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "virtq len overflow"))?;
             mem.validate_ipa_range(addr, len)?;
@@ -103,10 +173,9 @@ impl VirtqChain {
                 "virtqueue read buffer allocation failed",
             )
         })?;
-        for &(addr, len) in &self.readable {
-            let start = out.len();
-            out.resize(start + len as usize, 0);
-            mem.read_at_ipa(addr, &mut out[start..])?;
+        for &(addr, len) in self.readable.iter() {
+            let slice = mem.host_slice_at_ipa(addr, len as usize)?;
+            out.extend_from_slice(slice);
         }
         Ok(())
     }
@@ -134,7 +203,7 @@ impl VirtqChain {
                 let seg_rem = (dst_len as usize) - seg_off;
                 let chunk = (src.len() - src_off).min(seg_rem);
                 if chunk > 0 {
-                    mem.write_dma_at_ipa(
+                    mem.write_dma_relaxed_at_ipa(
                         dst_addr + seg_off as u64,
                         &src[src_off..src_off + chunk],
                     )?;
@@ -158,7 +227,7 @@ impl VirtqChain {
                 "virtqueue writable chain has no byte for status",
             ));
         };
-        mem.write_dma_at_ipa(addr + u64::from(len - 1), &[value])
+        mem.write_dma_relaxed_at_ipa(addr + u64::from(len - 1), &[value])
     }
 }
 
@@ -257,8 +326,8 @@ impl Virtqueue {
         }
         self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
 
-        let mut readable = Vec::with_capacity(2);
-        let mut writable = Vec::with_capacity(2);
+        let mut readable = SegList::new();
+        let mut writable = SegList::new();
         let first = RawDesc::read(mem, self.desc_addr, head_index)?;
         if (first.flags & VRING_DESC_F_INDIRECT) != 0 {
             let byte_len = u64::from(first.len);
@@ -307,11 +376,11 @@ impl Virtqueue {
         let mut elem = [0u8; 8];
         elem[0..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
         elem[4..8].copy_from_slice(&len.to_le_bytes());
-        mem.write_dma_at_ipa(elem_addr, &elem)?;
+        mem.write_dma_relaxed_at_ipa(elem_addr, &elem)?;
 
         fence(Ordering::Release);
         self.used_idx = self.used_idx.wrapping_add(1);
-        mem.write_dma_at_ipa(self.device_addr + 2, &self.used_idx.to_le_bytes())?;
+        mem.write_dma_relaxed_at_ipa(self.device_addr + 2, &self.used_idx.to_le_bytes())?;
 
         fence(Ordering::SeqCst);
         let avail_flags = read_u16(mem, self.driver_addr)?;
@@ -338,8 +407,8 @@ fn walk_table(
     table_addr: u64,
     table_num: u16,
     start_idx: u16,
-    readable: &mut Vec<(u64, u32)>,
-    writable: &mut Vec<(u64, u32)>,
+    readable: &mut SegList,
+    writable: &mut SegList,
 ) -> io::Result<()> {
     let mut idx = start_idx;
     let mut steps = 0u16;
@@ -518,8 +587,8 @@ mod tests {
         // 3. Valid in-RAM chain exceeding custom read_all_bounded limit fails cleanly with capacity unchanged.
         let chain = VirtqChain {
             head_index: 0,
-            readable: vec![(RAM_BASE + 0x2_0000, 4096)],
-            writable: Vec::new(),
+            readable: SegList::from(vec![(RAM_BASE + 0x2_0000, 4096)]),
+            writable: SegList::new(),
         };
         let mut out = Vec::new();
         let err = chain.read_all_bounded(&mem, &mut out, 1024).unwrap_err();

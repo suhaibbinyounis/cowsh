@@ -30,7 +30,7 @@ use cowsh_hv::{
 
 use crate::devices::DeviceBus;
 use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
-use crate::exit::{PsciHandler, RunExit, handle_exit};
+use crate::exit::{PsciHandler, RunExit, WfiWake, handle_exit};
 use crate::ext4::{create_ext4_image, validate_disk_size};
 use crate::layout::{
     GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE, VIRTIO_BLK_SPI,
@@ -405,6 +405,7 @@ impl SharedRunOutcome {
         res: io::Result<RunExit>,
         stop_flag: &AtomicBool,
         psci: &PsciState,
+        wfi_wake: &WfiWake,
         handles: &[VcpuHandle],
     ) {
         {
@@ -415,6 +416,7 @@ impl SharedRunOutcome {
         }
         stop_flag.store(true, Ordering::Release);
         psci.wake_all();
+        wfi_wake.notify();
         let _ = VcpuHandle::request_exit_many(handles);
     }
 
@@ -434,6 +436,7 @@ enum WorkerCmd {
         stop_flag: Arc<AtomicBool>,
         outcome: Arc<SharedRunOutcome>,
         all_handles: Arc<Vec<VcpuHandle>>,
+        wfi_wake: Arc<WfiWake>,
     },
     CaptureSnapshot,
     Shutdown,
@@ -532,6 +535,7 @@ fn spawn_secondary_vcpu(
                         stop_flag,
                         outcome,
                         all_handles,
+                        wfi_wake,
                     } => {
                         if let Some(off) = vtimer_offset_override
                             && let Err(err) = vcpu.set_vtimer_offset(off)
@@ -540,6 +544,7 @@ fn spawn_secondary_vcpu(
                                 Err(io::Error::other(err)),
                                 &stop_flag,
                                 &psci,
+                                &wfi_wake,
                                 &all_handles,
                             );
                             let _ = reply_tx.send(Ok(WorkerReply::Ack));
@@ -571,6 +576,7 @@ fn spawn_secondary_vcpu(
                                             Err(io::Error::other(err)),
                                             &stop_flag,
                                             &psci,
+                                            &wfi_wake,
                                             &all_handles,
                                         );
                                         break 'outer;
@@ -588,6 +594,7 @@ fn spawn_secondary_vcpu(
                                             Err(io::Error::other(err)),
                                             &stop_flag,
                                             &psci,
+                                            &wfi_wake,
                                             &all_handles,
                                         );
                                         break 'outer;
@@ -607,6 +614,7 @@ fn spawn_secondary_vcpu(
                                     &mut vtimer_pending_eoi,
                                     warm_setup_active,
                                     &*psci,
+                                    &wfi_wake,
                                 ) {
                                     Ok(None) => {}
                                     Ok(Some(RunExit::CpuOff)) => {
@@ -618,6 +626,7 @@ fn spawn_secondary_vcpu(
                                             Ok(res),
                                             &stop_flag,
                                             &psci,
+                                            &wfi_wake,
                                             &all_handles,
                                         );
                                         break 'outer;
@@ -627,6 +636,7 @@ fn spawn_secondary_vcpu(
                                             Err(err),
                                             &stop_flag,
                                             &psci,
+                                            &wfi_wake,
                                             &all_handles,
                                         );
                                         break 'outer;
@@ -675,6 +685,7 @@ struct RunStopGuard<'a> {
     workers: &'a [SecondaryVcpuHandle],
     stop_flag: &'a AtomicBool,
     psci: &'a PsciState,
+    wfi_wake: &'a WfiWake,
     handles: &'a [VcpuHandle],
     active: bool,
 }
@@ -686,6 +697,7 @@ impl Drop for RunStopGuard<'_> {
         }
         self.stop_flag.store(true, Ordering::Release);
         self.psci.wake_all();
+        self.wfi_wake.notify();
         let _ = VcpuHandle::request_exit_many(self.handles);
         for w in self.workers {
             let _ = w.reply_rx.recv();
@@ -704,6 +716,7 @@ struct Machine {
     devices: Arc<Mutex<DeviceBus>>,
     mailbox_ipa: Option<u64>,
     psci: Arc<PsciState>,
+    wfi_wake: Arc<WfiWake>,
     _vm: Vm,
     memory: Arc<GuestMemory>,
 }
@@ -817,6 +830,7 @@ impl Machine {
             devices,
             mailbox_ipa: None,
             psci,
+            wfi_wake: Arc::new(WfiWake::new()),
             _vm: vm,
             memory,
         })
@@ -1008,9 +1022,9 @@ impl Machine {
         dev: &mut DeviceBus,
         rx: Option<&Receiver<GuestEvent>>,
         vsock_active: bool,
-    ) {
+    ) -> bool {
         let Some(receiver) = rx else {
-            return;
+            return false;
         };
         if vsock_active {
             while dev.vsock.outbound_len() < 256 * 1024
@@ -1034,6 +1048,7 @@ impl Machine {
                     }
                 }
             }
+            dev.vsock.outbound_len() >= 256 * 1024
         } else {
             while dev.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
                 && (dev.uart0.rx_len() == 0 || dev.uart0.rx_irq_enabled())
@@ -1045,6 +1060,8 @@ impl Machine {
                     GuestEvent::Signal(_) | GuestEvent::Resize { .. } => {}
                 }
             }
+            dev.uart0.rx_len() >= MAX_UART_RX_QUEUE_BYTES
+                || (dev.uart0.rx_len() > 0 && !dev.uart0.rx_irq_enabled())
         }
     }
 
@@ -1052,6 +1069,7 @@ impl Machine {
     fn run(
         &mut self,
         input: Option<&Receiver<GuestEvent>>,
+        io_pending: Option<&AtomicBool>,
         vsock_active: bool,
         warm_setup_active: bool,
         worker_vtimers: Option<&[u64]>,
@@ -1075,6 +1093,7 @@ impl Machine {
             workers: &self.workers,
             stop_flag: &stop_flag,
             psci: &self.psci,
+            wfi_wake: &self.wfi_wake,
             handles: &self.vcpu_handles,
             active: !self.workers.is_empty(),
         };
@@ -1089,11 +1108,13 @@ impl Machine {
                     stop_flag: Arc::clone(&stop_flag),
                     outcome: Arc::clone(&shared_outcome),
                     all_handles: Arc::clone(&all_handles),
+                    wfi_wake: Arc::clone(&self.wfi_wake),
                 })
                 .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
         }
 
         let mut local_result: Option<io::Result<RunExit>> = None;
+        let mut need_io_drain = true;
         loop {
             if stop_flag.load(Ordering::Acquire) {
                 break;
@@ -1114,11 +1135,12 @@ impl Machine {
                 )));
                 break;
             }
-            {
+            if need_io_drain || io_pending.is_some_and(|p| p.swap(false, Ordering::AcqRel)) {
                 let mut dev = self.devices.lock().unwrap();
-                Self::drain_guest_events_locked(&mut dev, input, vsock_active);
+                let backpressured = Self::drain_guest_events_locked(&mut dev, input, vsock_active);
                 dev.process_virtio(&self.memory)?;
                 dev.sync_irqs(&self.gic).map_err(io::Error::other)?;
+                need_io_drain = backpressured;
             }
             let exit = match self.vcpu.run() {
                 Ok(e) => e,
@@ -1156,16 +1178,29 @@ impl Machine {
                 &mut vtimer_pending_eoi,
                 warm_setup_active,
                 &*self.psci,
+                &self.wfi_wake,
             ) {
                 Ok(None) => {}
                 Ok(Some(outcome)) => {
-                    shared_outcome.record_stop(Ok(outcome), &stop_flag, &self.psci, &all_handles);
+                    shared_outcome.record_stop(
+                        Ok(outcome),
+                        &stop_flag,
+                        &self.psci,
+                        &self.wfi_wake,
+                        &all_handles,
+                    );
                     local_result = Some(Ok(outcome));
                     break;
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    shared_outcome.record_stop(Err(err), &stop_flag, &self.psci, &all_handles);
+                    shared_outcome.record_stop(
+                        Err(err),
+                        &stop_flag,
+                        &self.psci,
+                        &self.wfi_wake,
+                        &all_handles,
+                    );
                     local_result = Some(Err(io::Error::other(msg)));
                     break;
                 }
@@ -1181,16 +1216,14 @@ impl Machine {
                 }
             }
             if exit == VcpuExit::Canceled {
-                let mut dev = self.devices.lock().unwrap();
-                Self::drain_guest_events_locked(&mut dev, input, vsock_active);
-                dev.process_virtio(&self.memory)?;
-                dev.sync_irqs(&self.gic).map_err(io::Error::other)?;
+                need_io_drain = true;
             }
         }
 
         if stop_guard.active {
             stop_flag.store(true, Ordering::Release);
             self.psci.wake_all();
+            self.wfi_wake.notify();
             let _ = VcpuHandle::request_exit_many(&self.vcpu_handles);
             self.wait_workers_ack()?;
             stop_guard.active = false;
@@ -1361,7 +1394,7 @@ pub fn boot_and_freeze_with_options(
         .unwrap()
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None, false, false, None, None, None, None)? {
+    match machine.run(None, None, false, false, None, None, None, None)? {
         RunExit::Freeze => {
             if let Some(warm_setup) = options.warm_setup {
                 run_warm_setup_until_freeze(&mut machine, warm_setup, None)?;
@@ -1707,8 +1740,8 @@ pub fn cold_boot_and_run_with_options(
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
     {
-        let _watchdog = RunWatchdog::start(&machine.vcpu_handles, deadline)?;
-        match machine.run(None, false, false, None, deadline, None, None)? {
+        let _watchdog = RunWatchdog::start(&machine.vcpu_handles, &machine.wfi_wake, deadline)?;
+        match machine.run(None, None, false, false, None, deadline, None, None)? {
             RunExit::Freeze => {
                 let mut dev = machine.devices.lock().unwrap();
                 dev.uart0.set_muted(false);
@@ -1960,12 +1993,9 @@ impl PrewarmedVm {
             trace.as_mut(),
         )?;
         let preserved_disk_path = if let Some(disk) = cloned_disk {
-            machine
-                .devices
-                .lock()
-                .unwrap()
-                .blk
-                .attach_disk(disk.file, disk.len, false);
+            let mut dev = machine.devices.lock().unwrap();
+            dev.blk.attach_disk(disk.file, disk.len, false);
+            dev.blk.set_ephemeral(!keep_disk);
             disk.preserved_path
         } else {
             None
@@ -2246,18 +2276,20 @@ fn run_machine_session_internal(
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<RunExit> {
-    let _watchdog = RunWatchdog::start(&machine.vcpu_handles, deadline)?;
+    let _watchdog = RunWatchdog::start(&machine.vcpu_handles, &machine.wfi_wake, deadline)?;
     let mut net_pump = if net_active {
         Some(NetPump::start(
             &machine.vcpu_handles,
             Arc::clone(&machine.gic),
             Arc::clone(&machine.devices),
             Arc::clone(&machine.memory),
+            Arc::clone(&machine.wfi_wake),
         )?)
     } else {
         None
     };
     let canceled = Arc::new(AtomicBool::new(false));
+    let io_pending = Arc::new(AtomicBool::new(false));
     let has_cancel_fds = !cancel_fds.is_empty();
     let mut pump = if enable_stdin || has_cancel_fds || signal_fd.is_some() || resize_fd.is_some() {
         Some(StdinPump::start(
@@ -2267,6 +2299,8 @@ fn run_machine_session_internal(
             signal_fd,
             resize_fd,
             Arc::clone(&canceled),
+            Arc::clone(&io_pending),
+            Arc::clone(&machine.wfi_wake),
         )?)
     } else {
         None
@@ -2274,6 +2308,7 @@ fn run_machine_session_internal(
     let rx = pump.as_ref().and_then(|p| p.receiver.as_ref());
     let outcome = machine.run(
         rx,
+        pump.as_ref().map(|_| io_pending.as_ref()),
         vsock_active,
         warm_setup_active,
         worker_vtimers,
@@ -2303,6 +2338,7 @@ impl NetPump {
         gic: Arc<Gic>,
         devices: Arc<Mutex<DeviceBus>>,
         memory: Arc<GuestMemory>,
+        wfi_wake: Arc<WfiWake>,
     ) -> io::Result<Self> {
         let mut shutdown = [-1 as libc::c_int; 2];
         if unsafe { libc::pipe(shutdown.as_mut_ptr()) } != 0 {
@@ -2342,7 +2378,15 @@ impl NetPump {
         let handle = match thread::Builder::new()
             .name("cowsh-net-poll".to_owned())
             .spawn(move || {
-                net_poll_loop(shutdown_rd, notify_rd, vcpu_handles, gic, dev_ref, memory);
+                net_poll_loop(
+                    shutdown_rd,
+                    notify_rd,
+                    vcpu_handles,
+                    gic,
+                    dev_ref,
+                    memory,
+                    wfi_wake,
+                );
                 unsafe {
                     libc::close(shutdown_rd);
                     libc::close(notify_rd);
@@ -2403,6 +2447,7 @@ fn net_poll_loop(
     gic: Arc<Gic>,
     devices: Arc<Mutex<DeviceBus>>,
     memory: Arc<GuestMemory>,
+    wfi_wake: Arc<WfiWake>,
 ) {
     let mut pollfds = Vec::with_capacity(64);
     let mut trash = [0u8; 64];
@@ -2447,6 +2492,7 @@ fn net_poll_loop(
             dev.net.irq_pending()
         };
         if should_wake {
+            wfi_wake.notify();
             let _ = VcpuHandle::request_exit_many(&vcpus);
         }
     }
@@ -2458,13 +2504,18 @@ struct RunWatchdog {
 }
 
 impl RunWatchdog {
-    fn start(vcpus: &[VcpuHandle], deadline: Option<Instant>) -> io::Result<Option<Self>> {
+    fn start(
+        vcpus: &[VcpuHandle],
+        wfi_wake: &Arc<WfiWake>,
+        deadline: Option<Instant>,
+    ) -> io::Result<Option<Self>> {
         let Some(deadline) = deadline else {
             return Ok(None);
         };
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_state = Arc::clone(&state);
         let handles = vcpus.to_vec();
+        let wake = Arc::clone(wfi_wake);
         let handle = thread::Builder::new()
             .name("cowsh-watchdog".to_owned())
             .spawn(move || {
@@ -2479,6 +2530,7 @@ impl RunWatchdog {
                     done = guard;
                 }
                 while !*done {
+                    wake.notify();
                     let _ = VcpuHandle::request_exit_many(&handles);
                     let (guard, _) = cvar.wait_timeout(done, Duration::from_millis(2)).unwrap();
                     done = guard;
@@ -2509,6 +2561,7 @@ struct StdinPump {
 }
 
 impl StdinPump {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         vcpus: &[VcpuHandle],
         stdin_fd: Option<RawFd>,
@@ -2516,6 +2569,8 @@ impl StdinPump {
         signal_fd: Option<RawFd>,
         resize_fd: Option<RawFd>,
         canceled: Arc<AtomicBool>,
+        io_pending: Arc<AtomicBool>,
+        wfi_wake: Arc<WfiWake>,
     ) -> io::Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -2540,6 +2595,8 @@ impl StdinPump {
                     resize_fd,
                     cancel_fds,
                     canceled,
+                    io_pending,
+                    wfi_wake,
                     sender,
                     vcpu_handles,
                     shutdown_rd,
@@ -2594,6 +2651,8 @@ fn stdin_and_cancel_loop(
     resize_fd: Option<RawFd>,
     cancel_fds: Vec<RawFd>,
     canceled: Arc<AtomicBool>,
+    io_pending: Arc<AtomicBool>,
+    wfi_wake: Arc<WfiWake>,
     sender: Option<SyncSender<GuestEvent>>,
     vcpus: Vec<VcpuHandle>,
     shutdown_rd: RawFd,
@@ -2651,6 +2710,7 @@ fn stdin_and_cancel_loop(
                 revents: 0,
             }];
             loop {
+                wfi_wake.notify();
                 let _ = VcpuHandle::request_exit_many(&vcpus);
                 wake[0].revents = 0;
                 if unsafe { libc::poll(&raw mut wake[0], 1, 2) } > 0 && wake[0].revents != 0 {
@@ -2674,6 +2734,8 @@ fn stdin_and_cancel_loop(
                         {
                             return;
                         }
+                        io_pending.store(true, Ordering::Release);
+                        wfi_wake.notify();
                         let _ = primary_vcpu.request_exit();
                     }
                 }
@@ -2698,6 +2760,8 @@ fn stdin_and_cancel_loop(
                         {
                             return;
                         }
+                        io_pending.store(true, Ordering::Release);
+                        wfi_wake.notify();
                         let _ = primary_vcpu.request_exit();
                     }
                 }
@@ -2717,11 +2781,15 @@ fn stdin_and_cancel_loop(
                 {
                     break;
                 }
+                io_pending.store(true, Ordering::Release);
+                wfi_wake.notify();
                 let _ = primary_vcpu.request_exit();
             } else if read == 0 {
                 if let Some(ref tx) = sender
                     && tx.send(GuestEvent::StdinEof).is_ok()
                 {
+                    io_pending.store(true, Ordering::Release);
+                    wfi_wake.notify();
                     let _ = primary_vcpu.request_exit();
                 }
                 pollfds[1].fd = -1;

@@ -164,14 +164,22 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Writes DMA payload or virtqueue ring bytes into guest RAM without requiring an exclusive
-    /// borrow over all of `GuestMemory`, enabling multi-vCPU hosts where `DeviceBus` serializes
-    /// ring ownership separately from guest vCPU threads.
-    pub fn write_dma_at_ipa(&self, ipa: u64, data: &[u8]) -> io::Result<()> {
+    /// Writes DMA payload or virtqueue ring bytes into guest RAM without emitting a fence.
+    /// Callers batching multiple writes must emit `fence(Ordering::Release)` before publishing
+    /// the completion index to the guest.
+    pub fn write_dma_relaxed_at_ipa(&self, ipa: u64, data: &[u8]) -> io::Result<()> {
         let off = self.checked_offset(ipa, data.len())?;
         unsafe {
             ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(off), data.len());
         }
+        Ok(())
+    }
+
+    /// Writes DMA payload or virtqueue ring bytes into guest RAM without requiring an exclusive
+    /// borrow over all of `GuestMemory`, enabling multi-vCPU hosts where `DeviceBus` serializes
+    /// ring ownership separately from guest vCPU threads.
+    pub fn write_dma_at_ipa(&self, ipa: u64, data: &[u8]) -> io::Result<()> {
+        self.write_dma_relaxed_at_ipa(ipa, data)?;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -182,6 +190,19 @@ impl GuestMemory {
             ptr::copy_nonoverlapping(self.ptr.as_ptr().add(off), out.as_mut_ptr(), out.len());
         }
         Ok(())
+    }
+
+    /// Returns a validated host byte slice backing `[ipa, ipa + len)` in guest RAM.
+    pub fn host_slice_at_ipa(&self, ipa: u64, len: usize) -> io::Result<&[u8]> {
+        let off = self.checked_offset(ipa, len)?;
+        Ok(unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(off), len) })
+    }
+
+    /// Returns a validated host pointer backing `[ipa, ipa + len)` in guest RAM for zero-copy
+    /// scatter-gather DMA (e.g. `preadv`/`pwritev`).
+    pub fn host_mut_ptr_at_ipa(&self, ipa: u64, len: usize) -> io::Result<*mut u8> {
+        let off = self.checked_offset(ipa, len)?;
+        Ok(unsafe { self.ptr.as_ptr().add(off) })
     }
 
     fn checked_offset(&self, ipa: u64, len: usize) -> io::Result<usize> {

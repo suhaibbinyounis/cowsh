@@ -81,7 +81,7 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     let archive = work_dir.join("cowsh-base-arm64.tar.gz");
     eprintln!("Downloading base ARM64 Linux kernel and initramfs from {url}...");
     let status = Command::new("/usr/bin/curl")
-        .args(["-fSL", "--retry", "2", "-o"])
+        .args(["-fL", "--retry", "2", "--connect-timeout", "15", "-o"])
         .arg(&archive)
         .arg(&url)
         .status()?;
@@ -91,6 +91,7 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
         )));
     }
 
+    eprintln!("Verifying base image SHA-256 checksum...");
     verify_sha256_file(&archive, &expected_sha)?;
     inspect_tar_archive(
         &archive,
@@ -98,6 +99,7 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
         &["Image", "initramfs.cpio.gz"],
     )?;
 
+    eprintln!("Extracting ARM64 Linux kernel and initramfs...");
     let extract_dir = work_dir.join("bundle");
     fs::create_dir_all(&extract_dir)?;
     let tar_status = Command::new("/usr/bin/tar")
@@ -116,6 +118,7 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
 
     let dest_dir = store.kernel_dir();
     publish_bundle_dir(&extract_dir, &dest_dir, &kernels_dir)?;
+    eprintln!("Base image cached at {}", dest_dir.display());
 
     if !kernel.is_file() || !initrd.is_file() {
         return Err(io::Error::new(

@@ -128,7 +128,6 @@ pub struct VirtioVsock {
     exit_code: Option<i32>,
     work_pending: bool,
     scratch_tx: Vec<u8>,
-    scratch_rx: Vec<u8>,
 }
 
 impl VirtioVsock {
@@ -158,7 +157,6 @@ impl VirtioVsock {
             exit_code: None,
             work_pending: false,
             scratch_tx: Vec::new(),
-            scratch_rx: Vec::new(),
         }
     }
 
@@ -316,6 +314,33 @@ impl VirtioVsock {
         // 1. Drain guest TX queue (queue 1).
         let prev_stdout_bytes = self.host_fwd_cnt;
         while let Some(chain) = self.queues[1].pop_avail(mem)? {
+            if chain.readable.len() == 1 {
+                let (addr, len) = chain.readable[0];
+                let len = len as usize;
+                if len > MAX_VSOCK_TX_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "virtqueue readable chain {len} bytes exceeds limit {MAX_VSOCK_TX_BYTES}"
+                        ),
+                    ));
+                }
+                let pkt = mem.host_slice_at_ipa(addr, len)?;
+                let handle_res = if let Some(hdr) = VsockHdr::decode(pkt)
+                    && let Some(payload_end) = VIRTIO_VSOCK_HDR_LEN.checked_add(hdr.len as usize)
+                    && payload_end <= pkt.len()
+                {
+                    self.handle_guest_packet(hdr, &pkt[VIRTIO_VSOCK_HDR_LEN..payload_end])
+                } else {
+                    Ok(())
+                };
+                if self.queues[1].push_used(mem, chain.head_index, 0)? {
+                    need_irq = true;
+                }
+                handle_res?;
+                continue;
+            }
+
             let mut scratch = std::mem::take(&mut self.scratch_tx);
             scratch.clear();
             let read_res = chain.read_all_bounded(mem, &mut scratch, MAX_VSOCK_TX_BYTES);
@@ -392,24 +417,16 @@ impl VirtioVsock {
                 }
                 break;
             }
-            self.scratch_rx.clear();
-            self.scratch_rx.try_reserve(max_chunk).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "vsock rx scratch buffer allocation failed",
-                )
-            })?;
-            for _ in 0..max_chunk {
-                if let Some(b) = self.outbound_stream.pop_front() {
-                    self.scratch_rx.push(b);
-                }
-            }
+            let (s1, s2) = self.outbound_stream.as_slices();
+            let take1 = s1.len().min(max_chunk);
+            let take2 = (max_chunk - take1).min(s2.len());
+            let actual = take1 + take2;
             let hdr = VsockHdr {
                 src_cid: VIRTIO_VSOCK_HOST_CID,
                 dst_cid: self.guest_cid,
                 src_port: self.host_port,
                 dst_port: self.guest_port,
-                len: self.scratch_rx.len() as u32,
+                len: actual as u32,
                 type_: VIRTIO_VSOCK_TYPE_STREAM,
                 op: VIRTIO_VSOCK_OP_RW,
                 flags: 0,
@@ -417,8 +434,13 @@ impl VirtioVsock {
                 fwd_cnt: self.host_fwd_cnt,
             };
             let raw_hdr = hdr.encode();
-            let written = chain.write_slices(mem, &[&raw_hdr, &self.scratch_rx])?;
-            self.host_tx_cnt = self.host_tx_cnt.wrapping_add(self.scratch_rx.len() as u32);
+            let written = if take2 == 0 {
+                chain.write_slices(mem, &[&raw_hdr, &s1[..take1]])?
+            } else {
+                chain.write_slices(mem, &[&raw_hdr, &s1[..take1], &s2[..take2]])?
+            };
+            self.outbound_stream.drain(..actual);
+            self.host_tx_cnt = self.host_tx_cnt.wrapping_add(actual as u32);
             self.last_advertised_fwd_cnt = self.host_fwd_cnt;
             if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
                 need_irq = true;
