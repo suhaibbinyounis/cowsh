@@ -1,6 +1,6 @@
 {
-  "cowsh_version": "0.2.0-dev",
-  "generated_at_utc": "2026-12-14T04:47:03Z",
+  "cowsh_version": "0.2.0",
+  "generated_at_utc": "2026-12-14T05:36:25Z",
   "guest": {
     "kernel_version": "6.12.11",
     "ram_bytes": 134217728,

@@ -7,7 +7,7 @@
 
 ## Current implementation status
 
-`cowsh` (`0.2.0-dev`, Milestone 002) implements one ARM64 vCPU, GICv3, dual emulated PL011 UARTs, two VirtIO-MMIO v2 devices (`virtio-vsock` and `virtio-blk`), APFS `clonefile(2)` CoW writable `ext4` disks (with a pure-Rust sparse `ext4` formatter), automatic `DataMount` (`/mnt` + `/workspace`) and `ChrootRootfs` (`/`) guest switching, `COWSHST6` snapshots (format v6, device layout v3), and an optional pre-warmed worker pool (`CWPL` v4). When booted with an older M1 kernel lacking VirtIO-MMIO, `cowsh` transparently falls back to the dual-PL011 console/control path.
+`cowsh` (`0.2.0`, Milestone 002) implements one ARM64 vCPU, GICv3, dual emulated PL011 UARTs, two VirtIO-MMIO v2 devices (`virtio-vsock` and `virtio-blk`), APFS `clonefile(2)` CoW writable `ext4` disks (with a pure-Rust sparse `ext4` formatter), automatic `DataMount` (`/mnt` + `/workspace`) and `ChrootRootfs` (`/`) guest switching, `COWSHST6` snapshots (format v6, device layout v3), and an optional pre-warmed worker pool (`CWPL` v4). When booted with an older M1 kernel lacking VirtIO-MMIO, `cowsh` transparently falls back to the dual-PL011 console/control path.
 
 **Not yet implemented (Milestone 003+):** multi-vCPU guests, `virtio-net`, freezing an arbitrary warm user-application runtime mid-session (`--from-running`), and `cowsh diff` / commit helpers for `--keep-disk` ext4 clones. Authoritative snapshot fields and compatibility checks live in `crates/cowsh-vmm/src/snapshot.rs`.
 

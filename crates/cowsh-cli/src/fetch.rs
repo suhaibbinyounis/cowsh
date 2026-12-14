@@ -11,9 +11,9 @@ use cowsh_vmm::snapshot::atomic_publish_dir;
 use crate::store::Store;
 
 pub const DEFAULT_BASE_URL: &str =
-    "https://github.com/suhaibbinyounis/cowsh/releases/download/v0.1.0/cowsh-base-arm64.tar.gz";
+    "https://github.com/suhaibbinyounis/cowsh/releases/download/base-0.2.0/cowsh-base-arm64.tar.gz";
 pub const DEFAULT_BASE_SHA256: &str =
-    "eb4a41a6a338a66a53a7d0c05737322832785654ed7414b6691a7d50598e672e";
+    "5a795e29d4b0740170b3ff056b320de9aa2f3f9d66b74904aa0ab6f7e7c95035";
 
 struct FetchLock {
     file: File,

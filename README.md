@@ -4,12 +4,11 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O and optional APFS `clonefile(2)` writable `ext4` disks. On Apple M4 (`cowsh v0.2.0-dev`, Linux `6.12.11`), the latest serial baseline measured **7.2 ms daemonless CoW thaw**, **4.9 ms pooled CLI**, and **1.9 ms pooled direct socket** (vs **48.5 ms** cold boot).
+Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O and optional APFS `clonefile(2)` writable `ext4` disks. On Apple M4 (`cowsh v0.2.0`, Linux `6.12.11`), the latest serial baseline measured **7.6 ms daemonless CoW thaw**, **4.1 ms pooled CLI**, and **1.4 ms pooled direct socket** (vs **55.8 ms** cold boot).
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
-[![Latest release](https://img.shields.io/badge/latest%20release-v0.1.2-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.1.2)
-[![M2 branch](https://img.shields.io/badge/next-v0.2.0--dev%20(Milestone%20002)-16a34a?style=flat-square)](#release-status)
+[![Latest release](https://img.shields.io/badge/latest%20release-v0.2.0-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
 </div>
@@ -18,8 +17,7 @@ Boot Linux once, save its machine state, and run each command in a fresh VM rest
 
 ## Release status
 
-- **Latest published binary: [`v0.1.2`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.1.2)** — `COWSHST4` snapshots, optional pre-warmed worker pool, cancellation/recovery hardening, and `pool exec --batch`.
-- **Current Milestone 002 branch (`0.2.0-dev` on `m2/virtio-vsock`):** adds `virtio-vsock` separated `stdout`/`stderr`, signal forwarding (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`), `SIGWINCH` terminal resize, `virtio-blk` with pure-Rust sparse `ext4` image creation (`cowsh disk create`, `--disk`, `--disk-size`), APFS `fclonefileat(2)` CoW per-run disks, `--keep-disk` clone preservation, automatic data-mount (`/mnt`) vs `chroot` rootfs (`/`) detection, and `COWSHST6` snapshots (with transparent fallback to M1 dual-UART kernels). See [docs/release-0.2.0.md](docs/release-0.2.0.md) for `v0.2.0` release gates. If upgrading existing snapshots, regenerate them with `cowsh freeze --force`.
+**Latest release: [`v0.2.0`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)** — completes Milestone 002 with `virtio-vsock` separated `stdout`/`stderr`, signal forwarding (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`), `SIGWINCH` terminal resize, `virtio-blk` with pure-Rust sparse `ext4` image creation (`cowsh disk create`, `--disk`, `--disk-size`), APFS `fclonefileat(2)` CoW per-run disks, `--keep-disk` clone preservation, automatic data-mount (`/mnt`) vs `chroot` rootfs (`/`) detection, `COWSHST6` snapshots (with transparent fallback to M1 dual-UART kernels), `CWPL` v4 worker pools, and the published `base-0.2.0` Linux `6.12.11` + `cowsh-init` bundle. See [docs/release-0.2.0.md](docs/release-0.2.0.md) for `v0.2.0` release gates. If upgrading snapshots from `v0.1.x` (`COWSHST1`–`COWSHST5`), regenerate them with `cowsh freeze --force`.
 
 ## Quick start
 
@@ -36,10 +34,10 @@ The installer downloads the published Apple Silicon binary, verifies its SHA-256
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 ```
 
-By default this installs the latest published GitHub Release (`v0.1.2`). Pin a release with `COWSH_VERSION`:
+By default this installs the latest published GitHub Release (`v0.2.0`). Pin a release with `COWSH_VERSION`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | COWSH_VERSION=v0.1.2 sh
+curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | COWSH_VERSION=v0.2.0 sh
 ```
 
 Run a command or open a Linux shell:
@@ -90,7 +88,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 | **Lima / Colima** | General Linux VMs + containerd/Docker | Flexible VM customization | Persistent disks, virtiofs/9p, SSH, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Per-container / embedded microVMs | Native Apple platform integration | OCI / disk images via host frameworks | `Virtualization.framework` |
 | **`libkrun`** | Embeddable microVM library | Embedding Linux VMs in tools | VirtIO block, filesystem, networking | `Hypervisor.framework` |
-| **`cowsh` (`0.2.0-dev`)** | Snapshot-restored Linux microVM shell | Millisecond CoW RAM + disk restore per command | `virtio-vsock` separated stdio/signals + APFS `clonefile` `virtio-blk` ext4 disks; no networking yet | Raw `Hypervisor.framework` |
+| **`cowsh` (`v0.2.0`)** | Snapshot-restored Linux microVM shell | Millisecond CoW RAM + disk restore per command | `virtio-vsock` separated stdio/signals + APFS `clonefile` `virtio-blk` ext4 disks; no networking yet | Raw `Hypervisor.framework` |
 
 #### VM lifecycle and memory sharing
 
@@ -105,7 +103,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 
 ## Capabilities and limits
 
-`cowsh` Milestone 002 (`0.2.0-dev`) includes:
+`cowsh v0.2.0` (Milestone 002) includes:
 
 - Transactional `COWSHST6` snapshots with SHA-256 integrity checks (`base.mem`, `base.state`, optional `base.ext4`), CRC32 state framing, GIC/VMM/layout compatibility validation, `O_NOFOLLOW` symlink rejection, and `cowsh snapshot verify`.
 - VirtIO-MMIO v2 `virtio-vsock` transport (`port 1024`) with binary-clean `stdin`, separated `stdout`/`stderr`, exact guest exit codes, timeouts, signal forwarding (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), and `SIGWINCH` PTY window resize (falling back transparently on M1 kernels).
@@ -159,12 +157,12 @@ cowsh --trace-startup -c "true"
 ## Benchmarks
 
 <!-- BENCHMARKS:START -->
-> **Latest Benchmark Callout** (`cowsh v0.2.0-dev`, `Apple M4`, macOS `27.2.1`, `2026-12-14`):
-> - **Pooled direct socket (`cowsh pool` worker):** **1.9 ms** median / **4.2 ms** p95 / **6.1 ms** p99 (**26.0x** faster than cold boot, `n=100`, `84/100` pool hits)
-> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **4.9 ms** median / **6.5 ms** p95 / **6.7 ms** p99 (**9.9x** faster than cold boot, `n=100`)
-> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **7.2 ms** median / **8.9 ms** p95 / **10.2 ms** p99 (**6.7x** faster than cold boot, `n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **48.5 ms** median / **56.8 ms** p95 / **62.3 ms** p99 (`n=100`)
-> - **Initial snapshot freeze (`cowsh freeze`):** **128 ms** one-time setup (sparse `base.mem`: `28M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> **Latest Benchmark Callout** (`cowsh v0.2.0`, `Apple M4`, macOS `27.2.1`, `2026-12-14`):
+> - **Pooled direct socket (`cowsh pool` worker):** **1.4 ms** median / **3.7 ms** p95 / **3.9 ms** p99 (**39.9x** faster than cold boot, `n=100`, `81/100` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **4.1 ms** median / **5.1 ms** p95 / **15.7 ms** p99 (**13.7x** faster than cold boot, `n=100`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **7.6 ms** median / **9.4 ms** p95 / **11.0 ms** p99 (**7.3x** faster than cold boot, `n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **55.8 ms** median / **65.9 ms** p95 / **69.3 ms** p99 (`n=100`)
+> - **Initial snapshot freeze (`cowsh freeze`):** **148 ms** one-time setup (sparse `base.mem`: `28M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 > - Raw samples: [`latest-interleaved.csv`](benchmarks/latest-interleaved.csv) (cold, thaw, pool CLI, direct pool); run metadata: [`latest-interleaved.metadata.json`](benchmarks/latest-interleaved.metadata.json)
 <!-- BENCHMARKS:END -->
 
@@ -205,7 +203,7 @@ See [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, 
 - [x] Kernel CSPRNG reseeding (`RNDADDENTROPY`) on every thaw
 - [x] VirtIO `vsock` transport, signal forwarding, `SIGWINCH`, and separate `stdout`/`stderr`
 - [x] APFS `clonefile(2)` CoW root/data disks (`virtio-blk`) and pure-Rust sparse `ext4` formatter
-- [ ] Publish M2 `cowsh-base-arm64` GitHub Release artifact and tag `v0.2.0`
+- [x] Publish M2 `cowsh-base-arm64` GitHub Release artifact (`base-0.2.0`) and tag `v0.2.0`
 
 ### Milestone 003: Live Machine Branching
 

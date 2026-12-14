@@ -12,8 +12,8 @@ The `0.2.0` release advances `cowsh` from Milestone 001 (dual-PL011 UART) to Mil
 - [x] Verify CI-reproducible Linux `6.12.11` + `cowsh-init` `cowsh-base-arm64.tar.gz` artifact from `.github/workflows/build-base-image.yml` and branch CI kernel build in `.github/workflows/ci.yml`.
 - [x] Align `README.md`, `DESIGN.md`, `docs/pool-protocol.md`, and `docs/resource-lifecycle.md` with `COWSHST6`, `CWPL` v4, `virtio-vsock`, `virtio-blk`, and explicit hosted-CI vs live-HV testing boundaries.
 - [x] Refresh Apple M4 serial benchmark dataset (`make bench-update`) and record `latest-interleaved.csv` + metadata.
-- [ ] Publish the M2 base image (`base-0.2.0` tag via `build-base-image.yml`) and pin `DEFAULT_BASE_URL` / `DEFAULT_BASE_SHA256` in `crates/cowsh-cli/src/fetch.rs` once published.
-- [ ] Bump workspace version (`0.2.0-dev` -> `0.2.0`), tag `v0.2.0` on `main`, and verify the `release.yml` signed `cowsh-darwin-arm64.tar.gz` asset + checksum.
+- [x] Publish the M2 base image (`base-0.2.0` tag via `build-base-image.yml`, `cowsh-base-arm64.tar.gz` SHA-256 `5a795e29d4b0740170b3ff056b320de9aa2f3f9d66b74904aa0ab6f7e7c95035`) and pin `DEFAULT_BASE_URL` / `DEFAULT_BASE_SHA256` in `crates/cowsh-cli/src/fetch.rs`.
+- [x] Bump workspace version (`0.2.0-dev` -> `0.2.0`), tag `v0.2.0` on `main`, and verify the `release.yml` signed `cowsh-darwin-arm64.tar.gz` asset + checksum.
 
 ## State and disk isolation acceptance
 
