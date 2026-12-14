@@ -14,20 +14,17 @@ keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, v
 
 ## Quickstart
 
-Install the latest signed release and run your first Linux command in two steps:
+### Install & run
+
+Install the latest signed release and run your first Linux command:
 
 ```bash
-# Install or update the signed binary into /usr/local/bin and run host checks
+# Install the signed binary into /usr/local/bin and run host checks
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 
 # First invocation downloads the verified Linux 6.12.11 bundle, freezes `default`, and runs uname
 cowsh -c "uname -a"
-
-# When upgrading from v0.1.x (or refreshing a custom snapshot), rebuild `default` once
-cowsh freeze default --force
 ```
-
-See [Install, Update & Uninstall](./installation/) for custom install paths, updating or cleanly uninstalling `cowsh`, source builds, and snapshot/kernel cache refreshes.
 
 Attach a writable Copy-on-Write scratch disk or start the optional worker pool:
 
@@ -37,6 +34,30 @@ cowsh -s workspace -c "echo isolated > /workspace/out && ls -lh /workspace"
 
 cowsh pool start && cowsh -c "id" && cowsh pool stop
 ```
+
+### Update
+
+Stop running pools, re-run the installer, verify with `cowsh doctor`, and refresh outdated snapshots:
+
+```bash
+cowsh pool stop
+curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
+cowsh doctor
+cowsh freeze default --force
+```
+
+### Uninstall / delete
+
+Stop running pools, remove the installed binary, and delete `~/.cowsh` (or `$COWSH_HOME`):
+
+```bash
+cowsh pool stop
+sudo rm -f /usr/local/bin/cowsh
+rm -f ~/.local/bin/cowsh
+rm -rf "${COWSH_HOME:-$HOME/.cowsh}"
+```
+
+See [Install, Update & Uninstall](./installation/) for custom install paths, updating from source, refreshing the kernel bundle (`~/.cowsh/kernels/linux-arm64`), and deleting individual snapshots (`cowsh snapshot rm <name>`).
 
 > [!NOTE]
 > Treat `cowsh` as a fast, disposable local isolation environment — **not** a hardened security sandbox for hostile or untrusted multi-tenant workloads.

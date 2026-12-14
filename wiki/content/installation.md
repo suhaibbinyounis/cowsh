@@ -87,7 +87,7 @@ sudo install -m 755 target/release/cowsh /usr/local/bin/cowsh
 > [!TIP]
 > Run `which cowsh` and `cowsh --version` if an older copy still answers—for example, if both `/usr/local/bin/cowsh` and `~/.local/bin/cowsh` exist on your `PATH`.
 
-### 3. Check compatibility & refresh snapshots
+### 3. Check compatibility and refresh snapshots
 
 Run diagnostics after updating:
 
