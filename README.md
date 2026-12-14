@@ -216,10 +216,13 @@ See [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, 
 
 ## Testing and CI boundaries
 
-- **Unit CI:** Runs formatting, clippy (host workspace + `aarch64-unknown-linux-musl` guest `/init`), guest `/init` cross-build, and workspace unit tests on `macos-15`.
-- **Apple Silicon E2E (`make test-e2e` / `COWSH_REQUIRE_M2=1 make test-e2e`):** Requires `Hypervisor.framework` access (`kern.hv_support=1`) and guest artifacts. Covers direct snapshot lifecycle (`m1_thaw_e2e`), `virtio-vsock` I/O/signals/resize (`m2_vsock_e2e`), `virtio-blk` APFS `clonefile(2)` CoW data disks & `chroot` rootfs (`m2_blk_e2e`), and pool lifecycle, concurrency, crash recovery, shutdown, and FD stability (`pool_e2e`).
-- **Release pool smoke (`make test-release-pool`):** Builds and signs `target/release/cowsh`, then runs `pool_e2e` against that binary with debug fault injection disabled.
-- **Hosted-runner boundary:** Virtualized GitHub runners may report `kern.hv_support=0`; CI reports that hardware limitation separately instead of treating a hosted CI pass as a Hypervisor E2E pass.
+A green GitHub Actions run (**CI passed**) and a live VM hardware run (**Hypervisor E2E executed**) establish different guarantees and should not be conflated:
+
+| Verification level | Where it runs | What a pass establishes | What it does **not** establish |
+| :--- | :--- | :--- | :--- |
+| **Hosted CI (`ci.yml`)** | GitHub `macos-15` + `ubuntu-24.04-arm` | `cargo fmt`, Clippy (host + guest `aarch64-unknown-linux-musl`), workspace unit tests, branch Linux `6.12.11` kernel + `cowsh-init` initramfs build (`cowsh-m2-base`), and artifact SHA-256 verification | Live `Hypervisor.framework` vCPU/GIC/VirtIO execution when the hosted runner reports `kern.hv_support=0` (the `guest-e2e` job explicitly logs this and exits `0` without running HV guests) |
+| **Live Hypervisor E2E (`COWSH_REQUIRE_M2=1 make test-e2e`)** | Apple Silicon Mac or HV-enabled runner (`kern.hv_support=1`) | Live VM boot, `cowsh freeze`, `m1_vcpu_smoke`, `m1_thaw_e2e`, `m2_vsock_e2e` (separated `stdout`/`stderr`, signals, `SIGWINCH`), `m2_blk_e2e` (APFS `clonefile` CoW data disks & `chroot` rootfs), and `pool_e2e` (concurrency, crashes, shutdown, FD stability) | Hostile multi-tenant sandboxing |
+| **Release pool smoke (`COWSH_REQUIRE_M2=1 make test-release-pool`)** | Apple Silicon Mac (`kern.hv_support=1`) | Signed `--release` binary (`target/release/cowsh`) passes `pool_e2e` normal & `virtio-blk` paths without debug fault-injection hooks | Debug-only fault-injection retry paths (tested separately in `make test-e2e`) |
 
 ## License
 
