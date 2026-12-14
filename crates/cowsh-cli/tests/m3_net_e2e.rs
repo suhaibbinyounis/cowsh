@@ -179,21 +179,21 @@ fn virtio_net_offline_isolation_outbound_and_publish_end_to_end() {
         .unwrap();
     let udp_handle = thread::spawn(move || {
         let mut buf = [0u8; 516];
-        // TFTP WRQ packet from guest -> ACK block 0.
-        let (n, peer) = udp_srv.recv_from(&mut buf).unwrap();
-        assert!(
-            n >= 4 && buf[0] == 0 && buf[1] == 2,
-            "unexpected WRQ: {:?}",
-            &buf[..n]
-        );
-        udp_srv.send_to(&[0, 4, 0, 0], peer).unwrap();
+        // TFTP WRQ packet from guest -> ACK block 0 (re-ACK if guest retransmits WRQ).
+        let (n2, peer2) = loop {
+            let (n, peer) = udp_srv.recv_from(&mut buf).unwrap();
+            if n >= 4 && buf[0] == 0 && buf[1] == 2 {
+                udp_srv.send_to(&[0, 4, 0, 0], peer).unwrap();
+                continue;
+            }
+            assert!(
+                n > 4 && buf[0] == 0 && buf[1] == 3,
+                "unexpected TFTP packet (expected WRQ or DATA): {:?}",
+                &buf[..n]
+            );
+            break (n, peer);
+        };
         // TFTP DATA block 1 containing `/etc/hosts` -> ACK block 1.
-        let (n2, peer2) = udp_srv.recv_from(&mut buf).unwrap();
-        assert!(
-            n2 > 4 && buf[0] == 0 && buf[1] == 3,
-            "unexpected DATA: {:?}",
-            &buf[..n2]
-        );
         udp_srv.send_to(&[0, 4, 0, 1], peer2).unwrap();
         String::from_utf8_lossy(&buf[4..n2]).into_owned()
     });
