@@ -3,9 +3,9 @@ title: CLI & Environment Reference
 subtitle: Every cowsh subcommand, command-line flag, allowed numeric range, environment variable, and exit status
 applies_to: cowsh v0.2.0
 platform: macOS 15.0+ · Apple Silicon
-crates: crates/cowsh-cli/src/{args.rs, main.rs, pool.rs}
+crates: crates/cowsh-cli/src/{args.rs, main.rs, pool.rs, self_manage.rs}
 protocol: POSIX Exit Codes · SIGINT/SIGTERM/SIGWINCH
-keywords: [cli, flags, subcommands, freeze, disk, snapshot, pool, bench, environment, timeout, trace-startup, keep-disk]
+keywords: [cli, flags, subcommands, freeze, disk, snapshot, pool, bench, update, uninstall, environment, timeout, trace-startup, keep-disk]
 related:
   - installation | Install, Update & Uninstall
   - storage-and-rootfs | CoW Storage & Rootfs
@@ -24,6 +24,8 @@ cowsh snapshot list|inspect NAME|verify NAME|rm NAME
 cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
 cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
 cowsh doctor
+cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]   (or `cowsh --update`)
+cowsh uninstall [-y|--yes] [--keep-data | --data-only]            (or `cowsh --uninstall`)
 cowsh bench [-n ITERS] [--pool] [--pool-matrix] [--raw-csv PATH]
 ```
 
@@ -72,6 +74,11 @@ cowsh freeze pybox --disk ./rootfs.ext4 -m 512
 * `cowsh pool exec -c "..." | --batch`: Dispatch directly to the pool (`--no-fallback` disables automatic fallback to direct CoW thaw; `--batch` streams newline-delimited commands over one connection).
 * `cowsh bench [-n ITERS] [--pool] [--pool-matrix] [--raw-csv PATH]`: Run interleaved cold/thaw benchmarks (`--pool-matrix` tests pool sizes `1..8` across concurrencies `1..16` and cannot be combined with `--raw-csv`).
 
+## Updating & uninstalling
+
+* `cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]` (alias `cowsh --update`): Download and SHA-256-verify `cowsh-darwin-arm64.tar.gz`, validate tar entries, apply the Hypervisor entitlement with `codesign`, stop running pools, swap the executable atomically (escalating with `sudo` when needed), and verify via `cowsh doctor`. `--refresh` clears `~/.cowsh/kernels/linux-arm64` and rebuilds plain `default` snapshots; `--force` reinstalls even when already on the target tag.
+* `cowsh uninstall [-y|--yes] [--keep-data | --data-only]` (alias `cowsh --uninstall`): Stop all running pools, remove `$COWSH_HOME` (unless `--keep-data`), and remove the running binary (unless `--data-only`). Non-interactive calls require `--yes`.
+
 ## Environment variables
 
 | Variable | Default | Effect |
@@ -79,6 +86,7 @@ cowsh freeze pybox --disk ./rootfs.ext4 -m 512
 | `COWSH_HOME` | `~/.cowsh` | Storage directory for `kernels/`, `snapshots/`, `run/`, and `tmp/`. |
 | `COWSH_KERNEL` / `COWSH_INITRD` | Cached base bundle | Override kernel `Image` or `initramfs.cpio.gz` paths during `freeze` / `--cold`. |
 | `COWSH_BASE_URL` / `COWSH_BASE_SHA256` | `base-0.2.0` release | Override download URL and expected tarball SHA-256 checksum. |
+| `COWSH_VERSION` / `COWSH_RELEASE_URL` | `latest` / GitHub Releases | Override target release tag or release mirror directory used by `cowsh update`. |
 | `COWSH_POOL_SIZE` | `4` (`1..=64`) | Default standby worker count when `--size` is omitted. |
 | `COWSH_NO_POOL=1` | Unset | Force daemonless direct CoW thaw even when a pool is running. |
 | `COWSH_BENCH_ITERS` | `100` | Default iteration count for `cowsh bench`. |

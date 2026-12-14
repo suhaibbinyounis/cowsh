@@ -57,7 +57,20 @@ cowsh -c "uname -a"
 
 ## Updating cowsh
 
-### 1. Stop any running worker pools
+### Self-update (`cowsh --update`)
+
+On builds from `main` (and releases after `v0.2.0`), `cowsh` updates itself atomically—downloading the tarball, verifying its SHA-256 digest and archive entries, signing with `com.apple.security.hypervisor`, stopping running pools, replacing the binary, refreshing any outdated plain `default` snapshot, and running `cowsh doctor`:
+
+```bash
+cowsh --update                 # or: cowsh update
+cowsh --update --version v0.2.0
+cowsh --update --refresh       # also clears ~/.cowsh/kernels/linux-arm64 and rebuilds `default`
+cowsh --update --force         # reinstall even when already on the latest tag
+```
+
+### Manual update (or updating from `v0.2.0` and earlier)
+
+#### 1. Stop any running worker pools
 
 Before replacing the binary, stop active pool daemons so old coordinator and worker processes exit cleanly:
 
@@ -67,7 +80,7 @@ cowsh pool stop
 
 *(If you started pools for additional named snapshots, stop each with `cowsh pool stop <name>`.)*
 
-### 2. Update the binary
+#### 2. Update the binary
 
 Re-run the install script (passing `COWSH_INSTALL_DIR` if you previously installed outside `/usr/local/bin`, or `COWSH_VERSION=...` to target a specific tag):
 
@@ -87,7 +100,7 @@ sudo install -m 755 target/release/cowsh /usr/local/bin/cowsh
 > [!TIP]
 > Run `which cowsh` and `cowsh --version` if an older copy still answers—for example, if both `/usr/local/bin/cowsh` and `~/.local/bin/cowsh` exist on your `PATH`.
 
-### 3. Check compatibility and refresh snapshots
+#### 3. Check compatibility and refresh snapshots
 
 Run diagnostics after updating:
 
@@ -119,6 +132,21 @@ cowsh doctor
 ## Uninstalling cowsh
 
 `cowsh` stores no launch agents, kernel extensions, or system-wide daemons—everything lives in the installed `cowsh` binary and `$COWSH_HOME` (default `~/.cowsh`).
+
+### Built-in uninstall (`cowsh --uninstall`)
+
+On builds from `main` (and releases after `v0.2.0`), remove `cowsh` directly:
+
+```bash
+cowsh --uninstall              # prompts for confirmation
+cowsh --uninstall --yes        # non-interactive confirmation
+cowsh --uninstall --keep-data  # remove binary only; keep ~/.cowsh
+cowsh --uninstall --data-only  # remove ~/.cowsh only; keep binary
+```
+
+`cowsh --uninstall` stops all running pools under `$COWSH_HOME/run/`, deletes `$COWSH_HOME` (unless `--keep-data`), unlinks the running binary (using `sudo` if required, unless `--data-only`), and warns if any extra `cowsh` binaries remain on `PATH`.
+
+### Manual uninstall (or `v0.2.0` and earlier)
 
 1. **Stop any running worker pools** (repeat `cowsh pool stop <name>` if you started pools for non-default snapshots):
 

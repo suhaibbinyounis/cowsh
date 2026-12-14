@@ -70,6 +70,16 @@ pub enum Action {
         pool_matrix: bool,
         raw_csv: Option<PathBuf>,
     },
+    Update {
+        version: String,
+        force: bool,
+        refresh: bool,
+    },
+    Uninstall {
+        yes: bool,
+        keep_data: bool,
+        data_only: bool,
+    },
     Help,
     Version,
 }
@@ -90,6 +100,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("--help" | "-h" | "help") => Ok(Action::Help),
         Some("--version" | "-V") => Ok(Action::Version),
         Some("doctor") => no_extra(args, Action::Doctor),
+        Some("update" | "--update") => parse_update(args),
+        Some("uninstall" | "--uninstall") => parse_uninstall(args),
         Some("freeze") => parse_freeze(args),
         Some("disk") => parse_disk(args),
         Some("snapshot") => parse_snapshot(args),
@@ -135,6 +147,16 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 }
             }
             "--cold" => cold = true,
+            "--update" => {
+                return Err(
+                    "pass `cowsh update` or `cowsh --update` as the primary command".into(),
+                );
+            }
+            "--uninstall" => {
+                return Err(
+                    "pass `cowsh uninstall` or `cowsh --uninstall` as the primary command".into(),
+                );
+            }
             other => return Err(format!("unknown option `{other}`; try `cowsh --help`")),
         }
     }
@@ -541,6 +563,64 @@ fn parse_pool_coordinator(mut args: impl Iterator<Item = String>) -> Result<Acti
     })
 }
 
+fn parse_update(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut version = std::env::var("COWSH_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "latest".to_owned());
+    let mut force = false;
+    let mut refresh = false;
+    let mut version_seen = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-f" | "--force" => force = true,
+            "--refresh" => refresh = true,
+            "--version" => {
+                version = args.next().ok_or("missing value for --version")?;
+                version_seen = true;
+            }
+            val if val.starts_with('-') => {
+                return Err(format!("unknown update option `{val}`"));
+            }
+            val if !version_seen => {
+                version = val.to_owned();
+                version_seen = true;
+            }
+            val => return Err(format!("unexpected argument `{val}`")),
+        }
+    }
+    Ok(Action::Update {
+        version,
+        force,
+        refresh,
+    })
+}
+
+fn parse_uninstall(args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut yes = false;
+    let mut keep_data = false;
+    let mut data_only = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-y" | "--yes" => yes = true,
+            "--keep-data" => keep_data = true,
+            "--data-only" => data_only = true,
+            other => return Err(format!("unknown uninstall option `{other}`")),
+        }
+    }
+    if keep_data && data_only {
+        return Err("`--keep-data` and `--data-only` cannot be used together".into());
+    }
+    Ok(Action::Uninstall {
+        yes,
+        keep_data,
+        data_only,
+    })
+}
+
 fn no_extra<T>(mut args: impl Iterator<Item = String>, value: T) -> Result<T, String> {
     if let Some(extra) = args.next() {
         Err(format!("unexpected argument `{extra}`"))
@@ -560,6 +640,8 @@ USAGE:
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh doctor
+    cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]   (or `cowsh --update`)
+    cowsh uninstall [-y|--yes] [--keep-data | --data-only]            (or `cowsh --uninstall`)
     cowsh bench [-n ITERS] [--pool] [--pool-matrix] [--raw-csv PATH]
 
 OPTIONS:
@@ -583,6 +665,10 @@ OPTIONS:
     --pool                Include pooled warm execution measurements in `cowsh bench`
     --pool-matrix         Benchmark concurrency (1..16) across pool sizes (1..8) and report economics
     --raw-csv PATH        Write interleaved cold/thaw samples to a CSV file
+    --refresh             With `update`: clear cached base kernel/initramfs and rebuild `default`
+    -y, --yes             With `uninstall`: skip confirmation prompt
+    --keep-data           With `uninstall`: remove binary only and preserve $COWSH_HOME
+    --data-only           With `uninstall`: remove $COWSH_HOME only and keep the binary
     -h, --help            Show this help
 
 Snapshots live under $COWSH_HOME or ~/.cowsh."#
@@ -721,5 +807,56 @@ mod tests {
         }
         assert!(parse_vec(&["--disk", "/tmp/test.ext4", "-c", "ls"]).is_err());
         assert!(parse_vec(&["--cold", "--keep-disk", "-c", "ls"]).is_err());
+
+        match parse_vec(&["--update"]).unwrap() {
+            Action::Update {
+                version,
+                force,
+                refresh,
+            } => {
+                assert_eq!(version, "latest");
+                assert!(!force);
+                assert!(!refresh);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["update", "--version", "v0.2.0", "--refresh", "-f"]).unwrap() {
+            Action::Update {
+                version,
+                force,
+                refresh,
+            } => {
+                assert_eq!(version, "v0.2.0");
+                assert!(force);
+                assert!(refresh);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["--uninstall", "--yes", "--keep-data"]).unwrap() {
+            Action::Uninstall {
+                yes,
+                keep_data,
+                data_only,
+            } => {
+                assert!(yes);
+                assert!(keep_data);
+                assert!(!data_only);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["uninstall", "-y", "--data-only"]).unwrap() {
+            Action::Uninstall {
+                yes,
+                keep_data,
+                data_only,
+            } => {
+                assert!(yes);
+                assert!(!keep_data);
+                assert!(data_only);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["uninstall", "--keep-data", "--data-only"]).is_err());
+        assert!(parse_vec(&["-s", "default", "--update"]).is_err());
     }
 }

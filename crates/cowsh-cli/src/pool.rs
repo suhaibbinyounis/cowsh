@@ -2379,6 +2379,41 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Discovers and stops any running or stale pools under `$COWSH_HOME/run/`, returning the
+/// snapshot names of pools that were actively stopped.
+pub fn stop_all_running(store: &Store) -> io::Result<Vec<String>> {
+    let run_dir = store.run_dir();
+    let entries = match fs::read_dir(&run_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(s) = file_name.to_str() else {
+            continue;
+        };
+        let snapshot = s.strip_prefix("pool-").and_then(|rest| {
+            rest.strip_suffix(".sock")
+                .or_else(|| rest.strip_suffix(".pid"))
+        });
+        if let Some(name) = snapshot
+            && crate::store::validate_name(name).is_ok()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    let mut stopped = Vec::new();
+    for name in names {
+        if stop_if_running(store, &name)? {
+            stopped.push(name);
+        }
+    }
+    Ok(stopped)
+}
+
 pub fn reload_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let Some(stream) = connect_pool(store, snapshot_name)? else {
         return Ok(false);

@@ -58,6 +58,15 @@ On first use, `cowsh` downloads and verifies its pinned base kernel and initramf
 
 ### Updating cowsh
 
+On builds from `main` (and releases after `v0.2.0`), `cowsh` can update itself in place—stopping running pools, downloading and SHA-256-verifying the signed release tarball, re-signing with the Hypervisor entitlement, swapping the binary atomically, and checking `cowsh doctor`:
+
+```bash
+cowsh --update            # or: cowsh update
+cowsh --update --refresh  # also clears cached base kernel/initramfs and rebuilds `default`
+```
+
+If you are currently on `v0.2.0` or earlier (before self-update was added) or want to update manually:
+
 1. **Stop any running worker pools** so old coordinator/worker processes do not linger:
 
    ```bash
@@ -93,7 +102,7 @@ On first use, `cowsh` downloads and verifies its pinned base kernel and initramf
      # cowsh freeze <name> --force
      ```
 
-     *(Current `main` builds also automatically refresh plain, diskless `default` snapshots on the next `cowsh` run.)*
+     *(Builds on `main` after `v0.2.0` automatically refresh plain, diskless `default` snapshots on the next `cowsh` run or during `cowsh --update`.)*
 
    * **Refreshing the cached kernel/initramfs bundle:** To re-download the pinned Linux `Image` + `initramfs.cpio.gz` into `~/.cowsh/kernels/linux-arm64/`:
 
@@ -103,6 +112,17 @@ On first use, `cowsh` downloads and verifies its pinned base kernel and initramf
      ```
 
 ### Uninstalling cowsh
+
+On builds from `main` (and releases after `v0.2.0`), stop pools, remove the `cowsh` binary, and delete `$COWSH_HOME` (`~/.cowsh`) in one command:
+
+```bash
+cowsh --uninstall               # interactive confirmation
+cowsh --uninstall --yes         # skip prompt
+cowsh --uninstall --keep-data   # delete binary only; keep ~/.cowsh
+cowsh --uninstall --data-only   # delete ~/.cowsh only; keep binary
+```
+
+To uninstall manually (or on `v0.2.0` and earlier binaries):
 
 1. **Stop any running worker pools** and (optionally) delete individual snapshots first:
 

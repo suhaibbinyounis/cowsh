@@ -43,7 +43,7 @@ impl Drop for FetchLock {
     }
 }
 
-struct StagingCleanup(PathBuf);
+pub(crate) struct StagingCleanup(pub(crate) PathBuf);
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
@@ -92,7 +92,11 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     }
 
     verify_sha256_file(&archive, &expected_sha)?;
-    verify_archive_members(&archive)?;
+    inspect_tar_archive(
+        &archive,
+        &[".", "SHA256SUMS", "Image", "initramfs.cpio.gz"],
+        &["Image", "initramfs.cpio.gz"],
+    )?;
 
     let extract_dir = work_dir.join("bundle");
     fs::create_dir_all(&extract_dir)?;
@@ -122,7 +126,11 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     Ok((kernel, initrd))
 }
 
-fn verify_archive_members(archive: &Path) -> io::Result<()> {
+pub(crate) fn inspect_tar_archive(
+    archive: &Path,
+    allowed_members: &[&str],
+    required_members: &[&str],
+) -> io::Result<()> {
     let names_out = Command::new("/usr/bin/tar")
         .arg("-tzf")
         .arg(archive)
@@ -149,12 +157,18 @@ fn verify_archive_members(archive: &Path) -> io::Result<()> {
     validate_tar_listings(
         &String::from_utf8_lossy(&names_out.stdout),
         &String::from_utf8_lossy(&verbose_out.stdout),
+        allowed_members,
+        required_members,
     )
 }
 
-fn validate_tar_listings(names: &str, verbose: &str) -> io::Result<()> {
-    let mut saw_image = false;
-    let mut saw_initrd = false;
+fn validate_tar_listings(
+    names: &str,
+    verbose: &str,
+    allowed_members: &[&str],
+    required_members: &[&str],
+) -> io::Result<()> {
+    let mut seen = BTreeMap::<String, ()>::new();
     for raw_line in names.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -163,26 +177,24 @@ fn validate_tar_listings(names: &str, verbose: &str) -> io::Result<()> {
         let normalized = normalize_tar_member(trimmed).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("base bundle contains disallowed path `{trimmed}`"),
+                format!("archive contains disallowed path `{trimmed}`"),
             )
         })?;
-        match normalized {
-            "." | "SHA256SUMS" => {}
-            "Image" => saw_image = true,
-            "initramfs.cpio.gz" => saw_initrd = true,
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("base bundle contains unexpected file `{other}`"),
-                ));
-            }
+        if !allowed_members.contains(&normalized) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("archive contains unexpected file `{normalized}`"),
+            ));
         }
+        seen.insert(normalized.to_owned(), ());
     }
-    if !saw_image || !saw_initrd {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "base bundle archive is missing Image or initramfs.cpio.gz",
-        ));
+    for required in required_members {
+        if !seen.contains_key(*required) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("archive is missing required file `{required}`"),
+            ));
+        }
     }
     for line in verbose.lines() {
         let entry = line.trim();
@@ -193,7 +205,7 @@ fn validate_tar_listings(names: &str, verbose: &str) -> io::Result<()> {
         if !matches!(kind, '-' | 'd') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("base bundle contains non-regular entry `{entry}`"),
+                format!("archive contains non-regular entry `{entry}`"),
             ));
         }
     }
@@ -316,7 +328,7 @@ fn publish_bundle_dir(staged: &Path, dest: &Path, parent: &Path) -> io::Result<(
     Ok(())
 }
 
-fn verify_sha256_file(path: &Path, expected_hex: &str) -> io::Result<()> {
+pub(crate) fn verify_sha256_file(path: &Path, expected_hex: &str) -> io::Result<()> {
     let actual = sha256_file_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
         return Err(io::Error::new(
@@ -341,14 +353,52 @@ mod tests {
         let verbose = "-rw-r--r--  0 root root  123 Jan  1 00:00 ./Image\n\
                        -rw-r--r--  0 root root  456 Jan  1 00:00 ./initramfs.cpio.gz\n\
                        -rw-r--r--  0 root root   99 Jan  1 00:00 ./SHA256SUMS\n";
-        validate_tar_listings(names, verbose).unwrap();
+        validate_tar_listings(
+            names,
+            verbose,
+            &[".", "SHA256SUMS", "Image", "initramfs.cpio.gz"],
+            &["Image", "initramfs.cpio.gz"],
+        )
+        .unwrap();
 
-        assert!(validate_tar_listings("../evil\nImage\ninitramfs.cpio.gz\n", verbose).is_err());
-        assert!(validate_tar_listings("/etc/passwd\nImage\ninitramfs.cpio.gz\n", verbose).is_err());
-        assert!(validate_tar_listings("sub/Image\ninitramfs.cpio.gz\n", verbose).is_err());
+        assert!(
+            validate_tar_listings(
+                "../evil\nImage\ninitramfs.cpio.gz\n",
+                verbose,
+                &[".", "SHA256SUMS", "Image", "initramfs.cpio.gz"],
+                &["Image", "initramfs.cpio.gz"],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tar_listings(
+                "/etc/passwd\nImage\ninitramfs.cpio.gz\n",
+                verbose,
+                &[".", "SHA256SUMS", "Image", "initramfs.cpio.gz"],
+                &["Image", "initramfs.cpio.gz"],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tar_listings(
+                "sub/Image\ninitramfs.cpio.gz\n",
+                verbose,
+                &[".", "SHA256SUMS", "Image", "initramfs.cpio.gz"],
+                &["Image", "initramfs.cpio.gz"],
+            )
+            .is_err()
+        );
 
         let symlink_verbose = "lrwxr-xr-x  0 root root 0 Jan 1 00:00 Image -> /etc/passwd\n";
-        assert!(validate_tar_listings("Image\ninitramfs.cpio.gz\n", symlink_verbose).is_err());
+        assert!(
+            validate_tar_listings(
+                "Image\ninitramfs.cpio.gz\n",
+                symlink_verbose,
+                &[".", "SHA256SUMS", "Image", "initramfs.cpio.gz"],
+                &["Image", "initramfs.cpio.gz"],
+            )
+            .is_err()
+        );
     }
 
     #[test]

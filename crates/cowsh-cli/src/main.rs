@@ -1,6 +1,7 @@
 mod args;
 mod fetch;
 mod pool;
+mod self_manage;
 mod store;
 mod tty;
 
@@ -50,6 +51,24 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         }
         Action::Doctor => {
             doctor()?;
+            Ok(0)
+        }
+        Action::Update {
+            version,
+            force,
+            refresh,
+        } => {
+            let store = Store::open()?;
+            self_manage::update(&store, &version, force, refresh)?;
+            Ok(0)
+        }
+        Action::Uninstall {
+            yes,
+            keep_data,
+            data_only,
+        } => {
+            let store = Store::open()?;
+            self_manage::uninstall(&store, yes, keep_data, data_only)?;
             Ok(0)
         }
         Action::PoolStart {

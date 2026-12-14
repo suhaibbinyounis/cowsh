@@ -37,18 +37,29 @@ cowsh pool start && cowsh -c "id" && cowsh pool stop
 
 ### Update
 
-Stop running pools, re-run the installer, verify with `cowsh doctor`, and refresh outdated snapshots:
+On newer builds, update in place with one command (stopping pools, verifying SHA-256 + `codesign`, swapping the binary, and running `cowsh doctor`):
+
+```bash
+cowsh --update            # or: cowsh update [--version TAG] [--refresh] [-f|--force]
+```
+
+*(On `v0.2.0` release binaries without `--update`, re-run the installer and refresh `default`:)*
 
 ```bash
 cowsh pool stop
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
-cowsh doctor
-cowsh freeze default --force
+cowsh doctor && cowsh freeze default --force
 ```
 
 ### Uninstall / delete
 
-Stop running pools, remove the installed binary, and delete `~/.cowsh` (or `$COWSH_HOME`):
+Remove the binary, stop pools, and delete `~/.cowsh` (or `$COWSH_HOME`):
+
+```bash
+cowsh --uninstall         # or: cowsh uninstall [--yes] [--keep-data | --data-only]
+```
+
+*(Or manually on `v0.2.0` and earlier:)*
 
 ```bash
 cowsh pool stop
