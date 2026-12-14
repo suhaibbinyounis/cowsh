@@ -8,7 +8,8 @@ export const SITE = {
   poolProtocol: "CWPL v4",
   repoUrl: "https://github.com/suhaibbinyounis/cowsh",
   license: "Apache-2.0",
-  defaultOrigin: process.env.COWSH_WIKI_ORIGIN || "https://suhaibbinyounis.github.io/cowsh",
+  author: "Suhaib Bin Younis",
+  defaultOrigin: process.env.COWSH_WIKI_ORIGIN || "https://cowsh.suhaib.in",
 };
 
 export const CATEGORIES = [

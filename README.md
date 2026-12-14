@@ -9,10 +9,10 @@ Boot Linux once, save its machine state, and run each command in a fresh VM rest
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
 [![Latest release](https://img.shields.io/badge/latest%20release-v0.2.0-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)
-[![Wiki](https://img.shields.io/badge/docs-cowsh%20Wiki-1793d1?style=flat-square)](https://suhaibbinyounis.github.io/cowsh/)
+[![Wiki](https://img.shields.io/badge/docs-cowsh.suhaib.in-1793d1?style=flat-square)](https://cowsh.suhaib.in/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
-**Full Documentation Wiki:** [suhaibbinyounis.github.io/cowsh](https://suhaibbinyounis.github.io/cowsh/) (Markdown sources in [`wiki/content/`](wiki/content/index.md), kept synchronized automatically via [`AGENTS.md`](AGENTS.md) and [`.agents/skills/cowsh-wiki-maintainer/SKILL.md`](.agents/skills/cowsh-wiki-maintainer/SKILL.md))
+**Full Documentation Wiki:** [cowsh.suhaib.in](https://cowsh.suhaib.in/) (Markdown sources in [`wiki/content/`](wiki/content/index.md), kept synchronized automatically via [`AGENTS.md`](AGENTS.md) and [`.agents/skills/cowsh-wiki-maintainer/SKILL.md`](.agents/skills/cowsh-wiki-maintainer/SKILL.md))
 
 </div>
 
@@ -189,7 +189,7 @@ At a high level, `cowsh freeze` boots ARM64 Linux to a clean pause point and sav
 
 The optional pool keeps a coordinator and pre-warmed worker processes alive between commands. Each worker prepares one VM ahead of time (including its unlinked per-worker disk clone if `base.ext4` exists), handles one command, exits, and is replaced.
 
-See the [cowsh Wiki](https://suhaibbinyounis.github.io/cowsh/) (`wiki/`) for complete multi-page guides across all subsystems, [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, register state, timer restoration, entropy injection, and snapshot schema, [docs/resource-lifecycle.md](docs/resource-lifecycle.md) for the ownership audit and fresh-dispatch invariant, and [docs/pool-protocol.md](docs/pool-protocol.md) for the pool socket protocol (`CWPL` v4).
+See the [cowsh Wiki](https://cowsh.suhaib.in/) (`wiki/`) for complete multi-page guides across all subsystems, [DESIGN.md](DESIGN.md) for the detailed execution sequence, IPA memory map, register state, timer restoration, entropy injection, and snapshot schema, [docs/resource-lifecycle.md](docs/resource-lifecycle.md) for the ownership audit and fresh-dispatch invariant, and [docs/pool-protocol.md](docs/pool-protocol.md) for the pool socket protocol (`CWPL` v4).
 
 ## Roadmap
 

@@ -57,12 +57,9 @@ npm --prefix wiki run serve   # http://127.0.0.1:4173/
 
 `.github/workflows/pages.yml` builds and publishes `wiki/dist/` automatically on pushes to `main`.
 
-### Using custom domain `cowsh.suhaib.in`
+### Custom domain deployment (`https://cowsh.suhaib.in`)
 
-Because every generated link and asset uses relative paths, the exact same `wiki/dist/` build works under `suhaibbinyounis.github.io/cowsh/` or a custom domain:
-
-* **GitHub Pages Custom Domain:** Point a `CNAME` record in Cloudflare (`cowsh.suhaib.in` -> `suhaibbinyounis.github.io`), place `cowsh.suhaib.in` in `wiki/public/CNAME` (copied to `wiki/dist/CNAME`), and enable HTTPS in GitHub Repo Settings -> Pages.
-* **Cloudflare Pages / Firebase Hosting:** Once authenticated (`npx wrangler login` or `firebase login --reauth`), deploy `wiki/dist` directly.
+This documentation is published canonically at [`https://cowsh.suhaib.in/`](https://cowsh.suhaib.in/) using relative internal links, [wiki/public/CNAME](https://github.com/suhaibbinyounis/cowsh/blob/main/wiki/public/CNAME), generated `sitemap.xml` + `robots.txt`, and `.github/workflows/pages.yml`. Because all generated paths are relative, the same `wiki/dist/` bundle also works cleanly if deployed to Cloudflare Pages (`npx wrangler pages deploy wiki/dist`) or Firebase Hosting (`firebase deploy --only hosting`).
 
 ## Documentation sync automation
 

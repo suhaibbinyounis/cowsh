@@ -454,15 +454,84 @@ function renderRelatedLinks(meta, rootPrefix) {
   </section>`;
 }
 
-function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix }) {
+function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImageUrl, lastmod }) {
+  const authorObj = { "@type": "Person", name: SITE.author, url: "https://github.com/suhaibbinyounis" };
+  const graph = [];
+  if (pageMeta.slug === "index") {
+    graph.push(
+      {
+        "@type": "WebSite",
+        "@id": `${origin}/#website`,
+        name: SITE.name,
+        url: `${origin}/`,
+        description: subtitle,
+        publisher: authorObj,
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": `${origin}/#software`,
+        name: "cowsh",
+        applicationCategory: "DeveloperApplication",
+        operatingSystem: "macOS 15.0+ (Apple Silicon)",
+        softwareVersion: SITE.version,
+        description: subtitle,
+        url: `${origin}/`,
+        codeRepository: SITE.repoUrl,
+        license: "https://www.apache.org/licenses/LICENSE-2.0",
+        image: ogImageUrl,
+        author: authorObj,
+      }
+    );
+  } else {
+    graph.push(
+      {
+        "@type": "TechArticle",
+        headline: title,
+        description: subtitle,
+        url: canonicalUrl,
+        dateModified: lastmod,
+        author: authorObj,
+        publisher: authorObj,
+        isPartOf: { "@id": `${origin}/#website` },
+        image: ogImageUrl,
+        inLanguage: "en",
+      },
+      {
+        "@type": "BreadcrumbList",
+        itemListElement: [
+          { "@type": "ListItem", position: 1, name: SITE.name, item: `${origin}/` },
+          { "@type": "ListItem", position: 2, name: title, item: canonicalUrl },
+        ],
+      }
+    );
+  }
+  const safeJson = JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replaceAll(
+    "<",
+    "\\u003c"
+  );
+  return `<script type="application/ld+json">${safeJson}</script>`;
+}
+
+function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix, lastmod }) {
   const { meta, title, subtitle, headings, htmlBody } = compiled;
+  const origin = SITE.defaultOrigin.replace(/\/$/, "");
   const fullTitle =
     pageMeta.slug === "index"
-      ? `${SITE.name} — ArchWiki-style Documentation for cowsh v${SITE.version}`
-      : `${title} — ${SITE.name}`;
-  const canonicalUrl = `${SITE.defaultOrigin.replace(/\/$/, "")}/${
-    pageMeta.slug === "index" ? "" : `${pageMeta.slug}/`
-  }`;
+      ? `${SITE.shortName} — Snapshot-Restored CoW Linux MicroVMs for Apple Silicon`
+      : `${title} — ${SITE.shortName} Docs`;
+  const canonicalUrl = `${origin}/${pageMeta.slug === "index" ? "" : `${pageMeta.slug}/`}`;
+  const ogImageUrl = `${origin}/assets/og-image.png`;
+  const ogType = pageMeta.slug === "index" ? "website" : "article";
+  const keywordsStr = Array.isArray(meta.keywords) ? meta.keywords.join(", ") : "";
+  const jsonLdTag = renderJsonLd({
+    pageMeta,
+    title,
+    subtitle,
+    canonicalUrl,
+    origin,
+    ogImageUrl,
+    lastmod,
+  });
   const tocHtml = renderTocList(headings);
   const metaBarHtml = pageMeta.slug === "index" ? "" : renderMetaBar(meta);
   const relatedHtml = pageMeta.slug === "index" ? "" : renderRelatedLinks(meta, rootPrefix);
@@ -503,8 +572,32 @@ function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix }) 
   <meta name="color-scheme" content="light dark">
   <title>${escapeHtml(fullTitle)}</title>
   <meta name="description" content="${escapeHtml(subtitle)}">
+  ${keywordsStr ? `<meta name="keywords" content="${escapeHtml(keywordsStr)}">` : ""}
+  <meta name="author" content="${escapeHtml(SITE.author)}">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
+  <meta name="theme-color" content="#1793d1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0f17" media="(prefers-color-scheme: dark)">
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
+  <link rel="sitemap" type="application/xml" title="Sitemap" href="${escapeHtml(origin)}/sitemap.xml">
   <link rel="icon" type="image/svg+xml" href="${rootPrefix}assets/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="${rootPrefix}assets/apple-touch-icon.png">
+  <link rel="manifest" href="${rootPrefix}assets/site.webmanifest">
+  <meta property="og:type" content="${ogType}">
+  <meta property="og:site_name" content="${escapeHtml(SITE.name)}">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="${escapeHtml(fullTitle)}">
+  <meta property="og:description" content="${escapeHtml(subtitle)}">
+  <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
+  <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="cowsh — Snapshot-Restored Copy-on-Write Linux MicroVMs for Apple Silicon">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="${escapeHtml(fullTitle)}">
+  <meta name="twitter:description" content="${escapeHtml(subtitle)}">
+  <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">
+  <meta name="twitter:image:alt" content="cowsh — Snapshot-Restored Copy-on-Write Linux MicroVMs for Apple Silicon">
+  ${jsonLdTag}
   <script>
     (function () {
       try {
@@ -646,6 +739,7 @@ function renderNotFoundHtml() {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
   <title>Page Not Found — ${escapeHtml(SITE.name)}</title>
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./assets/style.css">
@@ -729,15 +823,73 @@ function verifyDist(emittedHtmlFiles) {
         `Broken internal reference in ${path.relative(DIST_DIR, fromFile)}: ${target} -> missing ${finalFile}`
       );
     }
-    if (fragment) {
-      const targetIds = idsByFile.get(finalFile);
-      if (targetIds && !targetIds.has(fragment)) {
-        throw new Error(
-          `Broken anchor in ${path.relative(DIST_DIR, fromFile)}: ${target} (#${fragment} not found in ${path.relative(DIST_DIR, finalFile)})`
-        );
+      if (fragment) {
+        const targetIds = idsByFile.get(finalFile);
+        if (targetIds && !targetIds.has(fragment)) {
+          throw new Error(
+            `Broken anchor in ${path.relative(DIST_DIR, fromFile)}: ${target} (#${fragment} not found in ${path.relative(DIST_DIR, finalFile)})`
+          );
+        }
       }
+  }
+
+  for (const requiredFile of [
+    "CNAME",
+    "robots.txt",
+    "sitemap.xml",
+    "assets/og-image.png",
+    "assets/apple-touch-icon.png",
+    "assets/site.webmanifest",
+  ]) {
+    if (!fs.existsSync(path.join(DIST_DIR, requiredFile))) {
+      throw new Error(`Missing required SEO/hosting artifact: ${requiredFile}`);
     }
   }
+
+  const origin = SITE.defaultOrigin.replace(/\/$/, "");
+  for (const filePath of emittedHtmlFiles) {
+    const rel = path.relative(DIST_DIR, filePath);
+    if (rel === "404.html") continue;
+    const html = fs.readFileSync(filePath, "utf8");
+    if (!html.includes(`<link rel="canonical" href="${origin}/`)) {
+      throw new Error(`${rel}: canonical link missing expected origin ${origin}`);
+    }
+    if (!html.includes(`property="og:image" content="${origin}/assets/og-image.png"`)) {
+      throw new Error(`${rel}: missing og:image with origin ${origin}`);
+    }
+    const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    if (!ldMatch) {
+      throw new Error(`${rel}: missing JSON-LD structured data`);
+    }
+    JSON.parse(ldMatch[1]);
+  }
+}
+
+function writeSeoFiles(sitemapEntries) {
+  const origin = SITE.defaultOrigin.replace(/\/$/, "");
+  const urlNodes = sitemapEntries
+    .map(
+      ({ loc, lastmod, priority }) => `  <url>
+    <loc>${escapeHtml(loc)}</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>${priority}</priority>
+  </url>`
+    )
+    .join("\n");
+  const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urlNodes}
+</urlset>
+`;
+  fs.writeFileSync(path.join(DIST_DIR, "sitemap.xml"), sitemapXml);
+
+  const robotsTxt = `User-agent: *
+Allow: /
+
+Sitemap: ${origin}/sitemap.xml
+`;
+  fs.writeFileSync(path.join(DIST_DIR, "robots.txt"), robotsTxt);
 }
 
 function build() {
@@ -746,13 +898,17 @@ function build() {
   fs.writeFileSync(path.join(DIST_DIR, ".nojekyll"), "");
   copyAssets();
 
+  const origin = SITE.defaultOrigin.replace(/\/$/, "");
   const searchIndex = [];
   const emittedHtmlFiles = [];
+  const sitemapEntries = [];
 
   for (let i = 0; i < ALL_PAGES.length; i++) {
     const pageMeta = ALL_PAGES[i];
     const isHome = pageMeta.slug === "index";
     const rootPrefix = isHome ? "./" : "../";
+    const mdStat = fs.statSync(path.join(CONTENT_DIR, `${pageMeta.slug}.md`));
+    const lastmod = mdStat.mtime.toISOString().slice(0, 10);
     const compiled = compileMarkdownPage(pageMeta, rootPrefix);
     const prevPage = i > 0 ? ALL_PAGES[i - 1] : null;
     const nextPage = i + 1 < ALL_PAGES.length ? ALL_PAGES[i + 1] : null;
@@ -763,6 +919,7 @@ function build() {
       prevPage,
       nextPage,
       rootPrefix,
+      lastmod,
     });
 
     const outDir = isHome ? DIST_DIR : path.join(DIST_DIR, pageMeta.slug);
@@ -771,7 +928,20 @@ function build() {
     fs.writeFileSync(outFile, html);
     emittedHtmlFiles.push(outFile);
     searchIndex.push(...compiled.searchEntries);
+    sitemapEntries.push({
+      loc: `${origin}/${isHome ? "" : `${pageMeta.slug}/`}`,
+      lastmod,
+      priority: isHome
+        ? "1.0"
+        : pageMeta.categoryId === "getting-started"
+          ? "0.9"
+          : pageMeta.categoryId === "development"
+            ? "0.7"
+            : "0.8",
+    });
   }
+
+  writeSeoFiles(sitemapEntries);
 
   const notFoundPath = path.join(DIST_DIR, "404.html");
   fs.writeFileSync(notFoundPath, renderNotFoundHtml());
@@ -784,7 +954,7 @@ function build() {
 
   verifyDist(emittedHtmlFiles);
   console.log(
-    `Built ${ALL_PAGES.length} wiki pages (${searchIndex.length} search entries) into ${DIST_DIR}`
+    `Built ${ALL_PAGES.length} wiki pages (${searchIndex.length} search entries, sitemap + robots + CNAME) into ${DIST_DIR}`
   );
 }
 

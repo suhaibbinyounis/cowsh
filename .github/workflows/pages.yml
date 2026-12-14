@@ -45,7 +45,7 @@ jobs:
         run: npm --prefix wiki ci
       - name: Build and verify links/a11y
         env:
-          COWSH_WIKI_ORIGIN: https://suhaibbinyounis.github.io/cowsh
+          COWSH_WIKI_ORIGIN: https://cowsh.suhaib.in
         run: npm --prefix wiki run build
       - name: Configure GitHub Pages
         if: github.event_name != 'pull_request'
