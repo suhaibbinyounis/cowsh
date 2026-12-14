@@ -455,7 +455,13 @@ function renderRelatedLinks(meta, rootPrefix) {
 }
 
 function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImageUrl, lastmod }) {
-  const authorObj = { "@type": "Person", name: SITE.author, url: "https://github.com/suhaibbinyounis" };
+  const authorObj = {
+    "@id": SITE.authorId,
+    "@type": "Person",
+    name: SITE.author,
+    url: SITE.authorUrl,
+    sameAs: SITE.authorSameAs,
+  };
   const graph = [];
   if (pageMeta.slug === "index") {
     graph.push(
@@ -695,7 +701,7 @@ ${ANALYTICS_HEAD_HTML}
   <footer class="site-footer">
     <div class="footer-inner">
       <p><strong>cowsh Wiki</strong> · Version <code>${escapeHtml(SITE.version)}</code> (${escapeHtml(SITE.snapshotFormat)}, ${escapeHtml(SITE.poolProtocol)}, Linux <code>${escapeHtml(SITE.kernelVersion)}</code>)</p>
-      <p>Licensed under <a href="${escapeHtml(SITE.repoUrl)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${escapeHtml(SITE.license)}</a> · <a href="${pageUrl("contributing", rootPrefix)}#documentation-sync-automation">Auto-synced via repository skill</a> · Press <kbd>/</kbd> to search</p>
+      <p>Created by <a href="${escapeHtml(SITE.authorUrl)}">${escapeHtml(SITE.author)}</a> · Licensed under <a href="${escapeHtml(SITE.repoUrl)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${escapeHtml(SITE.license)}</a> · <a href="${pageUrl("contributing", rootPrefix)}#documentation-sync-automation">Auto-synced via repository skill</a> · Press <kbd>/</kbd> to search</p>
     </div>
   </footer>
 

@@ -14,6 +14,8 @@ Boot Linux once, save its machine state, and run each command in a fresh VM rest
 
 **Full Documentation Wiki:** [cowsh.suhaib.in](https://cowsh.suhaib.in/) (Markdown sources in [`wiki/content/`](wiki/content/index.md), kept synchronized automatically via [`AGENTS.md`](AGENTS.md) and [`.agents/skills/cowsh-wiki-maintainer/SKILL.md`](.agents/skills/cowsh-wiki-maintainer/SKILL.md))
 
+Created by [Suhaib Bin Younis](https://suhaibbinyounis.com/) · [Personal notes](https://suhaib.in/) · [GitHub](https://github.com/suhaibbinyounis)
+
 </div>
 
 ---

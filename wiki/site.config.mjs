@@ -9,6 +9,12 @@ export const SITE = {
   repoUrl: "https://github.com/suhaibbinyounis/cowsh",
   license: "Apache-2.0",
   author: "Suhaib Bin Younis",
+  authorId: "https://suhaibbinyounis.com/#person",
+  authorUrl: "https://suhaibbinyounis.com/",
+  authorSameAs: [
+    "https://github.com/suhaibbinyounis",
+    "https://suhaib.in/#person",
+  ],
   defaultOrigin: process.env.COWSH_WIKI_ORIGIN || "https://cowsh.suhaib.in",
 };
 
