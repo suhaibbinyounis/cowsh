@@ -460,15 +460,13 @@ impl VirtioVsock {
                 self.guest_fwd_cnt = hdr.fwd_cnt;
                 if self.conn_state == ConnState::Connected && !payload.is_empty() {
                     self.host_fwd_cnt = self.host_fwd_cnt.wrapping_add(payload.len() as u32);
-                    self.inbound_decoder.try_push(payload)?;
-                    while let Some((kind, frame)) = self.inbound_decoder.next_frame()? {
-                        match kind {
-                            VS_FRAME_STDOUT => {
-                                self.stdout.write_all(&frame)?;
-                            }
-                            VS_FRAME_STDERR => {
-                                self.stderr.write_all(&frame)?;
-                            }
+                    let stdout = &mut self.stdout;
+                    let stderr = &mut self.stderr;
+                    let exit_code = &mut self.exit_code;
+                    self.inbound_decoder
+                        .feed(payload, |kind, frame| match kind {
+                            VS_FRAME_STDOUT => stdout.write_all(&frame),
+                            VS_FRAME_STDERR => stderr.write_all(&frame),
                             VS_FRAME_EXIT => {
                                 if frame.len() < 4 {
                                     return Err(io::Error::new(
@@ -477,12 +475,13 @@ impl VirtioVsock {
                                     ));
                                 }
                                 let code = i32::from_le_bytes(frame[0..4].try_into().unwrap());
-                                self.exit_code = Some(code);
-                                self.flush_outputs();
+                                *exit_code = Some(code);
+                                let _ = stdout.flush();
+                                let _ = stderr.flush();
+                                Ok(())
                             }
-                            _ => {}
-                        }
-                    }
+                            _ => Ok(()),
+                        })?;
                     if self.host_fwd_cnt.wrapping_sub(self.last_advertised_fwd_cnt)
                         >= CREDIT_UPDATE_THRESHOLD
                     {
@@ -642,7 +641,9 @@ impl MmioDevice for VirtioVsock {
 mod tests {
     use super::*;
     use crate::layout::RAM_BASE;
-    use crate::protocol::{VS_FRAME_WAKE, WakeMode, WakePacket};
+    use crate::protocol::{
+        VS_FRAME_HDR_SIZE, VS_FRAME_MAX_PAYLOAD, VS_FRAME_WAKE, WakeMode, WakePacket,
+    };
     use std::sync::{Arc, Mutex};
 
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -906,5 +907,67 @@ mod tests {
         }
         assert!(hit_limit, "expected MAX_PENDING_CTRL cap to trigger");
         assert!(vsock.pending_ctrl.len() <= MAX_PENDING_CTRL);
+    }
+
+    #[test]
+    fn vsock_handles_max_frame_completing_before_coalesced_next_frame() {
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut vsock = VirtioVsock::new(
+            Box::new(SharedBuf(Arc::clone(&out_buf))),
+            Box::new(SharedBuf(Arc::clone(&err_buf))),
+        );
+        vsock.start_session(50_000, 1024);
+        vsock
+            .handle_guest_packet(
+                VsockHdr {
+                    src_cid: VIRTIO_VSOCK_GUEST_CID,
+                    dst_cid: VIRTIO_VSOCK_HOST_CID,
+                    src_port: 1024,
+                    dst_port: 50_000,
+                    len: 0,
+                    type_: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_RESPONSE,
+                    flags: 0,
+                    buf_alloc: 65536,
+                    fwd_cnt: 0,
+                },
+                &[],
+            )
+            .unwrap();
+
+        let big_payload = vec![0x42u8; VS_FRAME_MAX_PAYLOAD];
+        let mut stream = encode_vsock_frame(VS_FRAME_STDOUT, &big_payload);
+        stream.extend_from_slice(&encode_vsock_frame(VS_FRAME_STDERR, b"after-max\n"));
+        stream.extend_from_slice(&encode_vsock_frame(VS_FRAME_EXIT, &5i32.to_le_bytes()));
+
+        // Send all but the last 3 bytes of the 4 MiB frame across 64 KiB RW chunks, then send a single
+        // RW packet containing those final 3 bytes plus the coalesced STDERR and EXIT frames.
+        let tail_split = VS_FRAME_HDR_SIZE + VS_FRAME_MAX_PAYLOAD - 3;
+        for chunk in stream[..tail_split]
+            .chunks(64 * 1024)
+            .chain(std::iter::once(&stream[tail_split..]))
+        {
+            vsock
+                .handle_guest_packet(
+                    VsockHdr {
+                        src_cid: VIRTIO_VSOCK_GUEST_CID,
+                        dst_cid: VIRTIO_VSOCK_HOST_CID,
+                        src_port: 1024,
+                        dst_port: 50_000,
+                        len: chunk.len() as u32,
+                        type_: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: VIRTIO_VSOCK_OP_RW,
+                        flags: 0,
+                        buf_alloc: 65536,
+                        fwd_cnt: 0,
+                    },
+                    chunk,
+                )
+                .unwrap();
+        }
+        assert_eq!(out_buf.lock().unwrap().len(), VS_FRAME_MAX_PAYLOAD);
+        assert_eq!(&*err_buf.lock().unwrap(), b"after-max\n");
+        assert_eq!(vsock.exit_code(), Some(5));
     }
 }
