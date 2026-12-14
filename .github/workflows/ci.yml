@@ -22,9 +22,10 @@ jobs:
           (cd guest/cowsh-init && cargo fmt --check)
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build guest init
+      - name: Clippy and build guest init
         run: |
           cd guest/cowsh-init
+          cargo clippy --target aarch64-unknown-linux-musl --all-targets -- -D warnings
           cargo build --release --target aarch64-unknown-linux-musl
       - name: Unit tests (serialization, FDT, protocol, snapshot, CLI, pool)
         run: cargo test --workspace --lib --bins

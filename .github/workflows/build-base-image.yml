@@ -46,3 +46,10 @@ jobs:
         with:
           name: cowsh-base-arm64
           path: dist/cowsh-base-arm64.tar.gz*
+      - name: Publish base image release on tag
+        if: startsWith(github.ref, 'refs/tags/base-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/cowsh-base-arm64.tar.gz
+            dist/cowsh-base-arm64.tar.gz.sha256
