@@ -338,6 +338,9 @@ function compileMarkdownPage(pageMeta, rootPrefix) {
   let htmlBody = parser.parse(body);
 
   // Replace custom diagram and portal block tokens
+  htmlBody = htmlBody.replace(/<p>\{\{stats-hero\}\}<\/p>/g, () =>
+    renderDiagram("stats-hero")
+  );
   htmlBody = htmlBody.replace(/<p>\{\{diagram:([a-z0-9-]+)\}\}<\/p>/g, (_, name) =>
     renderDiagram(name)
   );
@@ -418,39 +421,37 @@ function renderTocList(headings) {
     .join("")}</ol>`;
 }
 
-function renderInfobox(meta, rootPrefix) {
-  const rows = [];
-  if (meta.applies_to) rows.push(["Applies to", meta.applies_to]);
-  if (meta.platform) rows.push(["Platform", meta.platform]);
-  if (meta.crates) rows.push(["Source crates", meta.crates]);
-  if (meta.protocol) rows.push(["Protocol / Format", meta.protocol]);
-  if (rows.length === 0 && !meta.related) return "";
+function renderMetaBar(meta) {
+  const pills = [];
+  if (meta.applies_to) pills.push(["Applies to", meta.applies_to]);
+  if (meta.platform) pills.push(["Target", meta.platform]);
+  if (meta.protocol) pills.push(["Protocols", meta.protocol]);
+  if (meta.crates) pills.push(["Source", meta.crates]);
+  if (pills.length === 0) return "";
 
-  const rowHtml = rows
+  const items = pills
     .map(
       ([k, v]) =>
-        `<div class="infobox-row"><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`
+        `<div class="meta-item"><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`
     )
     .join("");
-  const related = Array.isArray(meta.related)
-    ? `<div class="infobox-related">
-        <p class="infobox-sub">Related articles</p>
-        <ul>${meta.related
-          .map((item) => {
-            const [slug, label] = item.split("|").map((s) => s.trim());
-            const page = ALL_PAGES.find((p) => p.slug === slug);
-            const text = label || page?.navLabel || slug;
-            return `<li><a href="${pageUrl(slug, rootPrefix)}">${escapeHtml(text)}</a></li>`;
-          })
-          .join("")}</ul>
-      </div>`
-    : "";
+  return `<dl class="meta-strip" aria-label="Technical scope">${items}</dl>`;
+}
 
-  return `<aside class="infobox" aria-label="Article summary metadata">
-    <p class="infobox-title">${escapeHtml(meta.infobox_title || "Article Summary")}</p>
-    <dl class="infobox-dl">${rowHtml}</dl>
-    ${related}
-  </aside>`;
+function renderRelatedLinks(meta, rootPrefix) {
+  if (!Array.isArray(meta.related) || meta.related.length === 0) return "";
+  const items = meta.related
+    .map((item) => {
+      const [slug, label] = item.split("|").map((s) => s.trim());
+      const page = ALL_PAGES.find((p) => p.slug === slug);
+      const text = label || page?.navLabel || slug;
+      return `<li><a href="${pageUrl(slug, rootPrefix)}">${escapeHtml(text)}</a></li>`;
+    })
+    .join("");
+  return `<section class="related-bar" aria-label="Related guides">
+    <p class="related-title">Related Guides</p>
+    <ul>${items}</ul>
+  </section>`;
 }
 
 function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix }) {
@@ -463,7 +464,8 @@ function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix }) 
     pageMeta.slug === "index" ? "" : `${pageMeta.slug}/`
   }`;
   const tocHtml = renderTocList(headings);
-  const infoboxHtml = renderInfobox(meta, rootPrefix);
+  const metaBarHtml = pageMeta.slug === "index" ? "" : renderMetaBar(meta);
+  const relatedHtml = pageMeta.slug === "index" ? "" : renderRelatedLinks(meta, rootPrefix);
   const sourceDocUrl = `${SITE.repoUrl}/blob/main/wiki/content/${pageMeta.slug}.md`;
 
   const inlineTocHtml = tocHtml
@@ -560,30 +562,26 @@ ${ANALYTICS_HEAD_HTML}
 
     <main id="main-content" class="main-col" tabindex="-1">
       <article class="wiki-article">
-        <div class="article-topbar">
-          <nav class="breadcrumbs" aria-label="Breadcrumb">
-            <ol>
-              <li><a href="${pageUrl("index", rootPrefix)}">cowsh Wiki</a></li>
-              <li><span>${escapeHtml(pageMeta.categoryLabel)}</span></li>
-              <li aria-current="page"><span>${escapeHtml(pageMeta.navLabel)}</span></li>
-            </ol>
-          </nav>
-          <a class="source-link" href="${escapeHtml(sourceDocUrl)}" target="_blank" rel="noopener noreferrer">View Markdown source</a>
-        </div>
-
         <div class="article-header">
+          <p class="article-kicker">${escapeHtml(pageMeta.categoryLabel)}</p>
           <h1 id="top">${escapeHtml(title)}</h1>
           <p class="article-lead">${escapeHtml(subtitle)}</p>
+          ${metaBarHtml}
         </div>
 
         ${inlineTocHtml}
 
         <div class="article-body">
-          ${infoboxHtml}
           ${htmlBody}
         </div>
 
+        ${relatedHtml}
+
         ${pagerHtml}
+
+        <div class="article-meta-foot">
+          <a href="${escapeHtml(sourceDocUrl)}" target="_blank" rel="noopener noreferrer">Edit this page on GitHub</a>
+        </div>
       </article>
     </main>
 

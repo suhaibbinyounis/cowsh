@@ -1,86 +1,61 @@
 ---
 title: Pre-Warmed Worker Pool
-subtitle: CWPL v4 coordinator architecture, one-shot disposable VM invariant, SCM_RIGHTS handoff, --batch mode, live reload, and crash recovery
-infobox_title: Worker Pool Architecture
+subtitle: CWPL v4 coordinator architecture, one-shot disposable VM isolation, --batch execution, crash recovery, and memory economics
 applies_to: cowsh v0.2.0
-platform: macOS 15.0+ · Unix domain socket (AF_UNIX)
-crates: crates/cowsh-cli/src/pool.rs · crates/cowsh-vmm/src/lib.rs
-protocol: CWPL v4 · SCM_RIGHTS (4..=6 FDs)
-keywords: [pool, coordinator, worker, CWPL, SCM_RIGHTS, batch, reload, replenishment, stagnation, recovery, isolation]
+platform: macOS 15.0+ · Unix Domain Socket (AF_UNIX)
+crates: crates/cowsh-cli/src/pool.rs · docs/pool-protocol.md
+protocol: CWPL v4 · SCM_RIGHTS
+keywords: [pool, coordinator, worker, CWPL, SCM_RIGHTS, batch, reload, recovery, isolation, economics]
 related:
-  - virtio-and-protocols | VirtIO & Protocols
-  - benchmarks-and-ci | Benchmarks & CI
+  - virtio-and-protocols | VirtIO Devices & Protocols
+  - benchmarks-and-ci | Benchmarks & CI Boundaries
   - cli-reference | CLI & Environment Reference
 ---
 
-Fresh `cowsh` invocations pay host process launch (~6 ms) plus per-invocation Hypervisor object creation and `hv_gic_set_state` (~2.8 ms on M4). `cowsh pool` eliminates both from the critical path by keeping a coordinator process and a standby roster of **`__pool-worker`** processes already mapped (`MAP_PRIVATE`), APFS-cloned (`base.ext4`), and GIC/vCPU-restored ahead of demand.
+Fresh `cowsh` runs spend ~6 ms in host process launch plus ~2.8 ms restoring Hypervisor/GICv3 state on Apple M4. `cowsh pool` removes both from the critical path by keeping standby single-use workers already initialized with `MAP_PRIVATE` RAM, GICv3 state, and unlinked APFS disk clones before requests arrive.
 
 {{diagram:pool}}
 
-## The one-shot freshness invariant
+## One-shot freshness guarantee
 
-As documented in `docs/resource-lifecycle.md`:
+As audited in [`docs/resource-lifecycle.md`](https://github.com/suhaibbinyounis/cowsh/blob/main/docs/resource-lifecycle.md):
 
-> **A pool worker is strictly single-use (`one-shot`).** Pooling saves setup latency *before* a command arrives; it **never** executes two commands inside the same guest kernel or VM instance.
+> **Every pool worker runs at most one command.** Pooling eliminates VM setup latency before dispatch; it never reuses a booted guest kernel or memory space across requests.
 
-Every `OP_EXEC` dispatch hands execution to one waiting worker VM whose memory mapping (`MAP_PRIVATE`) and unlinked APFS disk clone (`fclonefileat(2)`) are completely untouched by prior workloads. Immediately after delivering `RESP_EXIT`, the worker destroys its `Machine` and exits, while the coordinator spawns a fresh replacement worker in the background.
+After a worker executes one command and returns `RESP_EXIT`, it tears down its Hypervisor VM and exits immediately while the coordinator spawns a clean replacement worker in the background.
 
-## Coordinator lifecycle and concurrency control
-
-* **Worker states:** Each managed child process moves cleanly through `Warming` -> `Ready` -> `Busy` -> reaped exit.
-* **Nonblocking handshakes (`poll(2)`):** The coordinator accepts up to `MAX_PENDING_CLIENTS = 128` simultaneous client connections using `MSG_DONTWAIT`. Incomplete or stalled client socket handshakes time out after `CLIENT_HANDSHAKE_TIMEOUT = 250 ms` (`client_timeouts` telemetry counter) so one slow client cannot head-of-line block unrelated clients or worker replenishment.
-* **Descriptor ownership (`SCM_RIGHTS`):** Clients attach guest `stdin`, `stdout`, `stderr`, a client-liveness pipe read end (`fds[3]`), plus optional `signal_fd` (`fds[4]`) and `resize_fd` (`fds[5]`). Every received FD is immediately wrapped in `OwnedFd` with `FD_CLOEXEC`.
-* **No duplicate execution on busy drops:** Before starting execution, the coordinator writes `RESP_DISPATCHED` (`6`). Once sent, client tools know the guest is live and **never** silently fall back and re-execute the command on transport errors.
-* **Empty ready queue (`RESP_BUSY`):** If all workers are currently warming or busy, the coordinator returns `RESP_BUSY` immediately so `cowsh` transparently falls back to daemonless direct thaw (~7.6 ms on M4) unless `--no-fallback` is passed.
-
-## Operating the pool
-
-### Starting, inspecting, and stopping
+## Managing the pool
 
 ```bash
-# Start default pool (4 workers for `default` snapshot)
+# Start 4 pre-warmed workers for `default` (supports disks too)
 cowsh pool start
 
-# Start a custom pool for a snapshot with attached base.ext4
-cowsh pool start myrootfs --size 8
+# Start 8 workers for a custom snapshot and inspect status JSON
+cowsh pool start workspace --size 8
+cowsh pool status workspace --json
 
-# Live machine-readable status (ready/warming/busy PIDs, replenishment stats, proc_pid_rusage bytes)
-cowsh pool status --json
+# Execute directly over one persistent client socket (still 1 fresh VM per line!)
+printf 'uname -r\nid\ncat /proc/sys/kernel/random/uuid\n' | cowsh pool exec --batch
 
-# Graceful stop (cancels active commands, waits, stops standby workers, removes sock/PID)
+# Cleanly stop coordinator and standby workers
 cowsh pool stop
 ```
 
-Wait bounds: `--size` accepts `1..=64` (default `4` or `COWSH_POOL_SIZE`).
+## Reliability and failure recovery
 
-### Persistent `--batch` execution
+* **Nonblocking handshakes (`poll(2)`):** Up to `MAX_PENDING_CLIENTS = 128` client sockets are read nonblockingly (`MSG_DONTWAIT`) and expired after `250 ms` so one stalled client cannot block other requests or worker replenishment.
+* **Empty queue (`RESP_BUSY`):** If bursts exhaust ready workers, `cowsh` receives `RESP_BUSY` immediately and falls back to daemonless direct CoW thaw (~7.6 ms) unless `--no-fallback` is set.
+* **No silent retry after dispatch:** Once a worker accepts execution, the coordinator writes `RESP_DISPATCHED` (`6`). Subsequent transport failures surface as errors so guest side effects never execute twice.
+* **Live snapshot updates (`freeze --force`):** Standby workers snapshot `manifest.json` metadata when warming. Re-freezing triggers `OP_RELOAD` cleanly (and stale workers return `RESP_STALE`), while any in-flight busy worker finishes safely on its already-mapped snapshot.
+* **Crash & disconnect handling:**
+  * Killing an idle standby worker causes immediate `POLLIN`/EOF reap and replenishment.
+  * Disconnecting a client closes its `fds[3]` liveness pipe, cancelling the running vCPU cleanly.
+  * Killing the coordinator (`SIGKILL`) closes worker sockets so standby/busy workers exit with zero orphan processes; the next `cowsh pool start` cleans stale socket files safely under `flock`.
+  * `cowsh pool stop` escalates cleanly through cancel grace (`250 ms`), `SIGTERM` (`250 ms`), and `SIGKILL` + `wait`.
 
-When invoking hundreds of sequential isolated microVMs from scripts or agent orchestrators, host CLI binary startup adds ~2.7 ms per invocation (`4.1 ms` pooled CLI vs `1.4 ms` pooled direct socket on M4). Pass `--batch` to read newline-delimited commands over a single `PoolClient` session while still dispatching **one isolated disposable VM per line**:
+## Pool memory & throughput trade-offs
 
-```bash
-printf 'uname -r\nwhoami\ncat /proc/sys/kernel/random/uuid\n' | cowsh pool exec --batch
-```
+Measured on Apple M4 in the `benchmarks/resource-baseline-2026-12-13.md` baseline study (Linux `7.3.8-0-virt`, `0.1.2-dev` — note `v0.2.0` reduced absolute latencies further):
 
-### Updating snapshots live (`freeze --force`)
-
-When you run `cowsh freeze <name> --force` while a pool is running for `<name>`:
-1. Standby workers capture `(mtime, len)` of `manifest.json` when warming.
-2. `OP_EXEC` detects any snapshot modification and returns `RESP_STALE` (or `cowsh freeze --force` triggers `OP_RELOAD` automatically).
-3. Stale standby workers are torn down and replaced cleanly, while any in-flight `Busy` worker completes normally on its already-mapped snapshot before exiting.
-
-## Failure handling & recovery guarantees
-
-The `pool_e2e` and `scripts/pool-stress.py` suites verify recovery across abrupt failures:
-
-* **Idle worker killed (`SIGKILL`):** Coordinator detects `POLLIN`/EOF on the standby channel, reaps the dead child, and immediately spawns a replacement worker to maintain `target_size`.
-* **Busy worker killed mid-run:** Client receives a clean error (`RESP_ERROR`) without hanging, duplicate execution, or corrupting pool state.
-* **Client disconnects mid-command:** Kernel closes the client write end of `fds[3]` (the client-liveness pipe); the worker's watcher thread detects EOF, requests immediate vCPU cancellation (`hv_vcpus_exit`), unmounts/flushes cleanly, and exits.
-* **Coordinator killed (`SIGKILL`):** Kernel closes worker control sockets at descriptor `3`. Warming and ready workers detect EOF and exit without leaving orphans; active busy workers cancel cleanly. On the next `cowsh pool start`, flock-guarded stale socket cleanup recovers cleanly.
-* **Shutdown (`pool stop` / `Coordinator::Drop`):** Escalates cleanly through cancellation grace (`250 ms`), `SIGTERM` (`250 ms`), and `SIGKILL` + `waitpid`, leaving zero orphaned processes or descriptor leaks.
-
-## Pool sizing economics
-
-Measured on Apple M4 (baseline study `benchmarks/resource-baseline-2026-12-13.md`, `v0.1.2-dev` baseline methodology — note that later `v0.2.0` improved absolute latencies further):
-* Each idle standby worker uses roughly **~2.9–3.0 MiB physical memory** (`proc_pid_rusage`) because shared text and untouched `base.mem` pages stay shared in the macOS page cache.
-* Keeping `--size 4` consumes ~11.7 MiB worker physical footprint while keeping serial workloads at 100% pool hits and burst replenishment fast (~7.1 ms to `full_ready` for size 4 on the baseline).
-* Under heavy concurrency bursts (`8` or `16` concurrent clients), replenishment latency rises (~15–20 ms), so requests exceeding ready standby capacity drop safely to daemonless CoW thaw rather than queueing indefinitely.
+* **Idle memory per worker:** Roughly **~2.9–3.0 MiB physical footprint** (`proc_pid_rusage`), since untouched snapshot RAM stays shared in the macOS page cache (~11.7 MiB total worker footprint at `--size 4`, ~23.9 MiB at `--size 8`).
+* **Default `--size 4`:** Keeps 100% pool hits for serial calls cleanly at ~11.7 MiB physical memory; bursts above standby capacity overflow smoothly to daemonless CoW thaw (`582.1 ops/s` combined median at size `8` x concurrency `16`, `39%` pool hits).
