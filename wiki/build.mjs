@@ -631,10 +631,10 @@ ${ANALYTICS_HEAD_HTML}
       </div>
 
       <div class="header-actions">
-        <button type="button" id="open-search-btn" class="search-trigger" aria-haspopup="dialog" aria-controls="search-dialog">
+        <button type="button" id="open-search-btn" class="search-trigger" aria-haspopup="dialog" aria-controls="search-dialog" aria-label="Search wiki">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
           <span>Search wiki...</span>
-          <kbd aria-hidden="true">/</kbd>
+          <kbd class="search-kbd" aria-hidden="true">/</kbd>
         </button>
 
         <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Toggle color theme" title="Cycle theme: Auto / Light / Dark">
@@ -709,6 +709,10 @@ ${ANALYTICS_HEAD_HTML}
     <nav class="drawer-nav" aria-label="Mobile wiki navigation">
       ${renderSidebarNav(pageMeta.slug, rootPrefix, "drawer")}
     </nav>
+    <div class="drawer-footer">
+      <span class="version-badge">v${escapeHtml(SITE.version)}</span>
+      <a href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+    </div>
   </dialog>
 
   <dialog id="search-dialog" class="wiki-dialog search-dialog" aria-labelledby="search-dialog-title" closedby="any">
