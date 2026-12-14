@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +24,10 @@ const ANALYTICS_HEAD_HTML = `  <script async src="https://www.googletagmanager.c
         y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);
     })(window, document, "clarity", "script", "zst3nn60x4");
   </script>`;
+
+function shortHash(data) {
+  return crypto.createHash("sha256").update(data).digest("hex").slice(0, 10);
+}
 
 function escapeHtml(str) {
   return String(str)
@@ -518,7 +523,18 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
   return `<script type="application/ld+json">${safeJson}</script>`;
 }
 
-function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix, lastmod }) {
+function renderPageHtml({
+  pageMeta,
+  compiled,
+  prevPage,
+  nextPage,
+  rootPrefix,
+  lastmod,
+  styleAsset,
+  scriptAsset,
+  searchIndexAsset,
+  buildId,
+}) {
   const { meta, title, subtitle, headings, htmlBody } = compiled;
   const origin = SITE.defaultOrigin.replace(/\/$/, "");
   const fullTitle =
@@ -571,7 +587,7 @@ function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix, la
       : "";
 
   return `<!DOCTYPE html>
-<html lang="en" data-root="${escapeHtml(rootPrefix)}">
+<html lang="en" data-root="${escapeHtml(rootPrefix)}" data-build="${escapeHtml(buildId)}" data-search-index="${escapeHtml(`${rootPrefix}${searchIndexAsset}`)}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -616,7 +632,7 @@ function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix, la
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="${rootPrefix}assets/style.css">
+  <link rel="stylesheet" href="${rootPrefix}assets/${escapeHtml(styleAsset)}">
 ${ANALYTICS_HEAD_HTML}
 </head>
 <body>
@@ -736,13 +752,13 @@ ${ANALYTICS_HEAD_HTML}
     <ul id="search-results" class="search-results"></ul>
   </dialog>
 
-  <script src="${rootPrefix}assets/wiki.js" defer></script>
+  <script src="${rootPrefix}assets/${escapeHtml(scriptAsset)}" defer></script>
 </body>
 </html>
 `;
 }
 
-function renderNotFoundHtml() {
+function renderNotFoundHtml(styleAsset) {
   return `<!DOCTYPE html>
 <html lang="en" data-root="./">
 <head>
@@ -752,7 +768,7 @@ function renderNotFoundHtml() {
   <meta name="robots" content="noindex, nofollow">
   <title>Page Not Found — ${escapeHtml(SITE.name)}</title>
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
-  <link rel="stylesheet" href="./assets/style.css">
+  <link rel="stylesheet" href="./assets/${escapeHtml(styleAsset)}">
 ${ANALYTICS_HEAD_HTML}
 </head>
 <body>
@@ -769,8 +785,24 @@ ${ANALYTICS_HEAD_HTML}
 function copyAssets() {
   const outAssets = path.join(DIST_DIR, "assets");
   fs.mkdirSync(outAssets, { recursive: true });
+  let styleAsset = "";
+  let scriptAsset = "";
   for (const name of fs.readdirSync(ASSETS_DIR)) {
-    fs.copyFileSync(path.join(ASSETS_DIR, name), path.join(outAssets, name));
+    const srcPath = path.join(ASSETS_DIR, name);
+    if (name === "style.css") {
+      const buf = fs.readFileSync(srcPath);
+      styleAsset = `style.${shortHash(buf)}.css`;
+      fs.writeFileSync(path.join(outAssets, styleAsset), buf);
+    } else if (name === "wiki.js") {
+      const buf = fs.readFileSync(srcPath);
+      scriptAsset = `wiki.${shortHash(buf)}.js`;
+      fs.writeFileSync(path.join(outAssets, scriptAsset), buf);
+    } else {
+      fs.copyFileSync(srcPath, path.join(outAssets, name));
+    }
+  }
+  if (!styleAsset || !scriptAsset) {
+    throw new Error("Missing style.css or wiki.js in wiki/assets");
   }
   const publicDir = path.join(__dirname, "public");
   if (fs.existsSync(publicDir)) {
@@ -778,6 +810,84 @@ function copyAssets() {
       fs.copyFileSync(path.join(publicDir, name), path.join(DIST_DIR, name));
     }
   }
+  return { styleAsset, scriptAsset };
+}
+
+function renderServiceWorkerJs(buildId) {
+  return `const BUILD_ID = "${buildId}";
+const CACHE_NAME = "cowsh-wiki-" + BUILD_ID;
+const IMMUTABLE_RE = /\\/(?:assets\\/(?:style|wiki)|search-index)\\.[0-9a-f]{10}\\.(?:css|js|json)$/;
+
+self.addEventListener("install", function (event) {
+  event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener("activate", function (event) {
+  event.waitUntil(
+    caches.keys().then(function (keys) {
+      return Promise.all(
+        keys
+          .filter(function (k) {
+            return k.indexOf("cowsh-wiki-") === 0 && k !== CACHE_NAME;
+          })
+          .map(function (k) {
+            return caches.delete(k);
+          })
+      );
+    }).then(function () {
+      return self.clients.claim();
+    })
+  );
+});
+
+self.addEventListener("fetch", function (event) {
+  var req = event.request;
+  if (req.method !== "GET") return;
+  var url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith("/version.json") || url.pathname.endsWith("/sw.js")) return;
+
+  if (IMMUTABLE_RE.test(url.pathname)) {
+    event.respondWith(
+      caches.match(req).then(function (cached) {
+        if (cached) return cached;
+        return fetch(req).then(function (resp) {
+          if (resp.ok) {
+            var copy = resp.clone();
+            caches.open(CACHE_NAME).then(function (c) {
+              c.put(req, copy);
+            });
+          }
+          return resp;
+        });
+      })
+    );
+    return;
+  }
+
+  var accept = req.headers.get("accept") || "";
+  if (req.mode === "navigate" || accept.indexOf("text/html") !== -1) {
+    event.respondWith(
+      fetch(req.url, { cache: "no-cache", credentials: "same-origin", redirect: "follow" })
+        .then(function (resp) {
+          if (resp.redirected) {
+            return Response.redirect(resp.url, 302);
+          }
+          if (resp.ok) {
+            var copy = resp.clone();
+            caches.open(CACHE_NAME).then(function (c) {
+              c.put(req, copy);
+            });
+          }
+          return resp;
+        })
+        .catch(function () {
+          return caches.match(req);
+        })
+    );
+  }
+});
+`;
 }
 
 function verifyDist(emittedHtmlFiles) {
@@ -847,6 +957,8 @@ function verifyDist(emittedHtmlFiles) {
     "CNAME",
     "robots.txt",
     "sitemap.xml",
+    "version.json",
+    "sw.js",
     "assets/og-image.png",
     "assets/apple-touch-icon.png",
     "assets/site.webmanifest",
@@ -906,12 +1018,11 @@ function build() {
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
   fs.mkdirSync(DIST_DIR, { recursive: true });
   fs.writeFileSync(path.join(DIST_DIR, ".nojekyll"), "");
-  copyAssets();
+  const { styleAsset, scriptAsset } = copyAssets();
 
   const origin = SITE.defaultOrigin.replace(/\/$/, "");
   const searchIndex = [];
-  const emittedHtmlFiles = [];
-  const sitemapEntries = [];
+  const compiledPages = [];
 
   for (let i = 0; i < ALL_PAGES.length; i++) {
     const pageMeta = ALL_PAGES[i];
@@ -920,6 +1031,41 @@ function build() {
     const mdStat = fs.statSync(path.join(CONTENT_DIR, `${pageMeta.slug}.md`));
     const lastmod = mdStat.mtime.toISOString().slice(0, 10);
     const compiled = compileMarkdownPage(pageMeta, rootPrefix);
+    compiledPages.push({ pageMeta, isHome, rootPrefix, lastmod, compiled });
+    searchIndex.push(...compiled.searchEntries);
+  }
+
+  const searchJson = JSON.stringify(searchIndex, null, 2);
+  const searchIndexAsset = `search-index.${shortHash(searchJson)}.json`;
+  fs.writeFileSync(path.join(DIST_DIR, searchIndexAsset), searchJson);
+
+  const buildHashInput = JSON.stringify({
+    site: SITE,
+    categories: CATEGORIES,
+    styleAsset,
+    scriptAsset,
+    searchIndexAsset,
+    pages: compiledPages.map((p) => ({
+      slug: p.pageMeta.slug,
+      title: p.compiled.title,
+      subtitle: p.compiled.subtitle,
+      meta: p.compiled.meta,
+      body: p.compiled.htmlBody,
+    })),
+  });
+  const buildId = shortHash(buildHashInput);
+
+  fs.writeFileSync(
+    path.join(DIST_DIR, "version.json"),
+    JSON.stringify({ build: buildId, version: SITE.version }, null, 2) + "\n"
+  );
+  fs.writeFileSync(path.join(DIST_DIR, "sw.js"), renderServiceWorkerJs(buildId));
+
+  const emittedHtmlFiles = [];
+  const sitemapEntries = [];
+
+  for (let i = 0; i < compiledPages.length; i++) {
+    const { pageMeta, isHome, rootPrefix, lastmod, compiled } = compiledPages[i];
     const prevPage = i > 0 ? ALL_PAGES[i - 1] : null;
     const nextPage = i + 1 < ALL_PAGES.length ? ALL_PAGES[i + 1] : null;
 
@@ -930,6 +1076,10 @@ function build() {
       nextPage,
       rootPrefix,
       lastmod,
+      styleAsset,
+      scriptAsset,
+      searchIndexAsset,
+      buildId,
     });
 
     const outDir = isHome ? DIST_DIR : path.join(DIST_DIR, pageMeta.slug);
@@ -937,7 +1087,6 @@ function build() {
     const outFile = path.join(outDir, "index.html");
     fs.writeFileSync(outFile, html);
     emittedHtmlFiles.push(outFile);
-    searchIndex.push(...compiled.searchEntries);
     sitemapEntries.push({
       loc: `${origin}/${isHome ? "" : `${pageMeta.slug}/`}`,
       lastmod,
@@ -954,17 +1103,12 @@ function build() {
   writeSeoFiles(sitemapEntries);
 
   const notFoundPath = path.join(DIST_DIR, "404.html");
-  fs.writeFileSync(notFoundPath, renderNotFoundHtml());
+  fs.writeFileSync(notFoundPath, renderNotFoundHtml(styleAsset));
   emittedHtmlFiles.push(notFoundPath);
-
-  fs.writeFileSync(
-    path.join(DIST_DIR, "search-index.json"),
-    JSON.stringify(searchIndex, null, 2)
-  );
 
   verifyDist(emittedHtmlFiles);
   console.log(
-    `Built ${ALL_PAGES.length} wiki pages (${searchIndex.length} search entries, sitemap + robots + CNAME) into ${DIST_DIR}`
+    `Built ${ALL_PAGES.length} wiki pages (build=${buildId}, ${searchIndex.length} search entries, sitemap + robots + CNAME + sw.js) into ${DIST_DIR}`
   );
 }
 

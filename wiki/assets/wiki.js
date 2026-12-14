@@ -1,6 +1,59 @@
 (function () {
   var root = document.documentElement;
   var rootPrefix = root.dataset.root || "./";
+  var currentBuild = root.dataset.build || "";
+  var searchIndexUrl = root.dataset.searchIndex || rootPrefix + "search-index.json";
+
+  // 0. Network-first Service Worker + background freshness validation so users
+  // never remain stuck on GitHub Pages' 10-minute max-age HTTP cache.
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker
+      .register(rootPrefix + "sw.js", { updateViaCache: "none" })
+      .then(function (reg) {
+        try {
+          reg.update();
+        } catch (_) {}
+      })
+      .catch(function () {});
+  }
+
+  var lastVersionCheckAt = 0;
+  var refreshInFlight = false;
+  function checkForFreshBuild() {
+    if (!currentBuild || refreshInFlight) return;
+    var now = Date.now();
+    if (now - lastVersionCheckAt < 3000) return;
+    lastVersionCheckAt = now;
+    fetch(rootPrefix + "version.json", { cache: "no-cache", credentials: "same-origin" })
+      .then(function (r) {
+        return r.ok ? r.json() : null;
+      })
+      .then(function (data) {
+        if (!data || !data.build || data.build === currentBuild) return;
+        try {
+          if (sessionStorage.getItem("cowsh-wiki-reloaded") === data.build) return;
+          sessionStorage.setItem("cowsh-wiki-reloaded", data.build);
+        } catch (_) {}
+        refreshInFlight = true;
+        fetch(window.location.href.split("#")[0], {
+          cache: "reload",
+          credentials: "same-origin",
+        })
+          .catch(function () {})
+          .finally(function () {
+            window.location.reload();
+          });
+      })
+      .catch(function () {});
+  }
+
+  checkForFreshBuild();
+  window.addEventListener("pageshow", function (ev) {
+    if (ev.persisted) checkForFreshBuild();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") checkForFreshBuild();
+  });
 
   // 1. Theme switcher (system -> light -> dark -> system)
   var themeBtn = document.getElementById("theme-toggle-btn");
@@ -87,7 +140,7 @@
 
   function loadSearchIndex() {
     if (searchIndexCache) return Promise.resolve(searchIndexCache);
-    return fetch(rootPrefix + "search-index.json")
+    return fetch(searchIndexUrl)
       .then(function (r) {
         return r.json();
       })
