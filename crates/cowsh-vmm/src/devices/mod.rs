@@ -1,5 +1,6 @@
 pub mod control;
 pub mod pl011;
+pub mod virtio_blk;
 pub mod virtio_queue;
 pub mod virtio_vsock;
 
@@ -8,12 +9,13 @@ use std::io;
 use cowsh_hv::Gic;
 
 use crate::layout::{
-    UART0_BASE, UART0_INTID, UART0_SIZE, UART1_BASE, UART1_INTID, UART1_SIZE, VIRTIO_VSOCK_BASE,
-    VIRTIO_VSOCK_INTID, VIRTIO_VSOCK_SIZE,
+    UART0_BASE, UART0_INTID, UART0_SIZE, UART1_BASE, UART1_INTID, UART1_SIZE, VIRTIO_BLK_BASE,
+    VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_INTID, VIRTIO_VSOCK_SIZE,
 };
 use crate::memory::GuestMemory;
 use control::ControlUart;
 use pl011::{Pl011, Pl011State};
+use virtio_blk::{VirtioBlk, VirtioBlkSnapshot};
 use virtio_vsock::{VirtioVsock, VirtioVsockSnapshot};
 
 pub trait MmioDevice {
@@ -25,9 +27,11 @@ pub struct DeviceBus {
     pub uart0: Pl011,
     pub uart1: ControlUart,
     pub vsock: VirtioVsock,
+    pub blk: VirtioBlk,
     uart0_irq_level: bool,
     uart1_irq_level: bool,
     vsock_irq_level: bool,
+    blk_irq_level: bool,
 }
 
 impl DeviceBus {
@@ -40,9 +44,11 @@ impl DeviceBus {
             uart0: Pl011::new(uart0_sink),
             uart1: ControlUart::new(),
             vsock: VirtioVsock::new(vsock_stdout, vsock_stderr),
+            blk: VirtioBlk::new(),
             uart0_irq_level: false,
             uart1_irq_level: false,
             vsock_irq_level: false,
+            blk_irq_level: false,
         }
     }
 
@@ -53,6 +59,8 @@ impl DeviceBus {
             self.uart1.uart.read(ipa - UART1_BASE, size)
         } else if (VIRTIO_VSOCK_BASE..VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE).contains(&ipa) {
             self.vsock.read(ipa - VIRTIO_VSOCK_BASE, size)
+        } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&ipa) {
+            self.blk.read(ipa - VIRTIO_BLK_BASE, size)
         } else {
             0
         }
@@ -65,12 +73,17 @@ impl DeviceBus {
             self.uart1.uart.write(ipa - UART1_BASE, size, value);
         } else if (VIRTIO_VSOCK_BASE..VIRTIO_VSOCK_BASE + VIRTIO_VSOCK_SIZE).contains(&ipa) {
             self.vsock.write(ipa - VIRTIO_VSOCK_BASE, size, value);
+        } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&ipa) {
+            self.blk.write(ipa - VIRTIO_BLK_BASE, size, value);
         }
     }
 
     pub fn process_virtio(&mut self, mem: &mut GuestMemory) -> io::Result<()> {
         if self.vsock.has_pending_work() {
             self.vsock.process(mem)?;
+        }
+        if self.blk.has_pending_work() {
+            self.blk.process(mem)?;
         }
         Ok(())
     }
@@ -91,6 +104,11 @@ impl DeviceBus {
             gic.set_spi(VIRTIO_VSOCK_INTID, lvl_vs)?;
             self.vsock_irq_level = lvl_vs;
         }
+        let lvl_blk = self.blk.irq_pending();
+        if lvl_blk != self.blk_irq_level {
+            gic.set_spi(VIRTIO_BLK_INTID, lvl_blk)?;
+            self.blk_irq_level = lvl_blk;
+        }
         Ok(())
     }
 
@@ -101,11 +119,16 @@ impl DeviceBus {
         gic.set_spi(UART1_INTID, self.uart1_irq_level)?;
         self.vsock_irq_level = self.vsock.irq_pending();
         gic.set_spi(VIRTIO_VSOCK_INTID, self.vsock_irq_level)?;
+        self.blk_irq_level = self.blk.irq_pending();
+        gic.set_spi(VIRTIO_BLK_INTID, self.blk_irq_level)?;
         Ok(())
     }
 
     pub fn any_irq_pending(&self) -> bool {
-        self.uart0.irq_pending() || self.uart1.uart.irq_pending() || self.vsock.irq_pending()
+        self.uart0.irq_pending()
+            || self.uart1.uart.irq_pending()
+            || self.vsock.irq_pending()
+            || self.blk.irq_pending()
     }
 
     pub fn restore_state(
@@ -113,6 +136,7 @@ impl DeviceBus {
         uart0: Pl011State,
         uart1: Pl011State,
         vsock: Option<&VirtioVsockSnapshot>,
+        blk: Option<&VirtioBlkSnapshot>,
     ) {
         self.uart0.restore(uart0);
         self.uart1.uart.restore(uart1);
@@ -120,6 +144,11 @@ impl DeviceBus {
             self.vsock.restore(vs);
         } else {
             self.vsock.reset_device();
+        }
+        if let Some(b) = blk {
+            self.blk.restore(b);
+        } else {
+            self.blk.reset_device();
         }
     }
 }

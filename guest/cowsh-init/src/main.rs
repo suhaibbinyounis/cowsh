@@ -81,6 +81,7 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
     // stdin on `-c` thaws never races with ECHO/ONLCR and `-c` runs avoid extra syscalls.
     let _ = configure_console_tty_fd(console.as_raw_fd(), 1, 0, 0);
     set_default_hostname();
+    let disk_mode = setup_block_disk()?;
     let vsock_listener = open_vsock_listener();
 
     if vsock_listener.is_some() {
@@ -91,6 +92,11 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
         msg[..8].copy_from_slice(MAILBOX_MAGIC);
         msg[8..16].copy_from_slice(&mb.ipa.to_le_bytes());
         control.write_all(&msg)?;
+    }
+    if disk_mode != DiskMode::None {
+        unsafe {
+            libc::sync();
+        }
     }
     control.write_all(FREEZE_MAGIC)?;
     control.flush()?;
@@ -111,7 +117,8 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
         reseed_kernel_rng(&urandom, &wake.entropy)?;
         set_clock(wake.unix_sec, wake.unix_nsec)?;
         drop(console);
-        let exit_code = run_payload_vsock(&wake, conn_fd)?;
+        let exit_code = run_payload_vsock(&wake, conn_fd, disk_mode)?;
+        teardown_block_disk(disk_mode);
         write_vsock_frame_fd(conn_fd, VS_FRAME_EXIT, &exit_code.to_le_bytes())?;
         unsafe {
             let _ = libc::shutdown(conn_fd, libc::SHUT_WR);
@@ -137,7 +144,8 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
     set_clock(wake.unix_sec, wake.unix_nsec)?;
     configure_console_tty_fd(console.as_raw_fd(), wake.mode, wake.rows, wake.cols)?;
 
-    let exit_code = run_payload(&wake, &console)?;
+    let exit_code = run_payload(&wake, &console, disk_mode)?;
+    teardown_block_disk(disk_mode);
     unsafe {
         let _ = libc::tcdrain(console.as_raw_fd());
     }
@@ -271,6 +279,16 @@ fn mount_pseudo_filesystems() -> io::Result<()> {
 }
 
 fn mount_fs(source: &str, target: &str, kind: &str, required: bool) -> io::Result<()> {
+    mount_fs_flags(source, target, kind, 0, required)
+}
+
+fn mount_fs_flags(
+    source: &str,
+    target: &str,
+    kind: &str,
+    flags: libc::c_ulong,
+    required: bool,
+) -> io::Result<()> {
     let source_c = CString::new(source).unwrap();
     let target_c = CString::new(target).unwrap();
     let kind_c = CString::new(kind).unwrap();
@@ -279,7 +297,7 @@ fn mount_fs(source: &str, target: &str, kind: &str, required: bool) -> io::Resul
             source_c.as_ptr(),
             target_c.as_ptr(),
             kind_c.as_ptr(),
-            0,
+            flags,
             std::ptr::null(),
         )
     };
@@ -293,6 +311,104 @@ fn mount_fs(source: &str, target: &str, kind: &str, required: bool) -> io::Resul
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskMode {
+    None,
+    DataMount,
+    ChrootRootfs,
+}
+
+fn ensure_vda_node() -> io::Result<()> {
+    if Path::new("/dev/vda").exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string("/sys/block/vda/dev")?;
+    let (maj_s, min_s) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /sys/block/vda/dev"))?;
+    let maj: u32 = maj_s
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid vda major"))?;
+    let min: u32 = min_s
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid vda minor"))?;
+    let dev = libc::makedev(maj, min);
+    if unsafe { libc::mknod(c"/dev/vda".as_ptr(), libc::S_IFBLK | 0o600, dev) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn setup_block_disk() -> io::Result<DiskMode> {
+    if !Path::new("/sys/block/vda/size").exists() {
+        return Ok(DiskMode::None);
+    }
+    ensure_vda_node()?;
+    fs::create_dir_all("/mnt")?;
+    if mount_fs_flags("/dev/vda", "/mnt", "ext4", 0, true).is_err() {
+        mount_fs_flags("/dev/vda", "/mnt", "ext2", 0, true)?;
+    }
+
+    let has_shell = Path::new("/mnt/bin/sh").exists() || Path::new("/mnt/usr/bin/sh").exists();
+    let has_rootfs_dirs = Path::new("/mnt/usr").is_dir() || Path::new("/mnt/etc").is_dir();
+    if has_shell && has_rootfs_dirs {
+        for sub in ["/proc", "/sys", "/dev", "/dev/pts", "/run"] {
+            let dst = format!("/mnt{sub}");
+            fs::create_dir_all(&dst)?;
+            mount_fs_flags(sub, &dst, "bind", libc::MS_BIND, true)?;
+        }
+        let mnt_tmp = Path::new("/mnt/tmp");
+        if !mnt_tmp.exists() {
+            fs::create_dir_all(mnt_tmp)?;
+            unsafe {
+                let _ = libc::chmod(c"/mnt/tmp".as_ptr(), 0o1777);
+            }
+        }
+        Ok(DiskMode::ChrootRootfs)
+    } else {
+        if !Path::new("/workspace").exists() {
+            let _ = symlink("/mnt", "/workspace");
+        }
+        Ok(DiskMode::DataMount)
+    }
+}
+
+fn teardown_block_disk(mode: DiskMode) {
+    if mode == DiskMode::None {
+        return;
+    }
+    unsafe {
+        libc::sync();
+    }
+    if mode == DiskMode::ChrootRootfs {
+        for sub in [
+            "/mnt/run",
+            "/mnt/dev/pts",
+            "/mnt/dev",
+            "/mnt/sys",
+            "/mnt/proc",
+        ] {
+            if let Ok(c_path) = CString::new(sub) {
+                unsafe {
+                    if libc::umount(c_path.as_ptr()) != 0 {
+                        let _ = libc::umount2(c_path.as_ptr(), libc::MNT_DETACH);
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        if libc::umount(c"/mnt".as_ptr()) != 0 {
+            let _ = libc::umount2(c"/mnt".as_ptr(), libc::MNT_DETACH);
+        }
+        libc::sync();
+    }
 }
 
 fn install_busybox_applets() -> io::Result<()> {
@@ -406,9 +522,43 @@ fn configure_console_tty_fd(fd: libc::c_int, mode: u8, rows: u16, cols: u16) -> 
     Ok(())
 }
 
-fn apply_command_env(command: &mut Command, wake: &WakePacket) {
+fn shell_program_for(disk_mode: DiskMode) -> &'static str {
+    if disk_mode == DiskMode::ChrootRootfs
+        && !Path::new("/mnt/bin/sh").exists()
+        && Path::new("/mnt/usr/bin/sh").exists()
+    {
+        "/usr/bin/sh"
+    } else {
+        "/bin/sh"
+    }
+}
+
+unsafe fn prepare_child_session(interactive: bool, chroot_rootfs: bool) -> io::Result<()> {
+    if unsafe { libc::setsid() } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if interactive && unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if chroot_rootfs {
+        if unsafe { libc::chroot(c"/mnt".as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::chdir(c"/root".as_ptr()) } != 0 {
+            let _ = unsafe { libc::chdir(c"/".as_ptr()) };
+        }
+    }
+    Ok(())
+}
+
+fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMode) {
     command.env_clear();
-    command.env("PATH", "/bin:/sbin:/usr/bin:/usr/sbin");
+    let default_path = if disk_mode == DiskMode::ChrootRootfs {
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    } else {
+        "/bin:/sbin:/usr/bin:/usr/sbin"
+    };
+    command.env("PATH", default_path);
     command.env("HOME", "/root");
     command.env("USER", "root");
     command.env("SHELL", "/bin/sh");
@@ -430,12 +580,12 @@ fn exit_status_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
+fn run_payload(wake: &WakePacket, console: &fs::File, disk_mode: DiskMode) -> io::Result<i32> {
     let stdin = console.try_clone()?;
     let stdout = console.try_clone()?;
     let stderr = console.try_clone()?;
 
-    let mut command = Command::new("/bin/sh");
+    let mut command = Command::new(shell_program_for(disk_mode));
     if wake.mode == 0 {
         command.arg("-i");
     } else {
@@ -445,19 +595,12 @@ fn run_payload(wake: &WakePacket, console: &fs::File) -> io::Result<i32> {
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
-    apply_command_env(&mut command, wake);
+    apply_command_env(&mut command, wake, disk_mode);
 
     let interactive = wake.mode == 0;
+    let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
     unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if interactive && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(move || prepare_child_session(interactive, chroot_rootfs));
     }
     Ok(exit_status_code(command.status()?))
 }
@@ -638,17 +781,18 @@ fn open_pty_pair(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd) -> io::Result<i32> {
+fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> io::Result<i32> {
     let sigchld = SigchldWatcher::install()?;
     let interactive = wake.mode == 0;
+    let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
 
-    let mut command = Command::new("/bin/sh");
+    let mut command = Command::new(shell_program_for(disk_mode));
     if interactive {
         command.arg("-i");
     } else {
         command.arg("-c").arg(&wake.command);
     }
-    apply_command_env(&mut command, wake);
+    apply_command_env(&mut command, wake, disk_mode);
 
     if interactive {
         let (master, slave) = open_pty_pair(wake.rows, wake.cols)?;
@@ -660,15 +804,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd) -> io::Result<i32> {
             .stdout(Stdio::from(s_out))
             .stderr(Stdio::from(s_err));
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 1) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(move || prepare_child_session(true, chroot_rootfs));
         }
         let child = command.spawn()?;
         drop(command);
@@ -692,12 +828,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd) -> io::Result<i32> {
             .stdout(Stdio::from(stdout_wr))
             .stderr(Stdio::from(stderr_wr));
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(move || prepare_child_session(false, chroot_rootfs));
         }
         let child = command.spawn()?;
         drop(command);

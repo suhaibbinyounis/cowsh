@@ -32,6 +32,9 @@ impl Store {
     pub fn run_dir(&self) -> PathBuf {
         self.root.join("run")
     }
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
     pub fn pool_socket(&self, name: &str) -> io::Result<PathBuf> {
         validate_name(name)?;
         Ok(self.run_dir().join(format!("pool-{name}.sock")))
@@ -55,7 +58,7 @@ impl Store {
     pub fn ensure(&self) -> io::Result<()> {
         fs::create_dir_all(self.snapshots())?;
         fs::create_dir_all(self.root.join("kernels"))?;
-        fs::create_dir_all(self.root.join("tmp"))?;
+        fs::create_dir_all(self.tmp_dir())?;
         self.ensure_run_dir()?;
         Ok(())
     }

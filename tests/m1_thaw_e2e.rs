@@ -117,6 +117,7 @@ fn m1_freeze_and_cow_thaw_end_to_end() {
             kernel_file: Some(kernel_path),
             initrd_file: Some(initrd_path),
             if_exists: IfExists::Error,
+            ..Default::default()
         },
     )
     .unwrap_or_else(|err| {

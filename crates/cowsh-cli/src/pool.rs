@@ -1810,16 +1810,17 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 
     let store = Store::open()?;
     let snapshot_dir = store.snapshot(snapshot_name)?;
-    let vm = match PrewarmedVm::prepare(&snapshot_dir, None) {
-        Ok(vm) => vm,
-        Err(err) => {
-            let mut msg = Vec::new();
-            msg.push(WORKER_ERR);
-            msg.extend_from_slice(err.to_string().as_bytes());
-            let _ = send_frame(&channel, &msg);
-            return Err(err);
-        }
-    };
+    let vm =
+        match PrewarmedVm::prepare_with_disk(&snapshot_dir, None, Some(&store.tmp_dir()), false) {
+            Ok(vm) => vm,
+            Err(err) => {
+                let mut msg = Vec::new();
+                msg.push(WORKER_ERR);
+                msg.extend_from_slice(err.to_string().as_bytes());
+                let _ = send_frame(&channel, &msg);
+                return Err(err);
+            }
+        };
 
     if send_frame(&channel, &[WORKER_READY]).is_err() {
         return Ok(());
@@ -1901,6 +1902,9 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         cancel_fds: vec![cancel_owned.as_raw_fd(), channel.as_raw_fd()],
         signal_fd: signal_owned.as_ref().map(AsRawFd::as_raw_fd),
         resize_fd: resize_owned.as_ref().map(AsRawFd::as_raw_fd),
+        cold_disk: None,
+        disk_tmp_dir: None,
+        keep_disk: false,
         timeout: req.timeout,
         trace_startup: trace_start,
     };

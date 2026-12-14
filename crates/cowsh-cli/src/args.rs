@@ -6,6 +6,8 @@ pub enum Action {
         snapshot: String,
         command: Option<String>,
         cold: bool,
+        disk: Option<PathBuf>,
+        keep_disk: bool,
         memory_mb: usize,
         timeout_secs: Option<f64>,
         trace_startup: bool,
@@ -14,8 +16,14 @@ pub enum Action {
         name: String,
         kernel: Option<PathBuf>,
         initrd: Option<PathBuf>,
+        disk: Option<PathBuf>,
+        disk_size_mb: Option<u64>,
         memory_mb: usize,
         force: bool,
+    },
+    DiskCreate {
+        path: PathBuf,
+        size_mb: u64,
     },
     SnapshotList,
     SnapshotRemove {
@@ -73,6 +81,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             snapshot: "default".into(),
             command: None,
             cold: false,
+            disk: None,
+            keep_disk: false,
             memory_mb: 128,
             timeout_secs: None,
             trace_startup: false,
@@ -81,6 +91,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("--version" | "-V") => Ok(Action::Version),
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("freeze") => parse_freeze(args),
+        Some("disk") => parse_disk(args),
         Some("snapshot") => parse_snapshot(args),
         Some("pool") => parse_pool(args),
         Some("bench") => parse_bench(args),
@@ -94,6 +105,8 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut snapshot = "default".to_owned();
     let mut command = None;
     let mut cold = false;
+    let mut disk = None;
+    let mut keep_disk = false;
     let mut memory_mb = 128usize;
     let mut timeout_secs = None;
     let mut trace_startup = false;
@@ -103,6 +116,10 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "-V" | "--version" => return Ok(Action::Version),
             "-s" | "--snapshot" => snapshot = args.next().ok_or("missing value for --snapshot")?,
             "-c" => command = Some(args.next().ok_or("missing command after -c")?),
+            "--disk" => {
+                disk = Some(PathBuf::from(args.next().ok_or("missing path for --disk")?));
+            }
+            "--keep-disk" => keep_disk = true,
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
             }
@@ -121,10 +138,21 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             other => return Err(format!("unknown option `{other}`; try `cowsh --help`")),
         }
     }
+    if disk.is_some() && !cold {
+        return Err(
+            "`--disk` requires `--cold`, or bake the disk into a snapshot via `cowsh freeze <name> --disk PATH`"
+                .into(),
+        );
+    }
+    if cold && keep_disk {
+        return Err("`--keep-disk` applies to thawed Copy-on-Write snapshots, not `--cold`".into());
+    }
     Ok(Action::Run {
         snapshot,
         command,
         cold,
+        disk,
+        keep_disk,
         memory_mb,
         timeout_secs,
         trace_startup,
@@ -135,6 +163,8 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     let mut name = "default".to_owned();
     let mut kernel = None;
     let mut initrd = None;
+    let mut disk = None;
+    let mut disk_size_mb = None;
     let mut memory_mb = 128usize;
     let mut force = false;
     let mut name_seen = false;
@@ -152,6 +182,12 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
                     args.next().ok_or("missing path for --initrd")?,
                 ))
             }
+            "--disk" => disk = Some(PathBuf::from(args.next().ok_or("missing path for --disk")?)),
+            "--disk-size" => {
+                disk_size_mb = Some(parse_disk_size_mb(
+                    args.next().ok_or("missing value for --disk-size")?,
+                )?);
+            }
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
             }
@@ -165,13 +201,64 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             value => return Err(format!("unexpected argument `{value}`")),
         }
     }
+    if disk.is_some() && disk_size_mb.is_some() {
+        return Err("`--disk` and `--disk-size` cannot be used together".into());
+    }
     Ok(Action::Freeze {
         name,
         kernel,
         initrd,
+        disk,
+        disk_size_mb,
         memory_mb,
         force,
     })
+}
+
+const MAX_DISK_SIZE_MB: u64 = 64 * 1024;
+
+fn parse_disk_size_mb(raw: String) -> Result<u64, String> {
+    let mb: u64 = raw
+        .parse()
+        .map_err(|_| "--disk-size/--size must be a positive integer in megabytes")?;
+    if mb == 0 || mb > MAX_DISK_SIZE_MB {
+        return Err(format!(
+            "disk size must be between 1 and {MAX_DISK_SIZE_MB} MiB"
+        ));
+    }
+    Ok(mb)
+}
+
+fn parse_disk(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("create") => {
+            let mut path = None;
+            let mut size_mb = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--size" => {
+                        size_mb = Some(parse_disk_size_mb(
+                            args.next().ok_or("missing value for --size")?,
+                        )?);
+                    }
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown disk create option `{val}`"));
+                    }
+                    val if path.is_none() => path = Some(PathBuf::from(val)),
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::DiskCreate {
+                path: path
+                    .ok_or("expected destination path in `cowsh disk create PATH --size MB`")?,
+                size_mb: size_mb.ok_or("expected `--size MB` in `cowsh disk create`")?,
+            })
+        }
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown disk command `{cmd}`")),
+        None => Err("expected `create` after `disk`".into()),
+    }
 }
 
 const MAX_MEMORY_MB: usize = 16 * 1024;
@@ -467,7 +554,8 @@ pub fn help() -> &'static str {
 
 USAGE:
     cowsh [OPTIONS] [-c COMMAND]
-    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [-m MB] [-f|--force]
+    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [-f|--force]
+    cowsh disk create PATH --size MB
     cowsh snapshot list|inspect NAME|verify NAME|rm NAME
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
@@ -478,6 +566,9 @@ OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
     -c COMMAND            Run a command instead of an interactive shell
     --cold                Boot Linux for this run instead of using a snapshot
+    --disk PATH           Attach an ext4/ext2 disk image (with `--cold` or `freeze`)
+    --disk-size MB        Create a fresh sparse ext4 disk image of MB MiB during `freeze`
+    --keep-disk           Preserve the APFS `clonefile(2)` disk clone path on exit
     -k, --kernel PATH     ARM64 Linux Image for freeze
     --initrd PATH         Initramfs for freeze
     -m, --memory MB       Guest RAM size in MiB (default: 128)
@@ -602,5 +693,33 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+
+        match parse_vec(&["freeze", "pydev", "--disk-size", "256"]).unwrap() {
+            Action::Freeze {
+                name, disk_size_mb, ..
+            } => {
+                assert_eq!(name, "pydev");
+                assert_eq!(disk_size_mb, Some(256));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["freeze", "bad", "--disk", "a.ext4", "--disk-size", "64"]).is_err());
+
+        match parse_vec(&["disk", "create", "/tmp/test.ext4", "--size", "128"]).unwrap() {
+            Action::DiskCreate { path, size_mb } => {
+                assert_eq!(path, PathBuf::from("/tmp/test.ext4"));
+                assert_eq!(size_mb, 128);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["--cold", "--disk", "/tmp/test.ext4", "-c", "ls"]).unwrap() {
+            Action::Run { cold, disk, .. } => {
+                assert!(cold);
+                assert_eq!(disk, Some(PathBuf::from("/tmp/test.ext4")));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["--disk", "/tmp/test.ext4", "-c", "ls"]).is_err());
+        assert!(parse_vec(&["--cold", "--keep-disk", "-c", "ls"]).is_err());
     }
 }

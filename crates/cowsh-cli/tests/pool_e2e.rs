@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,25 +45,30 @@ fn find_guest_artifacts() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn ensure_signed_bin() -> PathBuf {
-    let bin = std::env::var_os("COWSH_TEST_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_cowsh")));
-    assert!(
-        bin.is_file(),
-        "cowsh test binary is missing: {}",
-        bin.display()
-    );
-    let entitlements = repo_root().join("entitlements.plist");
-    let status = Command::new("codesign")
-        .args(["--force", "--sign", "-", "--entitlements"])
-        .arg(&entitlements)
-        .arg(&bin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("run codesign on cowsh binary");
-    assert!(status.success(), "codesign failed for {}", bin.display());
-    bin
+    static SIGNED_BIN: OnceLock<PathBuf> = OnceLock::new();
+    SIGNED_BIN
+        .get_or_init(|| {
+            let bin = std::env::var_os("COWSH_TEST_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_cowsh")));
+            assert!(
+                bin.is_file(),
+                "cowsh test binary is missing: {}",
+                bin.display()
+            );
+            let entitlements = repo_root().join("entitlements.plist");
+            let status = Command::new("codesign")
+                .args(["--force", "--sign", "-", "--entitlements"])
+                .arg(&entitlements)
+                .arg(&bin)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run codesign on cowsh binary");
+            assert!(status.success(), "codesign failed for {}", bin.display());
+            bin
+        })
+        .clone()
 }
 
 struct PoolTestEnv {
@@ -95,7 +101,11 @@ impl PoolTestEnv {
     }
 
     fn status_json(&self) -> serde_json::Value {
-        let raw = self.run_ok(&["pool", "status", "--json"]);
+        self.status_json_for("default")
+    }
+
+    fn status_json_for(&self, name: &str) -> serde_json::Value {
+        let raw = self.run_ok(&["pool", "status", name, "--json"]);
         serde_json::from_str(&raw).expect("parse pool status --json")
     }
 
@@ -110,8 +120,12 @@ impl PoolTestEnv {
     }
 
     fn wait_idle(&self, target: u64) {
+        self.wait_idle_for("default", target);
+    }
+
+    fn wait_idle_for(&self, name: &str, target: u64) {
         for _ in 0..120 {
-            let status = self.status_json();
+            let status = self.status_json_for(name);
             if status["ready"].as_u64().unwrap_or(0) >= target
                 && status["warming"].as_u64().unwrap_or(0) == 0
                 && status["busy"].as_u64().unwrap_or(0) == 0
@@ -1080,4 +1094,179 @@ fn pool_end_to_end_isolation_reliability_and_recovery() {
     // The normal release binary follows the same handled-signal cleanup path with two active VMs.
     assert_signal_shutdown(&env, libc::SIGTERM, "SIGTERM");
     assert_signal_shutdown(&env, libc::SIGINT, "SIGINT");
+}
+
+#[test]
+fn pool_virtio_blk_cow_and_keep_disk_end_to_end() {
+    if !cfg!(target_arch = "aarch64") {
+        eprintln!("skipping pool_virtio_blk E2E: host is not aarch64");
+        return;
+    }
+    let Some((kernel, initrd)) = find_guest_artifacts() else {
+        if std::env::var_os("COWSH_REQUIRE_E2E").is_some() {
+            panic!("COWSH_REQUIRE_E2E is set, but kernel/initramfs artifacts were not found");
+        }
+        eprintln!("skipping pool_virtio_blk E2E: missing guest kernel or initramfs artifacts");
+        return;
+    };
+
+    let bin = ensure_signed_bin();
+    let home = PathBuf::from(format!("/tmp/cowsh-pb-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+    struct Cleanup {
+        bin: PathBuf,
+        home: PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.bin)
+                .env("COWSH_HOME", &self.home)
+                .args(["pool", "stop", "blkpool"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = fs::remove_dir_all(&self.home);
+        }
+    }
+    let _cleanup = Cleanup {
+        bin: bin.clone(),
+        home: home.clone(),
+    };
+
+    let env = PoolTestEnv {
+        bin,
+        home: home.clone(),
+        kernel,
+        initrd,
+    };
+
+    // Probe virtio-blk capability via `cowsh disk create` + `--cold --disk`.
+    let probe_disk = home.join("probe.ext4");
+    let created = env.run_ok(&[
+        "disk",
+        "create",
+        probe_disk.to_str().unwrap(),
+        "--size",
+        "16",
+    ]);
+    assert!(created.contains("Created sparse ext4 disk"));
+    let probe_out = env
+        .base_cmd()
+        .args([
+            "--cold",
+            "--disk",
+            probe_disk.to_str().unwrap(),
+            "-c",
+            "test -e /sys/block/vda/size && echo BLK_OK || exit 99",
+        ])
+        .output()
+        .expect("probe virtio-blk");
+    if probe_out.status.code() == Some(99) {
+        if std::env::var_os("COWSH_REQUIRE_M2").is_some() {
+            panic!("COWSH_REQUIRE_M2 is set, but kernel does not expose virtio-blk (/dev/vda)");
+        }
+        eprintln!(
+            "skipping pool_virtio_blk E2E: kernel does not expose virtio-blk (fallback verified in pool_e2e)"
+        );
+        return;
+    }
+    assert!(
+        probe_out.status.success(),
+        "virtio-blk probe failed: {}",
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+
+    // Freeze inline 16 MiB disk snapshot, list & verify.
+    env.run_ok(&["freeze", "blkpool", "--disk-size", "16"]);
+    let list_out = env.run_ok(&["snapshot", "list"]);
+    assert!(list_out.contains("blkpool") && list_out.contains("16 MiB"));
+    let verify_out = env.run_ok(&["snapshot", "verify", "blkpool"]);
+    assert!(verify_out.contains("base.ext4 SHA-256:"));
+
+    // Start pool for blkpool and verify concurrent CoW isolation across parallel worker processes
+    // without leaking temp disk files.
+    env.run_ok(&["pool", "start", "blkpool", "--size", "4"]);
+    env.wait_idle_for("blkpool", 4);
+    let mut handles = Vec::new();
+    for id in 0..4 {
+        let bin = env.bin.clone();
+        let home = env.home.clone();
+        let kernel = env.kernel.clone();
+        let initrd = env.initrd.clone();
+        handles.push(thread::spawn(move || {
+            let cmd = format!(
+                "echo CONC_{id} > /mnt/c-{id}; sleep 0.05; \
+                 for j in 0 1 2 3; do \
+                   if [ \"$j\" != \"{id}\" ] && [ -e \"/mnt/c-$j\" ]; then exit 42; fi; \
+                 done; \
+                 cat /mnt/c-{id}"
+            );
+            let out = Command::new(&bin)
+                .env("COWSH_HOME", &home)
+                .env("COWSH_KERNEL", &kernel)
+                .env("COWSH_INITRD", &initrd)
+                .args(["pool", "exec", "-s", "blkpool", "--no-fallback", "-c", &cmd])
+                .output()
+                .expect("concurrent blk pool exec");
+            assert!(
+                out.status.success(),
+                "concurrent blk pool worker {id} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                format!("CONC_{id}")
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    env.wait_idle_for("blkpool", 4);
+    let p2 = env.run_ok(&[
+        "pool",
+        "exec",
+        "-s",
+        "blkpool",
+        "--no-fallback",
+        "-c",
+        "test ! -e /mnt/c-0 && test ! -e /mnt/c-1 && echo POOL_CLEAN",
+    ]);
+    assert_eq!(p2.trim(), "POOL_CLEAN");
+    assert_eq!(
+        fs::read_dir(home.join("tmp")).unwrap().count(),
+        0,
+        "pooled virtio-blk workers leaked temp ext4 clones"
+    );
+
+    // `--keep-disk` must bypass pool, preserve clone in tmp/, and print its path to stderr.
+    let kept_res = env
+        .base_cmd()
+        .args([
+            "-s",
+            "blkpool",
+            "--keep-disk",
+            "-c",
+            "echo KEPT_FROM_CLI > /mnt/cli.txt",
+        ])
+        .output()
+        .expect("run --keep-disk");
+    assert!(
+        kept_res.status.success(),
+        "--keep-disk failed: {}",
+        String::from_utf8_lossy(&kept_res.stderr)
+    );
+    let kept_err = String::from_utf8_lossy(&kept_res.stderr);
+    let kept_path = kept_err
+        .lines()
+        .find_map(|line| line.strip_prefix("Preserved CoW disk clone at "))
+        .expect("expected preserved CoW disk clone message on stderr");
+    let cold_read = env.run_ok(&["--cold", "--disk", kept_path, "-c", "cat /mnt/cli.txt"]);
+    assert_eq!(cold_read.trim(), "KEPT_FROM_CLI");
+
+    env.run_ok(&["pool", "stop", "blkpool"]);
+    let post_verify = env.run_ok(&["snapshot", "verify", "blkpool"]);
+    assert!(post_verify.contains("base.ext4 SHA-256:"));
 }

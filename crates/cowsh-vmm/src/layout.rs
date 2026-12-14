@@ -34,6 +34,12 @@ pub const VIRTIO_VSOCK_HOST_CID: u64 = 2;
 pub const VIRTIO_VSOCK_GUEST_CID: u64 = 3;
 pub const VSOCK_CONTROL_PORT: u32 = 1024;
 
+/// VirtIO-blk device in MMIO slot 1 (SPI 17, INTID 49).
+pub const VIRTIO_BLK_BASE: u64 = VIRTIO_MMIO_BASE + VIRTIO_MMIO_SLOT_SIZE;
+pub const VIRTIO_BLK_SIZE: u64 = VIRTIO_MMIO_SLOT_SIZE;
+pub const VIRTIO_BLK_SPI: u32 = VIRTIO_MMIO_SPI_BASE + 1;
+pub const VIRTIO_BLK_INTID: u32 = 32 + VIRTIO_BLK_SPI; // 49
+
 /// Guest RAM base IPA and default size (128 MB).
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const DEFAULT_RAM_SIZE: usize = 128 * 1024 * 1024;

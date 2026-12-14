@@ -106,6 +106,16 @@ impl VirtqChain {
         }
         Ok(written)
     }
+
+    pub fn write_last_byte(&self, mem: &mut GuestMemory, value: u8) -> io::Result<()> {
+        let Some(&(addr, len)) = self.writable.iter().rev().find(|&&(_, l)| l > 0) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "virtqueue writable chain has no byte for status",
+            ));
+        };
+        mem.write_at_ipa(addr + u64::from(len - 1), &[value])
+    }
 }
 
 #[derive(Debug, Clone)]

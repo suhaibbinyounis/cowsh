@@ -1,5 +1,7 @@
 pub mod devices;
+pub mod disk;
 pub mod exit;
+pub mod ext4;
 pub mod layout;
 pub mod loader;
 pub mod memory;
@@ -8,6 +10,7 @@ pub mod sha256;
 pub mod snapshot;
 
 use std::fmt::Write as _;
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -23,10 +26,12 @@ use cowsh_fdt::machine::{MachineFdtConfig, VirtioMmioSlot, build_machine_fdt};
 use cowsh_hv::{Gic, MemoryFlags, Reg, Vcpu, VcpuExit, Vm, VmConfig, gic_icc_reg, sys_reg};
 
 use crate::devices::DeviceBus;
+use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
 use crate::exit::{RunExit, handle_exit};
+use crate::ext4::{create_ext4_image, validate_disk_size};
 use crate::layout::{
-    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI,
-    VSOCK_CONTROL_PORT,
+    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE,
+    VIRTIO_BLK_SPI, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
 };
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
@@ -35,10 +40,10 @@ use crate::protocol::{
     VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDIN, VS_FRAME_STDIN_EOF, VS_FRAME_WAKE, WakeMode,
     WakePacket,
 };
-use crate::sha256::sha256_hex;
+use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::snapshot::{
-    FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotLock, SnapshotManifest, SnapshotState,
-    VcpuSnapshot, open_snapshot_for_thaw, open_snapshot_unlocked, write_snapshot_locked,
+    FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotManifest, SnapshotStaging, SnapshotState,
+    StagedFreeze, VcpuSnapshot, open_snapshot_for_thaw,
 };
 
 const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
@@ -86,6 +91,9 @@ pub struct RunIo {
     pub cancel_fds: Vec<RawFd>,
     pub signal_fd: Option<RawFd>,
     pub resize_fd: Option<RawFd>,
+    pub cold_disk: Option<PathBuf>,
+    pub disk_tmp_dir: Option<PathBuf>,
+    pub keep_disk: bool,
     pub timeout: Option<Duration>,
     pub trace_startup: Option<Instant>,
 }
@@ -100,6 +108,9 @@ impl Default for RunIo {
             cancel_fds: Vec::new(),
             signal_fd: None,
             resize_fd: None,
+            cold_disk: None,
+            disk_tmp_dir: None,
+            keep_disk: false,
             timeout: None,
             trace_startup: None,
         }
@@ -291,7 +302,7 @@ impl Machine {
         }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= crate::layout::VIRTIO_VSOCK_INTID
+            || spi_end <= VIRTIO_BLK_INTID
             || params.vtimer_intid == 0
         {
             return Err(io::Error::new(
@@ -395,8 +406,12 @@ impl Machine {
         self.vcpu
             .set_vtimer_mask(state.vtimer_masked)
             .map_err(io::Error::other)?;
-        self.devices
-            .restore_state(state.uart0, state.uart1, state.vsock.as_ref());
+        self.devices.restore_state(
+            state.uart0,
+            state.uart1,
+            state.vsock.as_ref(),
+            state.blk.as_ref(),
+        );
         self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
     }
@@ -529,10 +544,19 @@ impl Machine {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub enum FreezeDisk {
+    #[default]
+    None,
+    File(PathBuf),
+    CreateMb(u64),
+}
+
 pub struct FreezeOptions {
     pub stdout: Box<dyn Write + Send>,
     pub kernel_file: Option<PathBuf>,
     pub initrd_file: Option<PathBuf>,
+    pub disk: FreezeDisk,
     pub if_exists: IfExists,
 }
 
@@ -542,6 +566,7 @@ impl Default for FreezeOptions {
             stdout: Box::new(io::stdout()),
             kernel_file: None,
             initrd_file: None,
+            disk: FreezeDisk::None,
             if_exists: IfExists::Error,
         }
     }
@@ -592,28 +617,28 @@ pub fn boot_and_freeze_with_options(
     ram_size: usize,
     options: FreezeOptions,
 ) -> io::Result<SnapshotManifest> {
-    let _lock = SnapshotLock::acquire_for_dir(snapshot_dir)?;
     let params = Gic::parameters().map_err(io::Error::other)?;
     let gic_compat = SnapshotGicCompat::from(&params);
+    let staging = match SnapshotStaging::begin(snapshot_dir, &gic_compat, options.if_exists)? {
+        StagedFreeze::KeptExisting(manifest) => return Ok(*manifest),
+        StagedFreeze::Active(staging) => staging,
+    };
 
-    if snapshot_dir.exists() {
-        match options.if_exists {
-            IfExists::Error => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "snapshot {} already exists; remove it (`cowsh snapshot rm ...`) or pass `--force`",
-                        snapshot_dir.display()
-                    ),
-                ));
-            }
-            IfExists::KeepExisting => {
-                let opened = open_snapshot_unlocked(snapshot_dir, Some(&gic_compat))?;
-                return Ok(opened.manifest);
-            }
-            IfExists::Replace => {}
+    let staged_disk_path = staging.staging_dir().join("base.ext4");
+    let staged_disk = match &options.disk {
+        FreezeDisk::None => None,
+        FreezeDisk::File(src) => {
+            let len = clone_or_copy_to_staging(src, &staged_disk_path)?;
+            Some((staged_disk_path.clone(), len))
         }
-    }
+        FreezeDisk::CreateMb(mb) => {
+            let len = mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--disk-size overflow")
+            })?;
+            create_ext4_image(&staged_disk_path, len)?;
+            Some((staged_disk_path.clone(), len))
+        }
+    };
 
     let kernel_sha256 = Some(sha256_hex(kernel_image));
     let initramfs_sha256 = initrd.map(sha256_hex);
@@ -623,10 +648,15 @@ pub fn boot_and_freeze_with_options(
         initrd,
         ram_size,
         params,
+        staged_disk.is_some(),
         options.stdout,
         Box::new(io::sink()),
         Box::new(io::sink()),
     )?;
+    if let Some((ref disk_path, disk_len)) = staged_disk {
+        let disk_file = OpenOptions::new().read(true).write(true).open(disk_path)?;
+        machine.devices.blk.attach_disk(disk_file, disk_len, false);
+    }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -639,6 +669,7 @@ pub fn boot_and_freeze_with_options(
     match machine.run(None, false, None, None, None)? {
         RunExit::Freeze => {
             machine.devices.uart0.set_muted(false);
+            machine.devices.blk.flush_backing()?;
             let vcpu =
                 VcpuSnapshot::capture(&machine.vcpu, &machine.gic).map_err(io::Error::other)?;
             let mailbox_ipa =
@@ -648,6 +679,12 @@ pub fn boot_and_freeze_with_options(
                 .uart1
                 .vsock_ready()
                 .then(|| machine.devices.vsock.snapshot());
+            let blk = machine
+                .devices
+                .blk
+                .is_attached()
+                .then(|| machine.devices.blk.snapshot());
+            machine.devices.blk.detach_and_flush()?;
             let state = SnapshotState::capture(
                 machine.memory.size(),
                 host_ticks(),
@@ -659,16 +696,30 @@ pub fn boot_and_freeze_with_options(
                 machine.devices.uart0.snapshot(),
                 machine.devices.uart1.uart.snapshot(),
                 vsock,
+                blk,
             );
+            let (disk_file, disk_sha256, disk_size) =
+                if let Some((ref disk_path, disk_len)) = staged_disk {
+                    (
+                        Some("base.ext4"),
+                        Some(sha256_file_hex(disk_path)?),
+                        Some(disk_len),
+                    )
+                } else {
+                    (None, None, None)
+                };
             let meta = FreezeMetadata {
                 gic: gic_compat,
                 kernel_sha256,
                 initramfs_sha256,
                 kernel_file: options.kernel_file.as_deref(),
                 initrd_file: options.initrd_file.as_deref(),
+                disk_file,
+                disk_sha256,
+                disk_size,
                 if_exists: options.if_exists,
             };
-            write_snapshot_locked(snapshot_dir, &machine.memory, &state, &meta)
+            staging.commit(&machine.memory, &state, &meta)
         }
         RunExit::Shutdown(code) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -699,14 +750,26 @@ pub fn cold_boot_and_run_with_io(
     io_cfg: RunIo,
 ) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
+    let cold_disk = if let Some(ref disk_path) = io_cfg.cold_disk {
+        let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
+        let len = file.metadata()?.len();
+        validate_disk_size(len)?;
+        Some((file, len))
+    } else {
+        None
+    };
     let (mut machine, loaded) = boot_machine(
         kernel_image,
         initrd,
         ram_size,
+        cold_disk.is_some(),
         io_cfg.stdout,
         Box::new(io::sink()),
         io_cfg.stderr,
     )?;
+    if let Some((disk_file, disk_len)) = cold_disk {
+        machine.devices.blk.attach_disk(disk_file, disk_len, false);
+    }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -752,7 +815,7 @@ pub fn cold_boot_and_run_with_io(
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
 
-    run_machine_session(
+    let code = run_machine_session(
         &mut machine,
         vsock_active,
         io_cfg.enable_stdin,
@@ -762,13 +825,16 @@ pub fn cold_boot_and_run_with_io(
         io_cfg.resize_fd,
         deadline,
         None,
-    )
+    )?;
+    machine.devices.blk.detach_and_flush()?;
+    Ok(code)
 }
 
 fn boot_machine(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
+    attach_blk: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
@@ -779,23 +845,43 @@ fn boot_machine(
         initrd,
         ram_size,
         params,
+        attach_blk,
         uart_stdout,
         vsock_stdout,
         vsock_stderr,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn boot_machine_with_params(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
     params: cowsh_hv::GicParams,
+    attach_blk: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
     let mut memory = GuestMemory::allocate_anonymous(RAM_BASE, ram_size)?;
     let bootargs = std::env::var("COWSH_BOOTARGS").unwrap_or_else(|_| DEFAULT_BOOTARGS.to_owned());
+    let virtio_slots = [
+        VirtioMmioSlot {
+            base: VIRTIO_VSOCK_BASE,
+            size: VIRTIO_VSOCK_SIZE,
+            spi: VIRTIO_VSOCK_SPI,
+        },
+        VirtioMmioSlot {
+            base: VIRTIO_BLK_BASE,
+            size: VIRTIO_BLK_SIZE,
+            spi: VIRTIO_BLK_SPI,
+        },
+    ];
+    let active_slots = if attach_blk {
+        &virtio_slots[..]
+    } else {
+        &virtio_slots[..1]
+    };
     let loaded = load_linux_and_fdt(
         &mut memory,
         kernel_image,
@@ -814,11 +900,7 @@ fn boot_machine_with_params(
                 uart0_spi: crate::layout::UART0_SPI,
                 uart1_base: crate::layout::UART1_BASE,
                 uart1_spi: crate::layout::UART1_SPI,
-                virtio_mmio: &[VirtioMmioSlot {
-                    base: VIRTIO_VSOCK_BASE,
-                    size: VIRTIO_VSOCK_SIZE,
-                    spi: VIRTIO_VSOCK_SPI,
-                }],
+                virtio_mmio: active_slots,
                 initrd_start,
                 initrd_end,
                 bootargs: &bootargs,
@@ -827,6 +909,18 @@ fn boot_machine_with_params(
     )?;
     let machine = Machine::new(memory, params, uart_stdout, vsock_stdout, vsock_stderr)?;
     Ok((machine, loaded))
+}
+
+fn default_disk_tmp_dir(snapshot_dir: &Path) -> PathBuf {
+    if snapshot_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|name| name == std::ffi::OsStr::new("snapshots"))
+        && let Some(home) = snapshot_dir.parent().and_then(Path::parent)
+    {
+        return home.join("tmp");
+    }
+    std::env::temp_dir()
 }
 
 /// A restored Hypervisor.framework VM parked cleanly at the snapshot point, waiting for
@@ -840,6 +934,7 @@ pub struct PrewarmedVm {
     saved_vtimer_offset: u64,
     host_freeze_tick: u64,
     vsock_active: bool,
+    preserved_disk_path: Option<PathBuf>,
     trace: Option<StartupTrace>,
 }
 
@@ -847,6 +942,17 @@ impl PrewarmedVm {
     /// Opens `snapshot_dir`, creates the CoW memory mapping and Hypervisor VM/GIC/vCPU,
     /// and restores architectural state without entering `hv_vcpu_run`.
     pub fn prepare(snapshot_dir: &Path, trace_startup: Option<Instant>) -> io::Result<Self> {
+        Self::prepare_with_disk(snapshot_dir, trace_startup, None, false)
+    }
+
+    /// Opens `snapshot_dir`, creates private CoW memory and optional APFS `clonefile(2)` disk
+    /// mappings, creates the Hypervisor VM/GIC/vCPU, and restores architectural state.
+    pub fn prepare_with_disk(
+        snapshot_dir: &Path,
+        trace_startup: Option<Instant>,
+        disk_tmp_dir: Option<&Path>,
+        keep_disk: bool,
+    ) -> io::Result<Self> {
         let mut trace = trace_startup.map(|t0| StartupTrace {
             cli_ms: elapsed_ms(t0),
             ..StartupTrace::default()
@@ -861,7 +967,7 @@ impl PrewarmedVm {
         }
 
         let gic_compat = SnapshotGicCompat::from(&params);
-        let (manifest, state, memory) = {
+        let (manifest, state, memory, cloned_disk) = {
             let t_open = trace.as_ref().map(|_| Instant::now());
             let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
             if let Some(ref mut tr) = trace
@@ -877,13 +983,21 @@ impl PrewarmedVm {
                 &opened.memory_file,
                 opened.manifest.ram_size as usize,
             )?;
+            let cloned_disk = if let Some(ref src_disk) = opened.disk_file {
+                let tmp_dir = disk_tmp_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| default_disk_tmp_dir(snapshot_dir));
+                Some(clone_disk_for_run(src_disk, &tmp_dir, keep_disk)?)
+            } else {
+                None
+            };
             if let Some(ref mut tr) = trace
                 && let Some(t) = t_mmap
             {
                 tr.mmap_cow_ms = elapsed_ms(t);
             }
-            // Release LOCK_SH once base.mem is mmap'd MAP_PRIVATE onto the validated file descriptor.
-            (opened.manifest, opened.state, memory)
+            // Release LOCK_SH once base.mem is mmap'd and base.ext4 is cloned via fclonefileat.
+            (opened.manifest, opened.state, memory, cloned_disk)
         };
 
         let mut machine = Machine::new_traced(
@@ -894,6 +1008,12 @@ impl PrewarmedVm {
             Box::new(io::sink()),
             trace.as_mut(),
         )?;
+        let preserved_disk_path = if let Some(disk) = cloned_disk {
+            machine.devices.blk.attach_disk(disk.file, disk.len, false);
+            disk.preserved_path
+        } else {
+            None
+        };
         machine.restore_state(&state, trace.as_mut())?;
 
         Ok(Self {
@@ -902,6 +1022,7 @@ impl PrewarmedVm {
             saved_vtimer_offset: state.vtimer_offset,
             host_freeze_tick: state.host_freeze_tick,
             vsock_active: state.vsock.is_some(),
+            preserved_disk_path,
             trace,
         })
     }
@@ -912,6 +1033,10 @@ impl PrewarmedVm {
 
     pub fn vsock_active(&self) -> bool {
         self.vsock_active
+    }
+
+    pub fn preserved_disk_path(&self) -> Option<&Path> {
+        self.preserved_disk_path.as_deref()
     }
 
     /// Re-synchronizes virtual timer drift relative to dispatch time, injects `wake`,
@@ -976,6 +1101,9 @@ impl PrewarmedVm {
             self.trace.as_mut(),
         )?;
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
+        if self.preserved_disk_path.is_some() {
+            let _ = self.machine.devices.blk.detach_and_flush();
+        }
         drop(self.machine);
         let report = self.trace.take().map(|mut tr| {
             if let Some(t) = t_drop {
@@ -1001,12 +1129,26 @@ pub fn thaw_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
-    let vm = PrewarmedVm::prepare(snapshot_dir, io_cfg.trace_startup)?;
+    thaw_and_run_with_disk_outcome(snapshot_dir, wake, io_cfg).map(|(code, _)| code)
+}
+
+pub fn thaw_and_run_with_disk_outcome(
+    snapshot_dir: &Path,
+    wake: WakePacket,
+    io_cfg: RunIo,
+) -> io::Result<(i32, Option<PathBuf>)> {
+    let vm = PrewarmedVm::prepare_with_disk(
+        snapshot_dir,
+        io_cfg.trace_startup,
+        io_cfg.disk_tmp_dir.as_deref(),
+        io_cfg.keep_disk,
+    )?;
+    let preserved = vm.preserved_disk_path().map(Path::to_path_buf);
     let (code, trace_report) = vm.run_traced(wake, io_cfg, "thaw")?;
     if let Some(report) = trace_report {
         eprint!("{report}");
     }
-    Ok(code)
+    Ok((code, preserved))
 }
 
 fn validated_mailbox_ipa(memory: &GuestMemory, raw_ipa: Option<u64>) -> Option<u64> {
