@@ -19,19 +19,19 @@ function statsHero() {
   return `
 <div class="stat-grid" role="region" aria-label="Measured Apple M4 latency summary (v0.3.0)">
   <div class="stat-card">
-    <span class="stat-value">14.6 ms</span>
+    <span class="stat-value">12.8 ms</span>
     <span class="stat-label">Daemonless CoW thaw</span>
-    <span class="stat-sub">5.1x faster than cold</span>
+    <span class="stat-sub">5.8x faster than cold</span>
   </div>
   <div class="stat-card stat-card-accent">
-    <span class="stat-value">3.9 ms</span>
+    <span class="stat-value">2.3 ms</span>
     <span class="stat-label">Pooled direct socket</span>
-    <span class="stat-sub">7.4 ms pooled CLI</span>
+    <span class="stat-sub">6.7 ms pooled CLI</span>
   </div>
   <div class="stat-card">
-    <span class="stat-value">73.5 ms</span>
+    <span class="stat-value">74.0 ms</span>
     <span class="stat-label">Cold Linux boot</span>
-    <span class="stat-sub">230 ms initial freeze</span>
+    <span class="stat-sub">216 ms initial freeze</span>
   </div>
   <div class="stat-card">
     <span class="stat-value">No daemon</span>
@@ -45,7 +45,7 @@ function lifecycleDiagram() {
   return `
 <figure class="wiki-diagram" role="region" aria-label="Freeze and Copy-on-Write Thaw Lifecycle">
   <div class="arch-band">
-    <p class="arch-eyebrow">1. Freeze once · <code>cowsh freeze</code> (~230 ms; or <code>--from-running</code> / <code>--from-snapshot</code>)</p>
+    <p class="arch-eyebrow">1. Freeze once · <code>cowsh freeze</code> (~216 ms; or <code>--from-running</code> / <code>--from-snapshot</code>)</p>
     <ol class="arch-steps">
       <li class="arch-node arch-node-accent">
         <strong>1. Boot Linux</strong>
@@ -71,7 +71,7 @@ function lifecycleDiagram() {
   </div>
 
   <div class="arch-band">
-    <p class="arch-eyebrow">2. Thaw per command · <code>cowsh -c "..."</code> (14.6 ms daemonless / 3.9 ms pooled)</p>
+    <p class="arch-eyebrow">2. Thaw per command · <code>cowsh -c "..."</code> (12.8 ms daemonless / 2.3 ms pooled)</p>
     <ol class="arch-steps">
       <li class="arch-node arch-node-strong">
         <strong>1. CoW attach</strong>
@@ -171,31 +171,31 @@ function benchmarksDiagram() {
       <dt>Cold Boot (<code>--cold</code>)</dt>
       <dd>
         <div class="bar-track"><span class="bar-fill bar-cold" style="width: 100%"></span></div>
-        <span class="bar-val">73.5 ms <small>(p95 80.9 ms)</small></span>
+        <span class="bar-val">74.0 ms <small>(p95 77.6 ms)</small></span>
       </dd>
     </div>
     <div class="bar-row">
       <dt>Daemonless CoW Thaw (<code>COWSH_NO_POOL=1</code>)</dt>
       <dd>
-        <div class="bar-track"><span class="bar-fill bar-thaw" style="width: 19.9%"></span></div>
-        <span class="bar-val">14.6 ms <small>(5.1x faster · p95 19.3 ms)</small></span>
+        <div class="bar-track"><span class="bar-fill bar-thaw" style="width: 17.3%"></span></div>
+        <span class="bar-val">12.8 ms <small>(5.8x faster · p95 14.6 ms)</small></span>
       </dd>
     </div>
     <div class="bar-row">
       <dt>Pooled CLI (<code>cowsh -c true</code>)</dt>
       <dd>
-        <div class="bar-track"><span class="bar-fill bar-pool-cli" style="width: 10.1%"></span></div>
-        <span class="bar-val">7.4 ms <small>(10.0x faster · p95 8.1 ms)</small></span>
+        <div class="bar-track"><span class="bar-fill bar-pool-cli" style="width: 9.1%"></span></div>
+        <span class="bar-val">6.7 ms <small>(11.0x faster · p95 7.0 ms)</small></span>
       </dd>
     </div>
     <div class="bar-row">
       <dt>Pooled Direct Socket (<code>PoolClient</code>)</dt>
       <dd>
-        <div class="bar-track"><span class="bar-fill bar-pool-sock" style="width: 5.3%"></span></div>
-        <span class="bar-val">3.9 ms <small>(18.9x faster · 75/100 pool hits)</small></span>
+        <div class="bar-track"><span class="bar-fill bar-pool-sock" style="width: 3.1%"></span></div>
+        <span class="bar-val">2.3 ms <small>(31.5x faster · 96/100 pool hits)</small></span>
       </dd>
     </div>
   </dl>
-  <figcaption>Figure 4: Grounded from <code>benchmarks/latest-interleaved.csv</code> (2026-12-14).</figcaption>
+  <figcaption>Figure 4: Grounded from <code>benchmarks/latest-interleaved.csv</code> (2026-12-14, commit <code>a0da3c5</code>).</figcaption>
 </figure>`.trim();
 }

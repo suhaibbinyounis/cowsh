@@ -22,21 +22,21 @@ Measured **2026-12-14** on **Apple M4**, **macOS 27.2.1** (`26B131`), guest **Li
 
 | Mode | Median (p50) | p95 | p99 | Speedup vs. cold |
 | :--- | ---: | ---: | ---: | ---: |
-| **Pooled direct socket (`PoolClient`)** | **3.9 ms** | **7.3 ms** | **7.5 ms** | **18.9x** (`75/100` pool hits) |
-| **Pooled CLI (`cowsh -c true`)** | **7.4 ms** | **8.1 ms** | **8.6 ms** | **10.0x** |
-| **Daemonless CoW thaw (`COWSH_NO_POOL=1`)** | **14.6 ms** | **19.3 ms** | **27.7 ms** | **5.1x** |
-| **Cold boot (`--cold`)** | **73.5 ms** | **80.9 ms** | **121.8 ms** | `1.0x` |
-| **Initial freeze (`cowsh freeze`)** | **230 ms** | — | — | One-time (`29M` sparse `base.mem`) |
+| **Pooled direct socket (`PoolClient`)** | **2.3 ms** | **2.9 ms** | **5.8 ms** | **31.5x** (`96/100` pool hits) |
+| **Pooled CLI (`cowsh -c true`)** | **6.7 ms** | **7.0 ms** | **7.1 ms** | **11.0x** |
+| **Daemonless CoW thaw (`COWSH_NO_POOL=1`)** | **12.8 ms** | **14.6 ms** | **14.8 ms** | **5.8x** |
+| **Cold boot (`--cold`)** | **74.0 ms** | **77.6 ms** | **80.7 ms** | `1.0x` |
+| **Initial freeze (`cowsh freeze`)** | **216 ms** | — | — | One-time (`29M` sparse `base.mem`) |
 
 Cold and thaw runs interleave pairwise (`n=100`, alternating which runs first). Percentiles (`p95`, `p99`) use nearest rank; even-sized medians average the two middle samples.
 
-### Post-optimization M4 verification (`v0.3.0`, commit `a0da3c5`, 2026-12-14)
+### Pool lifecycle & warm trace (`v0.3.0`, commit `a0da3c5`, 2026-12-14)
 
-Measured on the same Apple M4 after enabling fat LTO + `panic = "abort"`, event-driven `WfiWake` / `io_pending` exit gating, stack-allocated `SegList`, zero-copy `virtio-blk`/`virtio-vsock`, and `posix_spawn` + `kqueue` pool lifecycle:
+Measured on the same Apple M4 (`benchmarks/pool-lifecycle.csv`, `runs=5` per pool size, and `cowsh --trace-startup -c "true"`):
 
-* **Built-in `cowsh bench --iters 20`:** Cold boot median **72.4 ms** (p95 **76.0 ms**, min **69.5 ms**); daemonless CoW thaw median **13.8 ms** (min **12.0 ms**, p95 **14.9 ms**, **5.2x** speedup vs. cold).
-* **Warm-cache `--trace-startup -c "echo hi"`:** `vcpu_run` **2.011 ms**, `total_in_process` **6.186 ms**, `minflt=1300`, `maxrss=14.80 MiB` (down from 2.294–2.733 ms `vcpu_run`, `minflt=1313`, `maxrss=15.03 MiB` before `a0da3c5`).
-* **Pool shutdown (`cowsh pool stop`, 3 runs per pool size):** Median **7.46 ms** (size 4), **8.10 ms** (size 8), and **9.87 ms** (size 1) with `kqueue` `EVFILT_PROC`/`NOTE_EXIT`, down from **16.09–16.54 ms** in the `2026-12-13` baseline.
+* **Pool shutdown (`cowsh pool stop`, `kqueue` `EVFILT_PROC`/`NOTE_EXIT`):** Median complete shutdown **8.43–9.66 ms** across pool sizes `1`, `2`, `4`, and `8` (`9.66 ms` at size 1, `8.43 ms` at size 2, `9.02 ms` at size 4, `9.21 ms` at size 8), down from **16.09–16.54 ms** in the `2026-12-13` baseline.
+* **Warm pooled trace (`COWSH_TRACE_STARTUP=1 cowsh -c "true"`):** `pool_client_e2e` **2.878 ms** (`client_to_coord_ipc=0.046 ms`, `coord_dispatch=0.018 ms`, `coord_to_worker_ipc=0.024 ms`, `worker_in_proc_span=2.638 ms`, `vcpu_run=2.287 ms`, `exits=10`, `minflt=1189`, `majflt=0`).
+* **Serial warm pool (`4 x 1`, `n=60`):** **373.2 ops/s**, `100%` pool hits, `p50=2.6 ms`, `p95=3.0 ms`, `p99=3.1 ms`.
 
 ### Run your own benchmarks
 

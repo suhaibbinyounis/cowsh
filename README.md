@@ -288,11 +288,11 @@ cowsh --trace-startup -c "true"
 
 <!-- BENCHMARKS:START -->
 > **Latest Benchmark Callout** (`cowsh v0.3.0`, `Apple M4`, macOS `27.2.1`, `2026-12-14`):
-> - **Pooled direct socket (`cowsh pool` worker):** **3.9 ms** median / **7.3 ms** p95 / **7.5 ms** p99 (**18.9x** faster than cold boot, `n=100`, `75/100` pool hits)
-> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **7.4 ms** median / **8.1 ms** p95 / **8.6 ms** p99 (**10.0x** faster than cold boot, `n=100`)
-> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **14.6 ms** median / **19.3 ms** p95 / **27.7 ms** p99 (**5.1x** faster than cold boot, `n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **73.5 ms** median / **80.9 ms** p95 / **121.8 ms** p99 (`n=100`)
-> - **Initial snapshot freeze (`cowsh freeze`):** **230 ms** one-time setup (sparse `base.mem`: `29M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> - **Pooled direct socket (`cowsh pool` worker):** **2.3 ms** median / **2.9 ms** p95 / **5.8 ms** p99 (**31.5x** faster than cold boot, `n=100`, `96/100` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **6.7 ms** median / **7.0 ms** p95 / **7.1 ms** p99 (**11.0x** faster than cold boot, `n=100`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **12.8 ms** median / **14.6 ms** p95 / **14.8 ms** p99 (**5.8x** faster than cold boot, `n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **74.0 ms** median / **77.6 ms** p95 / **80.7 ms** p99 (`n=100`)
+> - **Initial snapshot freeze (`cowsh freeze`):** **216 ms** one-time setup (sparse `base.mem`: `29M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 > - Raw samples: [`latest-interleaved.csv`](benchmarks/latest-interleaved.csv) (cold, thaw, pool CLI, direct pool); run metadata: [`latest-interleaved.metadata.json`](benchmarks/latest-interleaved.metadata.json)
 <!-- BENCHMARKS:END -->
 
