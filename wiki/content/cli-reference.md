@@ -43,9 +43,9 @@ Omitting `-c` starts an interactive Linux shell inside the guest; `-c COMMAND` e
 | `--disk PATH` | None | Attach an ext4/ext2 image during `--cold` (for CoW snapshots, use `freeze --disk` once). |
 | `--keep-disk` | `false` | Keep the APFS CoW disk clone under `$COWSH_HOME/tmp/run-*.ext4` and print its path on exit. |
 | `-m`, `--memory MB` | `128` | Guest RAM in MiB (`1..=16384`) for cold runs. |
-| `--cpus N` | `1` | Guest vCPU count (`1..=8`) for `--cold` or `freeze`. |
+| `--cpus N` | `1` | Guest vCPU count (`1..=8`). Requires `--cold` on runs (thawed snapshots use their saved topology). |
 | `--net` | `false` | Enable pure-Rust user-space NAT (`eth0` at `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`). Bypasses pool. |
-| `-p`, `--publish HOST:GUEST` | None | Forward host `127.0.0.1:HOST` TCP port to guest `GUEST` (implies `--net`, repeatable). |
+| `-p`, `--publish SPEC` | None | Forward `127.0.0.1:HOST` TCP port to guest (`HOST:GUEST` or `PORT`, non-zero; implies `--net`, repeatable). |
 | `-T`, `--timeout SECS` | None | Cancel guest execution if runtime exceeds `SECS` (`(0, 86400.0]`). |
 | `--trace-startup` | `false` | Print per-stage latency, VM exits, IPC ticks, and `rusage` counters to `stderr`. |
 
@@ -63,8 +63,8 @@ cowsh freeze pybox-branch --from-snapshot pybox -c "python3 -m http.server 8000 
 * **`-f`, `--force`**: Atomically swap an existing snapshot (`renamex_np(RENAME_SWAP)`) and signal active pools to reload.
 * **`--disk PATH` vs `--disk-size MB`**: Attach an existing ext4 image or generate a fresh sparse one (`1..=65536` MiB). These two flags cannot be used together.
 * **`--cpus N`**: Freeze `1..=8` vCPUs (`MPIDR_EL1` + GICv3 SMP redistributors + PSCI). Subsequent thaws restore the saved vCPU topology automatically.
-* **`--from-running` & `--from-snapshot BASE`**: Run interactive (omit `-c`) or scripted (`-c COMMAND`) setup—including starting resident background processes or installing files—then freeze live memory + disk on setup exit (`0`). Setup failures abort cleanly without publishing partial snapshots.
-* **`--net` / `-p HOST:GUEST`**: Enable networking during `--from-running` / `--from-snapshot` setup.
+* **`--from-running` & `--from-snapshot BASE`**: Run interactive (omit `-c`) or scripted (`-c COMMAND`) setup—including starting resident background processes or installing files—then freeze live memory + disk on setup exit (`0`). Setup failures abort cleanly without publishing partial snapshots. `-c`, `-T/--timeout`, `--net`, and `-p/--publish` on `freeze` require `--from-running` or `--from-snapshot`, and `--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, or `--cpus` (it inherits the parent snapshot topology).
+* **`--net` / `-p SPEC`**: Enable networking during `--from-running` / `--from-snapshot` setup.
 * **`-k`, `--kernel PATH` / `--initrd PATH`**: Use a custom kernel or initramfs instead of `~/.cowsh/kernels/linux-arm64/`.
 
 ### `cowsh snapshot`, `cowsh diff` & `cowsh disk`
@@ -72,11 +72,11 @@ cowsh freeze pybox-branch --from-snapshot pybox -c "python3 -m http.server 8000 
 * `cowsh snapshot list` (`ls`): Show saved snapshots, sizes, and creation dates.
 * `cowsh snapshot inspect NAME`: Print parsed `manifest.json` metadata and hashes.
 * `cowsh snapshot verify NAME`: Acquire a shared lock, check for symlinks, and recompute full SHA-256 digests + `COWSHST7` CRC-32.
-* `cowsh snapshot commit NAME CLONE [--keep-clone]`: Commit changes from an `ext4` clone into `NAME` (atomically replacing via `--force` semantics while validating clone paths inside `$COWSH_HOME/tmp` unless overridden safely).
+* `cowsh snapshot commit NAME CLONE [--keep-clone]`: Commit an updated `ext4` clone back into an existing disk-backed snapshot `NAME` (re-freezing atomically via `--force` while preserving `ram_size` and `vcpu_count`). Clones inside `$COWSH_HOME/tmp/` are removed on commit unless `--keep-clone` is passed.
 * `cowsh snapshot rm NAME`: Atomically trash and remove a snapshot directory.
-* `cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]`: Compare a `--keep-disk` clone's ext4 tree against `BASE` (without mounting), optionally emitting unified text diffs, JSON output, committing into `BASE`, or deleting `CLONE`.
+* `cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]`: Compare a `--keep-disk` clone's ext4 tree against `BASE` (snapshot name or `.ext4` path) without mounting, optionally emitting unified text diffs (`-p`/`--patch`), JSON, committing into `BASE`, or deleting `CLONE` (`--commit` and `--discard` are mutually exclusive).
 * `cowsh disk create PATH --size MB`: Format a sparse ext4 file (`1..=65536` MiB) on macOS with zero external tools.
-* `cowsh disk discard PATH`: Safely remove a preserved clone inside `$COWSH_HOME/tmp/`.
+* `cowsh disk discard PATH`: Safely remove a validated, non-symlink ext4 clone image.
 
 ## Worker pool & benchmarks
 
@@ -102,6 +102,7 @@ cowsh freeze pybox-branch --from-snapshot pybox -c "python3 -m http.server 8000 
 | `COWSH_POOL_SIZE` | `4` (`1..=64`) | Default standby worker count when `--size` is omitted. |
 | `COWSH_NO_POOL=1` | Unset | Force daemonless direct CoW thaw even when a pool is running. |
 | `COWSH_BENCH_ITERS` | `100` | Default iteration count for `cowsh bench`. |
+| `COWSH_BOOTARGS` | Built-in `root=/dev/ram0 ...` | Override kernel command line during cold boot or `freeze`. |
 | `COWSH_TRACE_STARTUP=1` | Unset | Emit startup timing and `rusage` traces to `stderr`. |
 | `COWSH_DEBUG=1` | Unset | Print raw kernel boot console logs during `freeze` and `--cold`. |
 

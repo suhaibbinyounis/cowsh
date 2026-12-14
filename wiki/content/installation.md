@@ -31,12 +31,12 @@ Look for `kern.hv_support: 1` and `arm64`.
 
 ### Homebrew
 
-Tap the repository directly (`Formula/cowsh.rb` applies `codesign` with `entitlements.plist` during installation; add `--HEAD` to build `main` from source):
+Tap the repository directly (`Formula/cowsh.rb` applies `codesign` with `entitlements.plist` during installation). `brew install cowsh` installs the latest tagged binary release (`v0.2.0`), while `--HEAD` builds `main` (`0.3.0`, Milestone 003) from source using Rust:
 
 ```bash
 brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh
 brew install cowsh
-# Or build HEAD from main:
+# Or build Milestone 003 HEAD from main:
 # brew install --HEAD suhaibbinyounis/cowsh/cowsh
 ```
 

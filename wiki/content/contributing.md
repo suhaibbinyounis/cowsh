@@ -32,14 +32,31 @@ This guide covers the Rust workspace structure, local test commands, wiki author
 Embed `cowsh` directly inside Rust agent runtimes, test harnesses, or sandboxing orchestration using `crates/cowsh-sdk`:
 
 ```rust,no_run
-use cowsh_sdk::{Cowsh, ExecOptions, FreezeConfig};
+use cowsh_sdk::{Cowsh, ExecOptions, FreezeConfig, FreezeDisk};
 
-let client = Cowsh::open_default()?;
-client.freeze("dev", &FreezeConfig { vcpu_count: 2, disk_size_mb: Some(128), force: true, ..Default::default() })?;
-let out = client.exec("dev", "nproc && uname -r", &ExecOptions { net: true, ..Default::default() })?;
+let client = Cowsh::open()?;
+client.freeze(
+    "dev",
+    &FreezeConfig {
+        vcpu_count: 2,
+        disk: FreezeDisk::CreateMb(128),
+        force: true,
+        ..Default::default()
+    },
+)?;
+let out = client.exec(
+    "dev",
+    "nproc && uname -r",
+    &ExecOptions {
+        net: true,
+        ..ExecOptions::new()
+    },
+)?;
 ```
 
-See [`crates/cowsh-sdk/tests/sdk_e2e.rs`](https://github.com/suhaibbinyounis/cowsh/blob/main/crates/cowsh-sdk/tests/sdk_e2e.rs) for full examples including `stdin`/`stdout`/`stderr` capture, diffing, commits, and cold runs.
+Key `Cowsh` methods include `open()` / `with_home()`, `exec()` / `cold_exec()`, `freeze()` / `freeze_with_output()` (for `--from-running` / `--from-snapshot`), `list_snapshots()` / `inspect_snapshot()` / `verify_snapshot()` / `remove_snapshot()`, `start_pool()` / `pool_status()` / `stop_pool()` / `stop_all_pools()`, and `diff_disk()` / `commit_disk()` / `discard_disk()`.
+
+See [`crates/cowsh-sdk/tests/sdk_e2e.rs`](https://github.com/suhaibbinyounis/cowsh/blob/main/crates/cowsh-sdk/tests/sdk_e2e.rs) for working test examples covering `stdin`/`stdout`/`stderr` capture and snapshot management.
 
 ## Running checks & test suites
 

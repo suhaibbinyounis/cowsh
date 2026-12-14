@@ -48,7 +48,7 @@ Every frame starts with `[kind: u8][payload_len: u32 LE]`, processed incremental
 2. `payload_len`: `u32` LE
 3. `entropy`: `[u8; 64]` (fresh host `getentropy(2)`)
 4. `unix_sec` (`i64` LE), `unix_nsec` (`u32` LE)
-5. `mode` (`u8`: low bits `0..=1` encode `0 = Interactive`, `1 = Exec`, `2 = WarmSetupInteractive`, `3 = WarmSetupExec`; bit `0x80` encodes `net` opt-in), `rows` (`u16` LE), `cols` (`u16` LE)
+5. `mode` (`u8`: low bits `mode & 0x03` encode `0 = Interactive`, `1 = Exec`, `2 = WarmSetupInteractive`, `3 = WarmSetupExec`; bit `0x80` encodes `--net` opt-in), `rows` (`u16` LE), `cols` (`u16` LE)
 6. `cmd_len` (`u32` LE) + UTF-8 command bytes
 7. `env_count` (`u32` LE) + `(len: u32, UTF-8)` entries
 8. `crc32`: `u32` LE checksum across preceding bytes
@@ -57,10 +57,10 @@ Every frame starts with `[kind: u8][payload_len: u32 LE]`, processed incremental
 
 ## `virtio-net` user-space NAT (`0x0A00_8000`, Slot 2, SPI 18)
 
-`cowsh` exposes `VIRTIO_ID_NET = 1` (`VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1`) cleanly with zero privileged Apple entitlements (`com.apple.vm.networking` is not required):
+`cowsh` exposes `VIRTIO_ID_NET = 1` (`VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1`, `12`-byte virtio-net header, `2048`-byte frame limit, guest MAC `52:54:00:12:34:56`, gateway MAC `52:54:00:12:34:02`) with zero privileged Apple entitlements (`com.apple.vm.networking` is not required):
 
 * **Default offline isolation:** Without `--net` or `-p`, `WakePacket` keeps `net = false`, `cowsh-init` brings `eth0` down (even across warm snapshots), and no `NetPump` host sockets are created.
-* **Enabled networking (`--net` or `-p H:G`):** `cowsh-init` configures `eth0` at `10.0.2.15/24` with gateway `10.0.2.2` and DNS `10.0.2.3` via `AF_INET` `ioctl`s. `net_nat.rs` handles ARP, ICMP echo (`10.0.2.2`/`10.0.2.3`), DHCP, UDP/DNS forwarding, non-blocking TCP sockets (translating `10.0.2.2 -> 127.0.0.1` for safe local host services), and `-p HOST:GUEST` localhost listeners.
+* **Enabled networking (`--net` or `-p SPEC`):** `cowsh-init` configures `lo` and `eth0` at `10.0.2.15/24` with gateway `10.0.2.2` and DNS `10.0.2.3` via `AF_INET` `ioctl`s (no `AF_PACKET` required). `net_nat.rs` handles ARP, ICMP echo (`10.0.2.2` / `10.0.2.3`), DHCP, UDP forwarding (`MAX_UDP_FLOWS = 128`, DNS `10.0.2.3:53` proxied to host `/etc/resolv.conf` or `1.1.1.1`), non-blocking TCP sockets (`MAX_TCP_CONNS = 256`, translating `10.0.2.2 -> 127.0.0.1` for local host services), and `-p HOST:GUEST` localhost listeners.
 
 ## Legacy M1 fallback (PL011 + Mailbox)
 

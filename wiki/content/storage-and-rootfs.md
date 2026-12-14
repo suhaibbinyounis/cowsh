@@ -29,23 +29,24 @@ Every subsequent `cowsh -s workspace` run starts cleanly with an empty `/workspa
 
 ### Preserving, diffing & committing disk writes (`--keep-disk`, `cowsh diff`)
 
-Pass `--keep-disk` when you want to inspect, diff, or commit changes from a single isolated run back into a snapshot—all purely on macOS via `ext4_diff.rs` without mounting anything:
+Pass `--keep-disk` when you want to inspect, diff, or commit changes from a single isolated run back into a snapshot—all purely on macOS via `ext4_diff.rs` (reading ext4 extents, indirect blocks, and inline files/symlinks directly without mounting, capping unified UTF-8 text diffs at `256 KiB` / `2048` lines per file):
 
 ```bash
 cowsh -s workspace --keep-disk -c "echo artifact > /workspace/out.txt"
 # Prints preserved clone path on stderr, e.g. ~/.cowsh/tmp/run-12345.ext4
 
-# Inspect added, modified, and removed files against the base snapshot
+# Inspect added, modified, and removed files against a snapshot or baseline .ext4 file
 cowsh diff workspace ~/.cowsh/tmp/run-12345.ext4 --patch
 cowsh diff workspace ~/.cowsh/tmp/run-12345.ext4 --stat --json
 
-# Commit the updated ext4 clone atomically into a snapshot (or discard it)
-cowsh snapshot commit workspace-v2 ~/.cowsh/tmp/run-12345.ext4
+# Commit the updated ext4 clone atomically back into `workspace` (preserving RAM & vCPUs)
+cowsh snapshot commit workspace ~/.cowsh/tmp/run-12345.ext4
+# Or freeze as a new snapshot (`cowsh freeze workspace-v2 --disk <clone>`), or validate & delete:
 cowsh disk discard ~/.cowsh/tmp/run-12345.ext4
 ```
 
 > [!TIP]
-> `cowsh diff BASE CLONE --commit` and `cowsh diff BASE CLONE --discard` perform diffing followed directly by commit or clone cleanup (add `--keep-clone` to preserve the source clone under `$COWSH_HOME/tmp/`).
+> `cowsh diff BASE CLONE --commit` commits changes into the existing `BASE` snapshot and removes clones inside `$COWSH_HOME/tmp/` unless `--keep-clone` is passed; `--discard` deletes the validated non-symlink clone after printing the diff.
 
 ### Creating standalone images (`cowsh disk create`)
 

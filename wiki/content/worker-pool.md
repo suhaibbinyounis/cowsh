@@ -44,6 +44,7 @@ cowsh pool stop
 ## Reliability and failure recovery
 
 * **Nonblocking handshakes (`poll(2)`):** Up to `MAX_PENDING_CLIENTS = 128` client sockets are read nonblockingly (`MSG_DONTWAIT`) and expired after `250 ms` so one stalled client cannot block other requests or worker replenishment.
+* **Empty queue (`RESP_BUSY`):** If bursts exhaust ready workers, `cowsh` receives `RESP_BUSY` immediately and falls back to daemonless direct CoW thaw (~14.6 ms) unless `--no-fallback` is set.
 * **Daemonless bypass cases:** Invocations passing `--keep-disk`, `--net`, `-p/--publish`, `--cold`, or `COWSH_NO_POOL=1` bypass the pool automatically so network NAT sockets or preserved disk clones run cleanly in the direct VMM path.
 * **No silent retry after dispatch:** Once a worker accepts execution, the coordinator writes `RESP_DISPATCHED` (`6`). Subsequent transport failures surface as errors so guest side effects never execute twice.
 * **Live snapshot updates (`freeze --force`):** Standby workers snapshot `manifest.json` metadata when warming. Re-freezing triggers `OP_RELOAD` cleanly (and stale workers return `RESP_STALE`), while any in-flight busy worker finishes safely on its already-mapped snapshot.

@@ -19,21 +19,31 @@ keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, v
 Install the latest signed release and run your first Linux command:
 
 ```bash
-# Install via Homebrew (or curl installer below)
+# Install latest tagged release (v0.2.0) via Homebrew or curl script:
 brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh && brew install cowsh
-# Or zero-dependency script:
+# Or build latest Milestone 003 (0.3.0) directly from main HEAD:
+# brew install --HEAD suhaibbinyounis/cowsh/cowsh
+# Or zero-dependency curl installer (v0.2.0):
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 
 # First invocation downloads the verified Linux 6.12.11 bundle, freezes `default`, and runs uname
 cowsh -c "uname -a"
 ```
 
-Attach a writable Copy-on-Write scratch disk or start the optional worker pool:
+Use multi-vCPU snapshots, warm runtime branching, opt-in networking, `ext4` diff/commit, worker pools, or the embeddable [`cowsh-sdk`](./contributing/#embedding-cowsh-sdk) Rust crate:
 
 ```bash
-cowsh freeze workspace --disk-size 128
-cowsh -s workspace -c "echo isolated > /workspace/out && ls -lh /workspace"
+# Multi-vCPU + writable CoW scratch disk + diff/commit workflow
+cowsh freeze workspace --cpus 4 --disk-size 128
+cowsh -s workspace --keep-disk -c "nproc && echo isolated > /workspace/out"
+cowsh diff workspace ~/.cowsh/tmp/run-*.ext4 --patch
+cowsh snapshot commit workspace ~/.cowsh/tmp/run-*.ext4
 
+# Warm runtime snapshots & opt-in user-space NAT (`10.0.2.15/24`, gw `10.0.2.2`)
+cowsh freeze pybox --from-running -c "echo ready > /tmp/state"
+cowsh -s pybox -p 8080:80 -c "busybox httpd -f -p 80"
+
+# Optional pre-warmed worker pool
 cowsh pool start && cowsh -c "id" && cowsh pool stop
 ```
 
