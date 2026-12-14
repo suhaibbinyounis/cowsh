@@ -19,6 +19,10 @@ impl Store {
         Ok(Self { root })
     }
 
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

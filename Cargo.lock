@@ -4,9 +4,10 @@ version = 4
 
 [[package]]
 name = "cowsh-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cowsh-hv",
+ "cowsh-sdk",
  "cowsh-vmm",
  "libc",
  "serde_json",
@@ -14,15 +15,26 @@ dependencies = [
 
 [[package]]
 name = "cowsh-fdt"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "cowsh-hv"
-version = "0.2.0"
+version = "0.3.0"
+
+[[package]]
+name = "cowsh-sdk"
+version = "0.3.0"
+dependencies = [
+ "cowsh-hv",
+ "cowsh-vmm",
+ "libc",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cowsh-vmm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cowsh-fdt",
  "cowsh-hv",

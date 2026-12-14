@@ -22,7 +22,16 @@ Created by [Suhaib Bin Younis](https://suhaibbinyounis.com/) · [Personal notes]
 
 ## Release status
 
-**Latest release: [`v0.2.0`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)** — completes Milestone 002 with `virtio-vsock` separated `stdout`/`stderr`, signal forwarding (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`), `SIGWINCH` terminal resize, `virtio-blk` with pure-Rust sparse `ext4` image creation (`cowsh disk create`, `--disk`, `--disk-size`), APFS `fclonefileat(2)` CoW per-run disks, `--keep-disk` clone preservation, automatic data-mount (`/mnt`) vs `chroot` rootfs (`/`) detection, `COWSHST6` snapshots (with transparent fallback to M1 dual-UART kernels), `CWPL` v4 worker pools, and the published `base-0.2.0` Linux `6.12.11` + `cowsh-init` bundle. See [docs/release-0.2.0.md](docs/release-0.2.0.md) for `v0.2.0` release gates. If upgrading from `v0.1.x` (`COWSHST1`–`COWSHST5`), see [Updating cowsh](#updating-cowsh) below (`cowsh freeze default --force`).
+**Main branch (`0.3.0`, Milestone 003) / Latest tagged binary release: [`v0.2.0`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)** — completes Milestone 003 on top of M2's `virtio-vsock`, `virtio-blk` APFS `clonefile(2)` CoW disks, and `CWPL` v4 worker pools:
+
+- Embeddable **`cowsh-sdk`** workspace crate (`Cowsh`, `Store`, `pool`) separating VMM/store/pool control from `cowsh-cli`.
+- **Multi-vCPU SMP (`--cpus 1..=8`)** across `--cold` and frozen snapshots (`COWSHST7` / device layout v4) via PSCI `CPU_ON`/`CPU_OFF`/`AFFINITY_INFO` and GICv3 redistributors.
+- **Warm runtime snapshots (`cowsh freeze --from-running` & `--from-snapshot BASE`)** keeping installed packages, disk writes, and background runtimes warm in RAM.
+- **Pure-Rust `ext4` diff, commit & discard (`cowsh diff`, `cowsh snapshot commit`, `cowsh disk discard`)** for `--keep-disk` APFS clones without mounting or external tools.
+- **Opt-in user-space NAT networking (`virtio-net`, `--net`, `-p HOST:GUEST`)** on slot 2 (`0x0A00_8000`, SPI 18) with default offline isolation and zero elevated Apple entitlements.
+- **Self-management & Homebrew packaging** (`cowsh update`, `cowsh uninstall`, `Formula/cowsh.rb`).
+
+See [docs/release-0.3.0.md](docs/release-0.3.0.md) and [docs/release-0.2.0.md](docs/release-0.2.0.md) for release gates. When upgrading snapshots across formats (`COWSHST1`–`COWSHST6` -> `COWSHST7`), plain diskless `default` snapshots auto-refresh automatically; run `cowsh freeze <name> --force` for custom snapshots.
 
 ## Quick start
 
@@ -31,11 +40,18 @@ Created by [Suhaib Bin Younis](https://suhaibbinyounis.com/) · [Personal notes]
 - Apple Silicon Mac (`M1` or newer)
 - macOS 15.0 (Sequoia) or later
 
-### Install the latest published release
+### Install via Homebrew or install script
 
-The installer downloads the published Apple Silicon binary, verifies its SHA-256 checksum, applies and verifies the Hypervisor entitlement, and runs `cowsh doctor`:
+Tap the repository formula (supports both tagged releases and `--HEAD` builds from `main`) or run the one-line installer:
 
 ```bash
+# Homebrew (installs entitlements & applies codesign automatically)
+brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh
+brew install cowsh
+# Or build HEAD from main:
+# brew install --HEAD suhaibbinyounis/cowsh/cowsh
+
+# Or zero-dependency curl installer (downloads v0.2.0 latest release into /usr/local/bin)
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 ```
 
@@ -152,16 +168,15 @@ To uninstall manually (or on `v0.2.0` and earlier binaries):
 
    `cowsh` installs no background launch agents, kernel extensions, or files outside the binary and `$COWSH_HOME`.
 
-### Build from source (including Milestone 002 VirtIO features)
+### Build from source (including Milestone 002/003 VirtIO features)
 
 Use Xcode Command Line Tools; install the `aarch64-unknown-linux-musl` Rust target to rebuild guest `/init`:
 
 ```bash
 git clone https://github.com/suhaibbinyounis/cowsh.git
 cd cowsh
-# Place your M2 Linux 6.12.11 ARM64 Image in build/Image (from build-base-image.yml or `guest/kernel/build-kernel.sh`)
-# or fetch an M1 fallback kernel with `./guest/rootfs/fetch-alpine-base.sh`
-make image
+# `cowsh` auto-downloads the pinned Linux 6.12.11 bundle on first run, or build locally via:
+# ./guest/kernel/build-kernel.sh 6.12.11 && make image
 make build
 ```
 
@@ -190,7 +205,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 | **Lima / Colima** | General Linux VMs + containerd/Docker | Flexible VM customization | Persistent disks, virtiofs/9p, SSH, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Per-container / embedded microVMs | Native Apple platform integration | OCI / disk images via host frameworks | `Virtualization.framework` |
 | **`libkrun`** | Embeddable microVM library | Embedding Linux VMs in tools | VirtIO block, filesystem, networking | `Hypervisor.framework` |
-| **`cowsh` (`v0.2.0`)** | Snapshot-restored Linux microVM shell | Millisecond CoW RAM + disk restore per command | `virtio-vsock` separated stdio/signals + APFS `clonefile` `virtio-blk` ext4 disks; no networking yet | Raw `Hypervisor.framework` |
+| **`cowsh` (`0.3.0`)** | CoW snapshot thaw + warm branching | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `diff`/commit + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` |
 
 #### VM lifecycle and memory sharing
 
@@ -205,27 +220,40 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 
 ## Capabilities and limits
 
-`cowsh v0.2.0` (Milestone 002) includes:
+`cowsh` (`0.3.0`, Milestone 003) includes:
 
-- Transactional `COWSHST6` snapshots with SHA-256 integrity checks (`base.mem`, `base.state`, optional `base.ext4`), CRC32 state framing, GIC/VMM/layout compatibility validation, `O_NOFOLLOW` symlink rejection, and `cowsh snapshot verify`.
+- Transactional `COWSHST7` snapshots (`format_version = 7`, `device_layout_version = 4`) supporting `1..=8` ARM64 vCPUs via PSCI SMP (`CPU_ON`, `CPU_OFF`, `AFFINITY_INFO`), SHA-256 integrity checks (`base.mem`, `base.state`, optional `base.ext4`), CRC32 state framing, GICv3 redistributor/ICC validation, `O_NOFOLLOW` symlink rejection, and `cowsh snapshot verify`.
+- Warm runtime freezing & branching (`cowsh freeze --from-running` and `--from-snapshot BASE`), keeping setup files, packages, and resident processes ready in RAM across interactive or `-c` scripted provisioning.
 - VirtIO-MMIO v2 `virtio-vsock` transport (`port 1024`) with binary-clean `stdin`, separated `stdout`/`stderr`, exact guest exit codes, timeouts, signal forwarding (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), and `SIGWINCH` PTY window resize (falling back transparently on M1 kernels).
-- VirtIO-MMIO v2 `virtio-blk` with a built-in pure-Rust sparse `ext4` formatter (`cowsh disk create`, `cowsh freeze --disk` / `--disk-size`), per-run APFS `fclonefileat(2)` CoW cloning, `--keep-disk` clone preservation, and automatic guest detection between `/mnt` data disks and `chroot` rootfs images.
+- VirtIO-MMIO v2 `virtio-blk` with a built-in pure-Rust sparse `ext4` formatter (`cowsh disk create`, `cowsh freeze --disk` / `--disk-size`), per-run APFS `fclonefileat(2)` CoW cloning, `--keep-disk` clone preservation, automatic `/mnt` data vs `chroot` rootfs detection, and pure-Rust `cowsh diff` / `cowsh snapshot commit` / `cowsh disk discard` workflows.
+- Opt-in VirtIO-MMIO v2 `virtio-net` (`--net`, `-p HOST:GUEST`) backed by a pure-Rust user-space NAT (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`) with default offline isolation and zero elevated entitlements.
 - Optional pre-warmed worker pool (`CWPL` v4) with `SCM_RIGHTS` descriptor passing (`stdin`/`stdout`/`stderr`/cancel/signal/resize), nonblocking coordinator handshakes, worker replacement, cancellation/crash recovery, batch execution, and daemonless fallback.
-- Fresh `getentropy(2)` -> `RNDADDENTROPY` CSPRNG reseeding and `CLOCK_REALTIME` synchronization on every thaw.
-
-Planned for Milestone 003: warm user-runtime snapshots (`--from-running`), `cowsh diff` / commit helpers for `--keep-disk` clones, and networking (`virtio-net`).
+- Embeddable `cowsh-sdk` Rust library (`Cowsh`, `Store`, `pool`) plus fresh `getentropy(2)` -> `RNDADDENTROPY` CSPRNG reseeding and `CLOCK_REALTIME` synchronization on every thaw.
 
 **Security scope:** treat `cowsh` as a disposable local isolated execution environment, not a hardened sandbox for hostile, untrusted, multi-tenant workloads.
 
 ## Usage
 
 ```bash
-# Writable CoW ext4 disks & rootfs snapshots (Milestone 002)
+# Multi-vCPU SMP & warm runtime branching (Milestone 003)
+cowsh freeze smp4 --cpus 4 --disk-size 128
+cowsh -s smp4 -c "nproc && grep -c '^processor' /proc/cpuinfo"
+cowsh freeze app-warm --from-running -c "echo ready > /tmp/state"
+cowsh freeze app-branch --from-snapshot app-warm -c "sleep 30 &"
+
+# Opt-in networking (`virtio-net` NAT) & host localhost port forwarding
+cowsh --net -c "ip -4 addr show dev eth0"
+cowsh -s app-warm -p 8080:80 -c "busybox httpd -f -p 80"
+
+# Writable CoW ext4 disks, diff inspection & atomic commit (Milestone 002 + 003)
 cowsh disk create work.ext4 --size 64
 cowsh --cold --disk work.ext4 -c "echo persisted > /workspace/hello && sync"
 cowsh freeze blkdev --disk-size 64                  # Inline empty ext4 mounted at /mnt (and /workspace)
 cowsh freeze myrootfs --disk rootfs.ext4            # Rootfs with /bin/sh + /etc or /usr auto-chroots to /
 cowsh -s blkdev --keep-disk -c "echo out > /mnt/f"  # Preserves writable clone in ~/.cowsh/tmp/ and prints path
+cowsh diff blkdev ~/.cowsh/tmp/run-*.ext4 --patch   # Diff ext4 changes on macOS without mounting
+cowsh snapshot commit blkdev ~/.cowsh/tmp/run-*.ext4 # Commit changes into blkdev cleanly
+cowsh disk discard ~/.cowsh/tmp/run-*.ext4           # Or discard preserved clone
 
 # Optional pre-warmed worker pool
 cowsh pool start                                    # Start 4 standby workers for `default`
@@ -241,7 +269,7 @@ cowsh freeze
 cowsh freeze default --force
 cowsh snapshot list
 cowsh snapshot verify default
-cowsh --cold -c "uname -r"
+cowsh --cold --cpus 2 -c "uname -r"
 cowsh --trace-startup -c "true"
 ```
 
@@ -307,12 +335,15 @@ See the [cowsh Wiki](https://cowsh.suhaib.in/) (`wiki/`) for complete multi-page
 - [x] APFS `clonefile(2)` CoW root/data disks (`virtio-blk`) and pure-Rust sparse `ext4` formatter
 - [x] Publish M2 `cowsh-base-arm64` GitHub Release artifact (`base-0.2.0`) and tag `v0.2.0`
 
-### Milestone 003: Live Machine Branching
+### Milestone 003: Live Machine Branching, SMP, NAT Networking & SDK
 
-- [ ] Warm runtime snapshots such as `cowsh freeze --from-running python-ml`
-- [ ] Filesystem diff inspection (`cowsh diff`) and commit/discard workflows
-- [ ] Library/SDK split refinement between VMM execution API and CLI
-- [x] Optional pre-spawned worker pool with `SCM_RIGHTS`, automatic fallback, and `freeze --force` reload
+- [x] Warm runtime snapshots such as `cowsh freeze --from-running` and `--from-snapshot`
+- [x] Pure-Rust `ext4` diff inspection (`cowsh diff`) and `snapshot commit` / `disk discard` workflows
+- [x] Embeddable `cowsh-sdk` Rust library split from `cowsh-cli`
+- [x] Multi-vCPU SMP guest support (`--cpus 1..=8`, PSCI `CPU_ON`/`CPU_OFF`, `COWSHST7`)
+- [x] Opt-in `virtio-net` user-space NAT (`--net`, `-p/--publish HOST:GUEST`)
+- [x] Optional pre-spawned worker pool (`CWPL` v4) with `SCM_RIGHTS`, automatic fallback, and `freeze --force` reload
+- [x] Homebrew formula (`Formula/cowsh.rb`) and self-management (`cowsh update` / `cowsh uninstall`)
 
 ## Testing and CI boundaries
 
@@ -320,8 +351,8 @@ A green GitHub Actions run (**CI passed**) and a live VM hardware run (**Hypervi
 
 | Verification level | Where it runs | What a pass establishes | What it does **not** establish |
 | :--- | :--- | :--- | :--- |
-| **Hosted CI (`ci.yml`)** | GitHub `macos-15` + `ubuntu-24.04-arm` | `cargo fmt`, Clippy (host + guest `aarch64-unknown-linux-musl`), workspace unit tests, branch Linux `6.12.11` kernel + `cowsh-init` initramfs build (`cowsh-m2-base`), and artifact SHA-256 verification | Live `Hypervisor.framework` vCPU/GIC/VirtIO execution when the hosted runner reports `kern.hv_support=0` (the `guest-e2e` job explicitly logs this and exits `0` without running HV guests) |
-| **Live Hypervisor E2E (`COWSH_REQUIRE_M2=1 make test-e2e`)** | Apple Silicon Mac or HV-enabled runner (`kern.hv_support=1`) | Live VM boot, `cowsh freeze`, `m1_vcpu_smoke`, `m1_thaw_e2e`, `m2_vsock_e2e` (separated `stdout`/`stderr`, signals, `SIGWINCH`), `m2_blk_e2e` (APFS `clonefile` CoW data disks & `chroot` rootfs), and `pool_e2e` (concurrency, crashes, shutdown, FD stability) | Hostile multi-tenant sandboxing |
+| **Hosted CI (`ci.yml`)** | GitHub `macos-15` + `ubuntu-24.04-arm` | `cargo fmt`, Clippy (host + guest `aarch64-unknown-linux-musl`), workspace unit tests, branch Linux `6.12.11` kernel + `cowsh-init` initramfs build (`cowsh-guest-base`), and artifact SHA-256 verification | Live `Hypervisor.framework` vCPU/GIC/VirtIO execution when the hosted runner reports `kern.hv_support=0` (the `guest-e2e` job explicitly logs this and exits `0` without running HV guests) |
+| **Live Hypervisor E2E (`COWSH_REQUIRE_M2=1 make test-e2e`)** | Apple Silicon Mac or HV-enabled runner (`kern.hv_support=1`) | Live VM boot, `cowsh freeze`, `m1_vcpu_smoke`, `m1_thaw_e2e`, `m2_vsock_e2e`, `m2_blk_e2e`, `sdk_e2e`, `self_manage_e2e`, `m3_diff_commit_e2e`, `m3_warm_freeze_e2e`, `m3_smp_e2e`, `m3_net_e2e`, and `pool_e2e` | Hostile multi-tenant sandboxing |
 | **Release pool smoke (`COWSH_REQUIRE_M2=1 make test-release-pool`)** | Apple Silicon Mac (`kern.hv_support=1`) | Signed `--release` binary (`target/release/cowsh`) passes `pool_e2e` normal & `virtio-blk` paths without debug fault-injection hooks | Debug-only fault-injection retry paths (tested separately in `make test-e2e`) |
 
 ## License

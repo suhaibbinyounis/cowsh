@@ -33,6 +33,12 @@ fi
 cp "${DEFCONFIG}" "${SRC_DIR}/arch/arm64/configs/cowsh_defconfig"
 make -C "${SRC_DIR}" ARCH=arm64 cowsh_defconfig
 make -C "${SRC_DIR}" ARCH=arm64 olddefconfig
+for sym in CONFIG_SMP CONFIG_VIRTIO_BLK CONFIG_VIRTIO_NET CONFIG_VIRTIO_VSOCKETS CONFIG_EXT4_FS; do
+    if ! grep -q "^${sym}=y$" "${SRC_DIR}/.config"; then
+        echo "error: ${sym}=y was dropped during olddefconfig!" >&2
+        exit 1
+    fi
+done
 make -C "${SRC_DIR}" ARCH=arm64 -j"$(nproc)" Image
 
 mkdir -p "${ROOT_DIR}/build"

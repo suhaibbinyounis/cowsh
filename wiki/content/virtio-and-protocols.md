@@ -1,18 +1,18 @@
 ---
 title: VirtIO Devices & Host-Guest Protocols
-subtitle: VirtIO-MMIO vsock and blk devices, bounded queues, separated stdout/stderr framing, signals, M1 PL011 fallback, and CWPL v4
-applies_to: cowsh v0.2.0
+subtitle: VirtIO-MMIO vsock, blk, and net user-space NAT devices, bounded queues, separated stdout/stderr framing, signals, M1 PL011 fallback, and CWPL v4
+applies_to: cowsh v0.3.0
 platform: VirtIO-MMIO v2 + ARM PL011
-crates: crates/cowsh-vmm/src/{protocol.rs, devices/} · crates/cowsh-cli/src/pool.rs
+crates: crates/cowsh-vmm/src/{protocol.rs, devices/} · crates/cowsh-sdk/src/pool.rs
 protocol: VS_FRAME (1..8) · COWSHWK1 · CWPL v4
-keywords: [virtio, vsock, virtio-blk, virtqueue, pl011, mailbox, WakePacket, ExitPacket, CWPL, SCM_RIGHTS]
+keywords: [virtio, vsock, virtio-blk, virtio-net, nat, virtqueue, pl011, mailbox, WakePacket, ExitPacket, CWPL, SCM_RIGHTS]
 related:
   - architecture | Architecture & VM Lifecycle
   - storage-and-rootfs | CoW Storage & Rootfs
   - worker-pool | Pre-Warmed Worker Pool
 ---
 
-`cowsh` keeps its command contract (`WakePacket` and `ExitPacket`) independent of the underlying transport. On modern M2 Linux `6.12.11` kernels, I/O and control run over upstream **`virtio-vsock`** and **`virtio-blk`**. When booted with older M1 kernels lacking VirtIO drivers, `cowsh` transparently falls back to dual PL011 UARTs (`ttyAMA0`/`ttyAMA1`) and a physical guest mailbox (`COWSHMB1`).
+`cowsh` keeps its command contract (`WakePacket` and `ExitPacket`) independent of the underlying transport. On modern Linux `6.12.11` kernels, I/O, storage, and networking run over upstream **`virtio-vsock`**, **`virtio-blk`**, and **`virtio-net`**. When booted with older M1 kernels lacking VirtIO drivers, `cowsh` transparently falls back to dual PL011 UARTs (`ttyAMA0`/`ttyAMA1`) and a physical guest mailbox (`COWSHMB1`).
 
 ## Hardened split virtqueues (`virtio_queue.rs`)
 
@@ -48,12 +48,19 @@ Every frame starts with `[kind: u8][payload_len: u32 LE]`, processed incremental
 2. `payload_len`: `u32` LE
 3. `entropy`: `[u8; 64]` (fresh host `getentropy(2)`)
 4. `unix_sec` (`i64` LE), `unix_nsec` (`u32` LE)
-5. `mode` (`u8`: `0 = Interactive`, `1 = Exec`), `rows` (`u16` LE), `cols` (`u16` LE)
+5. `mode` (`u8`: low bits `0..=1` encode `0 = Interactive`, `1 = Exec`, `2 = WarmSetupInteractive`, `3 = WarmSetupExec`; bit `0x80` encodes `net` opt-in), `rows` (`u16` LE), `cols` (`u16` LE)
 6. `cmd_len` (`u32` LE) + UTF-8 command bytes
 7. `env_count` (`u32` LE) + `(len: u32, UTF-8)` entries
 8. `crc32`: `u32` LE checksum across preceding bytes
 
 </details>
+
+## `virtio-net` user-space NAT (`0x0A00_8000`, Slot 2, SPI 18)
+
+`cowsh` exposes `VIRTIO_ID_NET = 1` (`VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1`) cleanly with zero privileged Apple entitlements (`com.apple.vm.networking` is not required):
+
+* **Default offline isolation:** Without `--net` or `-p`, `WakePacket` keeps `net = false`, `cowsh-init` brings `eth0` down (even across warm snapshots), and no `NetPump` host sockets are created.
+* **Enabled networking (`--net` or `-p H:G`):** `cowsh-init` configures `eth0` at `10.0.2.15/24` with gateway `10.0.2.2` and DNS `10.0.2.3` via `AF_INET` `ioctl`s. `net_nat.rs` handles ARP, ICMP echo (`10.0.2.2`/`10.0.2.3`), DHCP, UDP/DNS forwarding, non-blocking TCP sockets (translating `10.0.2.2 -> 127.0.0.1` for safe local host services), and `-p HOST:GUEST` localhost listeners.
 
 ## Legacy M1 fallback (PL011 + Mailbox)
 

@@ -18,6 +18,7 @@ pub struct VirtioMmioSlot {
 pub struct MachineFdtConfig<'a> {
     pub ram_base: u64,
     pub ram_size: u64,
+    pub vcpu_count: u32,
     pub gicd_base: u64,
     pub gicd_size: u64,
     pub gicr_base: u64,
@@ -52,15 +53,18 @@ pub fn build_machine_fdt(cfg: &MachineFdtConfig<'_>) -> Vec<u8> {
     fdt.end_node();
 
     // /cpus
+    let vcpu_count = cfg.vcpu_count.max(1);
     fdt.begin_node("cpus");
     fdt.prop_u32("#address-cells", 1);
     fdt.prop_u32("#size-cells", 0);
-    fdt.begin_node("cpu@0");
-    fdt.prop_str("device_type", "cpu");
-    fdt.prop_str("compatible", "arm,arm-v8");
-    fdt.prop_str("enable-method", "psci");
-    fdt.prop_u32("reg", 0);
-    fdt.end_node();
+    for cpu_id in 0..vcpu_count {
+        fdt.begin_node(&format!("cpu@{cpu_id}"));
+        fdt.prop_str("device_type", "cpu");
+        fdt.prop_str("compatible", "arm,arm-v8");
+        fdt.prop_str("enable-method", "psci");
+        fdt.prop_u32("reg", cpu_id);
+        fdt.end_node();
+    }
     fdt.end_node();
 
     // /memory
@@ -164,6 +168,7 @@ mod tests {
         let dtb = build_machine_fdt(&MachineFdtConfig {
             ram_base: 0x4000_0000,
             ram_size: 0x0800_0000,
+            vcpu_count: 1,
             gicd_base: 0x0800_0000,
             gicd_size: 0x1_0000,
             gicr_base: 0x080A_0000,
@@ -185,5 +190,25 @@ mod tests {
         assert!(dtb.windows(9).any(|w| w == b"arm,pl011"));
         assert!(dtb.windows(10).any(|w| w == b"arm,gic-v3"));
         assert!(dtb.windows(11).any(|w| w == b"virtio,mmio"));
+
+        let smp_dtb = build_machine_fdt(&MachineFdtConfig {
+            ram_base: 0x4000_0000,
+            ram_size: 0x0800_0000,
+            vcpu_count: 4,
+            gicd_base: 0x0800_0000,
+            gicd_size: 0x1_0000,
+            gicr_base: 0x080A_0000,
+            gicr_size: 4 * 0x2_0000,
+            uart0_base: 0x0900_0000,
+            uart0_spi: 1,
+            uart1_base: 0x0901_0000,
+            uart1_spi: 2,
+            virtio_mmio: &[],
+            initrd_start: None,
+            initrd_end: None,
+            bootargs: "console=ttyAMA0",
+        });
+        assert!(smp_dtb.windows(5).any(|w| w == b"cpu@0"));
+        assert!(smp_dtb.windows(5).any(|w| w == b"cpu@3"));
     }
 }

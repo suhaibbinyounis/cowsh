@@ -111,7 +111,7 @@ impl VirtqChain {
         Ok(())
     }
 
-    pub fn write_slices(&self, mem: &mut GuestMemory, slices: &[&[u8]]) -> io::Result<usize> {
+    pub fn write_slices(&self, mem: &GuestMemory, slices: &[&[u8]]) -> io::Result<usize> {
         let total = slices.iter().try_fold(0usize, |acc, s| {
             acc.checked_add(s.len()).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "virtqueue write len overflow")
@@ -134,7 +134,10 @@ impl VirtqChain {
                 let seg_rem = (dst_len as usize) - seg_off;
                 let chunk = (src.len() - src_off).min(seg_rem);
                 if chunk > 0 {
-                    mem.write_at_ipa(dst_addr + seg_off as u64, &src[src_off..src_off + chunk])?;
+                    mem.write_dma_at_ipa(
+                        dst_addr + seg_off as u64,
+                        &src[src_off..src_off + chunk],
+                    )?;
                     src_off += chunk;
                     seg_off += chunk;
                     written += chunk;
@@ -148,14 +151,14 @@ impl VirtqChain {
         Ok(written)
     }
 
-    pub fn write_last_byte(&self, mem: &mut GuestMemory, value: u8) -> io::Result<()> {
+    pub fn write_last_byte(&self, mem: &GuestMemory, value: u8) -> io::Result<()> {
         let Some(&(addr, len)) = self.writable.iter().rev().find(|&&(_, l)| l > 0) else {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "virtqueue writable chain has no byte for status",
             ));
         };
-        mem.write_at_ipa(addr + u64::from(len - 1), &[value])
+        mem.write_dma_at_ipa(addr + u64::from(len - 1), &[value])
     }
 }
 
@@ -295,12 +298,7 @@ impl Virtqueue {
 
     /// Publishes a completed descriptor chain into the used ring and returns whether
     /// the guest expects an interrupt notification (`VRING_AVAIL_F_NO_INTERRUPT` clear).
-    pub fn push_used(
-        &mut self,
-        mem: &mut GuestMemory,
-        head_index: u16,
-        len: u32,
-    ) -> io::Result<bool> {
+    pub fn push_used(&mut self, mem: &GuestMemory, head_index: u16, len: u32) -> io::Result<bool> {
         if !self.is_configured() {
             return Ok(false);
         }
@@ -309,11 +307,11 @@ impl Virtqueue {
         let mut elem = [0u8; 8];
         elem[0..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
         elem[4..8].copy_from_slice(&len.to_le_bytes());
-        mem.write_at_ipa(elem_addr, &elem)?;
+        mem.write_dma_at_ipa(elem_addr, &elem)?;
 
         fence(Ordering::Release);
         self.used_idx = self.used_idx.wrapping_add(1);
-        mem.write_at_ipa(self.device_addr + 2, &self.used_idx.to_le_bytes())?;
+        mem.write_dma_at_ipa(self.device_addr + 2, &self.used_idx.to_le_bytes())?;
 
         fence(Ordering::SeqCst);
         let avail_flags = read_u16(mem, self.driver_addr)?;
@@ -455,12 +453,9 @@ mod tests {
         let mut read_buf = Vec::new();
         chain.read_all(&mem, &mut read_buf).unwrap();
         assert_eq!(&read_buf, b"HELLO_VIRTQ");
-        assert_eq!(
-            chain.write_slices(&mut mem, &[b"REPLY_", b"OK"]).unwrap(),
-            8
-        );
+        assert_eq!(chain.write_slices(&mem, &[b"REPLY_", b"OK"]).unwrap(), 8);
 
-        let notify = vq.push_used(&mut mem, chain.head_index, 8).unwrap();
+        let notify = vq.push_used(&mem, chain.head_index, 8).unwrap();
         assert!(notify);
         assert!(vq.pop_avail(&mem).unwrap().is_none());
 

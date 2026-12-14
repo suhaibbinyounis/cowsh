@@ -288,6 +288,25 @@ impl VcpuHandle {
         let ret = unsafe { ffi::hv_vcpus_exit(&mut id, 1) };
         HvError::check("hv_vcpus_exit", ret)
     }
+
+    /// Forces a set of vCPUs to exit `hv_vcpu_run` with `VcpuExit::Canceled`.
+    pub fn request_exit_many(handles: &[VcpuHandle]) -> Result<(), HvError> {
+        if handles.is_empty() {
+            return Ok(());
+        }
+        let mut stack_ids = [0 as ffi::hv_vcpu_t; 16];
+        if handles.len() <= stack_ids.len() {
+            for (dst, src) in stack_ids.iter_mut().zip(handles.iter()) {
+                *dst = src.id;
+            }
+            let ret = unsafe { ffi::hv_vcpus_exit(stack_ids.as_mut_ptr(), handles.len() as u32) };
+            HvError::check("hv_vcpus_exit", ret)
+        } else {
+            let mut ids: Vec<ffi::hv_vcpu_t> = handles.iter().map(|h| h.id).collect();
+            let ret = unsafe { ffi::hv_vcpus_exit(ids.as_mut_ptr(), ids.len() as u32) };
+            HvError::check("hv_vcpus_exit", ret)
+        }
+    }
 }
 
 pub struct Vcpu {

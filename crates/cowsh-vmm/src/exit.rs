@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use cowsh_hv::{Gic, Reg, Vcpu, VcpuExit, ffi, sys_reg};
@@ -69,17 +70,28 @@ pub enum RunExit {
     Freeze,
     Shutdown(i32),
     Reset,
+    CpuOff,
 }
 
-/// Handles one Hypervisor.framework exit. Returns `Some` when guest execution ended.
+pub trait PsciHandler {
+    fn cpu_on(&self, target_cpu: u64, entry_ipa: u64, context_id: u64) -> u64;
+    fn cpu_off(&self, current_cpu: u32) -> (u64, bool);
+    fn affinity_info(&self, target_cpu: u64) -> u64;
+}
+
+/// Handles one Hypervisor.framework exit. Returns `Some` when guest execution or this vCPU ended.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_exit(
     exit: VcpuExit,
+    cpu_index: u32,
     vcpu: &Vcpu,
     gic: &Gic,
-    devices: &mut DeviceBus,
-    memory: &mut GuestMemory,
+    devices: &Mutex<DeviceBus>,
+    memory: &GuestMemory,
     mailbox_ipa: Option<u64>,
     vtimer_pending_eoi: &mut bool,
+    warm_setup_active: bool,
+    psci: &dyn PsciHandler,
 ) -> io::Result<Option<RunExit>> {
     if *vtimer_pending_eoi {
         maybe_unmask_vtimer(vcpu, gic, vtimer_pending_eoi)?;
@@ -95,19 +107,27 @@ pub fn handle_exit(
             match ec {
                 EC_DABORT_LOWER | EC_DABORT_SAME => {
                     let access = MmioAccess::decode(syndrome, physical_address)?;
-                    emulate_mmio(access, vcpu, devices)?;
+                    let mut dev = devices.lock().unwrap();
+                    emulate_mmio(access, vcpu, &mut dev)?;
                     advance_pc(vcpu, "MMIO")?;
-                    devices.process_virtio(memory)?;
-                    if devices.uart1.take_freeze_requested() {
+                    dev.process_virtio(memory)?;
+                    dev.sync_irqs(gic).map_err(io::Error::other)?;
+                    if dev.uart1.take_freeze_requested() {
+                        dev.vsock.flush_outputs();
+                        let _ = dev.blk.flush_backing();
                         return Ok(Some(RunExit::Freeze));
                     }
-                    if let Some(code) = devices.vsock.exit_code() {
-                        devices.vsock.flush_outputs();
-                        let _ = devices.blk.flush_backing();
-                        return Ok(Some(RunExit::Shutdown(code)));
+                    if let Some(code) = dev.vsock.exit_code() {
+                        dev.vsock.flush_outputs();
+                        let _ = dev.blk.flush_backing();
+                        if warm_setup_active && code == 0 {
+                            dev.vsock.clear_exit_code();
+                        } else {
+                            return Ok(Some(RunExit::Shutdown(code)));
+                        }
                     }
-                    if devices.uart1.exit_signaled() {
-                        devices.uart0.set_muted(true);
+                    if dev.uart1.exit_signaled() {
+                        dev.uart0.set_muted(true);
                     }
                 }
                 EC_HVC64 => {
@@ -122,21 +142,26 @@ pub fn handle_exit(
                         PSCI_VERSION => vcpu
                             .set_reg(Reg::X0, 0x0001_0000)
                             .map_err(io::Error::other)?,
-                        PSCI_CPU_SUSPEND_32 | PSCI_CPU_SUSPEND_64 | PSCI_CPU_OFF => {
+                        PSCI_CPU_SUSPEND_32 | PSCI_CPU_SUSPEND_64 => {
                             vcpu.set_reg(Reg::X0, 0).map_err(io::Error::other)?
+                        }
+                        PSCI_CPU_OFF => {
+                            let (ret, parked) = psci.cpu_off(cpu_index);
+                            vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
+                            if parked {
+                                return Ok(Some(RunExit::CpuOff));
+                            }
                         }
                         PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
                             let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
-                            let ret = if target == 0 {
-                                (-4i64) as u64 // ALREADY_ON
-                            } else {
-                                (-2i64) as u64 // INVALID_PARAMETERS
-                            };
+                            let entry = vcpu.get_reg(Reg::X2).map_err(io::Error::other)?;
+                            let ctx = vcpu.get_reg(Reg::X3).map_err(io::Error::other)?;
+                            let ret = psci.cpu_on(target, entry, ctx);
                             vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
                         }
                         PSCI_AFFINITY_INFO_32 | PSCI_AFFINITY_INFO_64 => {
                             let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
-                            let ret = if target == 0 { 0 } else { 1 };
+                            let ret = psci.affinity_info(target);
                             vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
                         }
                         PSCI_MIGRATE_INFO_TYPE => {
@@ -167,13 +192,14 @@ pub fn handle_exit(
                             vcpu.set_reg(Reg::X0, result).map_err(io::Error::other)?;
                         }
                         PSCI_SYSTEM_OFF => {
-                            devices.process_virtio(memory)?;
-                            devices.vsock.flush_outputs();
-                            let _ = devices.blk.flush_backing();
-                            let code = devices
+                            let mut dev = devices.lock().unwrap();
+                            dev.process_virtio(memory)?;
+                            dev.vsock.flush_outputs();
+                            let _ = dev.blk.flush_backing();
+                            let code = dev
                                 .vsock
                                 .exit_code()
-                                .or_else(|| devices.uart1.exit_code())
+                                .or_else(|| dev.uart1.exit_code())
                                 .or_else(|| {
                                     mailbox_ipa.and_then(|ipa| read_mailbox_exit(memory, ipa))
                                 })
@@ -204,8 +230,11 @@ pub fn handle_exit(
                 EC_WFX => {
                     advance_pc(vcpu, "WFI/WFE")?;
                     let is_wfe = (syndrome & 1) != 0;
-                    if !is_wfe && !devices.any_irq_pending() {
-                        wait_for_wfi_or_timer(vcpu);
+                    if !is_wfe {
+                        let irq_pending = devices.lock().unwrap().any_irq_pending();
+                        if !irq_pending {
+                            wait_for_wfi_or_timer(vcpu, gic);
+                        }
                     }
                 }
                 other => {
@@ -252,7 +281,16 @@ fn maybe_unmask_vtimer(vcpu: &Vcpu, gic: &Gic, vtimer_pending_eoi: &mut bool) ->
     Ok(())
 }
 
-fn wait_for_wfi_or_timer(vcpu: &Vcpu) {
+fn wait_for_wfi_or_timer(vcpu: &Vcpu, gic: &Gic) {
+    let pend = gic
+        .get_redistributor_reg(vcpu, ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0)
+        .unwrap_or(0);
+    let en = gic
+        .get_redistributor_reg(vcpu, ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISENABLER0)
+        .unwrap_or(0);
+    if (pend & en) != 0 {
+        return;
+    }
     let ctl = vcpu.get_sys_reg(sys_reg::CNTV_CTL_EL0).unwrap_or(0);
     if (ctl & 0x3) == 0x1 {
         let cval = vcpu.get_sys_reg(sys_reg::CNTV_CVAL_EL0).unwrap_or(0);
@@ -267,12 +305,12 @@ fn wait_for_wfi_or_timer(vcpu: &Vcpu) {
             .max(1);
         let remaining_ns =
             ((cval - guest_now) as u128).saturating_mul(1_000_000_000) / (freq as u128);
-        let wait = Duration::from_nanos(remaining_ns.min(1_000_000) as u64);
+        let wait = Duration::from_nanos(remaining_ns.min(250_000) as u64);
         if !wait.is_zero() {
             std::thread::sleep(wait);
         }
     } else {
-        std::thread::sleep(Duration::from_micros(250));
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -308,6 +346,10 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
         (
             crate::layout::VIRTIO_BLK_BASE,
             crate::layout::VIRTIO_BLK_SIZE,
+        ),
+        (
+            crate::layout::VIRTIO_NET_BASE,
+            crate::layout::VIRTIO_NET_SIZE,
         ),
     ]
     .into_iter()

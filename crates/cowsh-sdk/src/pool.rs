@@ -1907,6 +1907,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         unix_sec,
         unix_nsec,
         mode: req.mode,
+        net: false,
         rows: req.rows,
         cols: req.cols,
         command: req.command,
@@ -2199,7 +2200,10 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         .mode(0o600)
         .open(&log_path)?;
 
-    let exe = std::env::current_exe()?;
+    let exe = match std::env::var_os("COWSH_BIN") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => std::env::current_exe()?,
+    };
     let mut cmd = Command::new(exe);
     cmd.arg("__pool-coordinator")
         .arg("--snapshot")
@@ -2269,6 +2273,9 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
 fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStream>> {
     ignore_sigpipe();
     let sock_path = store.pool_socket(snapshot_name)?;
+    if !sock_path.exists() {
+        return Ok(None);
+    }
     match UnixStream::connect(&sock_path) {
         Ok(stream) => Ok(Some(stream)),
         Err(err)
@@ -2664,6 +2671,9 @@ fn exec_encoded_via_socket(
     resize_fd: Option<RawFd>,
     trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
+    if !sock_path.exists() {
+        return Ok(None);
+    }
     let stream = match UnixStream::connect(sock_path) {
         Ok(s) => s,
         Err(e)

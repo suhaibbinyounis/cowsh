@@ -4,9 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::fetch::{StagingCleanup, inspect_tar_archive, verify_sha256_file};
-use crate::pool;
-use crate::store::Store;
+use cowsh_sdk::fetch::{StagingCleanup, inspect_tar_archive, verify_sha256_file};
+use cowsh_sdk::is_plain_default_snapshot_dir;
+use cowsh_sdk::pool;
+use cowsh_sdk::store::Store;
 
 const RELEASE_REPO_URL: &str = "https://github.com/suhaibbinyounis/cowsh/releases";
 const ENTITLEMENTS_PLIST: &str = include_str!("../../../entitlements.plist");
@@ -483,7 +484,7 @@ fn post_update_refresh(
         let manifest_path = default_dir.join("manifest.json");
         if manifest_path.is_file() {
             let bytes = fs::read(&manifest_path)?;
-            if crate::is_plain_default_snapshot_dir(&default_dir, &bytes) {
+            if is_plain_default_snapshot_dir(&default_dir, &bytes) {
                 let status = Command::new(exe)
                     .args(["freeze", "default", "--force"])
                     .status()?;
@@ -515,7 +516,7 @@ fn post_update_refresh(
     if !refresh && doctor_stdout.contains("default snapshot: outdated") {
         let default_dir = store.snapshot("default")?;
         if let Ok(bytes) = fs::read(default_dir.join("manifest.json"))
-            && crate::is_plain_default_snapshot_dir(&default_dir, &bytes)
+            && is_plain_default_snapshot_dir(&default_dir, &bytes)
         {
             eprintln!("Refreshing outdated `default` snapshot...");
             let status = Command::new(exe)

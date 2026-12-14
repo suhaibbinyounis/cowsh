@@ -2,6 +2,7 @@ pub mod devices;
 pub mod disk;
 pub mod exit;
 pub mod ext4;
+pub mod ext4_diff;
 pub mod layout;
 pub mod loader;
 pub mod memory;
@@ -10,7 +11,7 @@ pub mod sha256;
 pub mod snapshot;
 
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -23,15 +24,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cowsh_fdt::machine::{MachineFdtConfig, VirtioMmioSlot, build_machine_fdt};
-use cowsh_hv::{Gic, MemoryFlags, Reg, Vcpu, VcpuExit, Vm, VmConfig, gic_icc_reg, sys_reg};
+use cowsh_hv::{
+    Gic, MemoryFlags, Reg, Vcpu, VcpuExit, VcpuHandle, Vm, VmConfig, gic_icc_reg, sys_reg,
+};
 
 use crate::devices::DeviceBus;
 use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
-use crate::exit::{RunExit, handle_exit};
+use crate::exit::{PsciHandler, RunExit, handle_exit};
 use crate::ext4::{create_ext4_image, validate_disk_size};
 use crate::layout::{
-    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE,
-    VIRTIO_BLK_SPI, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
+    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE, VIRTIO_BLK_SPI,
+    VIRTIO_NET_BASE, VIRTIO_NET_INTID, VIRTIO_NET_SIZE, VIRTIO_NET_SPI, VIRTIO_VSOCK_BASE,
+    VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
 };
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
@@ -42,8 +46,8 @@ use crate::protocol::{
 };
 use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::snapshot::{
-    FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotManifest, SnapshotStaging, SnapshotState,
-    StagedFreeze, VcpuSnapshot, open_snapshot_for_thaw,
+    FreezeMetadata, IfExists, MAX_VCPU_COUNT, SnapshotGicCompat, SnapshotManifest, SnapshotStaging,
+    SnapshotState, StagedFreeze, VcpuSnapshot, VcpuSnapshotEntry, open_snapshot_for_thaw,
 };
 
 const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
@@ -228,22 +232,487 @@ fn read_self_rusage() -> (i64, i64, f64) {
     )
 }
 
-/// One Hypervisor.framework VM. Drop order is intentional: destroy the vCPU, destroy the
-/// process-global VM (which removes its guest mappings), then unmap the host RAM backing.
+pub fn validate_vcpu_count(vcpu_count: u32, params: &cowsh_hv::GicParams) -> io::Result<u32> {
+    let max_hv = Vm::max_vcpu_count().map_err(io::Error::other)?;
+    let max_gicr = u32::try_from(
+        params
+            .redistributor_region_size
+            .checked_div(params.redistributor_size.max(1))
+            .unwrap_or(1),
+    )
+    .unwrap_or(1);
+    let max_allowed = MAX_VCPU_COUNT.min(max_hv).min(max_gicr).max(1);
+    if vcpu_count == 0 || vcpu_count > max_allowed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported vCPU count {vcpu_count} (host supports 1..={max_allowed})"),
+        ));
+    }
+    Ok(vcpu_count)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpuPowerState {
+    Off,
+    Starting { entry_ipa: u64, context_id: u64 },
+    On,
+}
+
+enum WakeAction {
+    Stopped,
+    ResumeOnline,
+    Boot { entry_ipa: u64, context_id: u64 },
+}
+
+struct PsciSlot {
+    state: Mutex<CpuPowerState>,
+    cvar: Condvar,
+}
+
+struct PsciState {
+    slots: Vec<PsciSlot>,
+}
+
+impl PsciState {
+    fn new(vcpu_count: u32) -> Self {
+        let slots = (0..vcpu_count)
+            .map(|idx| PsciSlot {
+                state: Mutex::new(if idx == 0 {
+                    CpuPowerState::On
+                } else {
+                    CpuPowerState::Off
+                }),
+                cvar: Condvar::new(),
+            })
+            .collect();
+        Self { slots }
+    }
+
+    fn set_online(&self, cpu_index: usize, online: bool) {
+        if let Some(slot) = self.slots.get(cpu_index) {
+            *slot.state.lock().unwrap() = if online || cpu_index == 0 {
+                CpuPowerState::On
+            } else {
+                CpuPowerState::Off
+            };
+            slot.cvar.notify_all();
+        }
+    }
+
+    fn is_online(&self, cpu_index: usize) -> bool {
+        self.slots.get(cpu_index).is_some_and(|slot| {
+            matches!(
+                *slot.state.lock().unwrap(),
+                CpuPowerState::On | CpuPowerState::Starting { .. }
+            )
+        })
+    }
+
+    fn wake_all(&self) {
+        for slot in &self.slots {
+            let _g = slot.state.lock().unwrap();
+            slot.cvar.notify_all();
+        }
+    }
+
+    fn wait_until_on(&self, cpu_index: usize, stop_flag: &AtomicBool) -> WakeAction {
+        let slot = &self.slots[cpu_index];
+        let mut guard = slot.state.lock().unwrap();
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                return WakeAction::Stopped;
+            }
+            match *guard {
+                CpuPowerState::Off => {
+                    guard = slot.cvar.wait(guard).unwrap();
+                }
+                CpuPowerState::Starting {
+                    entry_ipa,
+                    context_id,
+                } => {
+                    *guard = CpuPowerState::On;
+                    return WakeAction::Boot {
+                        entry_ipa,
+                        context_id,
+                    };
+                }
+                CpuPowerState::On => return WakeAction::ResumeOnline,
+            }
+        }
+    }
+}
+
+impl PsciHandler for PsciState {
+    fn cpu_on(&self, target_cpu: u64, entry_ipa: u64, context_id: u64) -> u64 {
+        let Ok(idx) = usize::try_from(target_cpu) else {
+            return (-2i64) as u64; // INVALID_PARAMETERS
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            return (-2i64) as u64;
+        };
+        let mut guard = slot.state.lock().unwrap();
+        match *guard {
+            CpuPowerState::Off => {
+                *guard = CpuPowerState::Starting {
+                    entry_ipa,
+                    context_id,
+                };
+                slot.cvar.notify_all();
+                0
+            }
+            CpuPowerState::Starting { .. } | CpuPowerState::On => (-4i64) as u64, // ALREADY_ON
+        }
+    }
+
+    fn cpu_off(&self, current_cpu: u32) -> (u64, bool) {
+        if current_cpu == 0 {
+            return ((-3i64) as u64, false); // DENIED
+        }
+        if let Some(slot) = self.slots.get(current_cpu as usize) {
+            *slot.state.lock().unwrap() = CpuPowerState::Off;
+            slot.cvar.notify_all();
+        }
+        (0, true)
+    }
+
+    fn affinity_info(&self, target_cpu: u64) -> u64 {
+        let Ok(idx) = usize::try_from(target_cpu) else {
+            return (-2i64) as u64;
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            return (-2i64) as u64;
+        };
+        match *slot.state.lock().unwrap() {
+            CpuPowerState::Off => 1,
+            CpuPowerState::Starting { .. } | CpuPowerState::On => 0,
+        }
+    }
+}
+
+struct SharedRunOutcome {
+    first: Mutex<Option<io::Result<RunExit>>>,
+}
+
+impl SharedRunOutcome {
+    fn new() -> Self {
+        Self {
+            first: Mutex::new(None),
+        }
+    }
+
+    fn record_stop(
+        &self,
+        res: io::Result<RunExit>,
+        stop_flag: &AtomicBool,
+        psci: &PsciState,
+        handles: &[VcpuHandle],
+    ) {
+        {
+            let mut guard = self.first.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(res);
+            }
+        }
+        stop_flag.store(true, Ordering::Release);
+        psci.wake_all();
+        let _ = VcpuHandle::request_exit_many(handles);
+    }
+
+    fn take(&self) -> Option<io::Result<RunExit>> {
+        self.first.lock().unwrap().take()
+    }
+}
+
+enum WorkerCmd {
+    SetBootVtimer(u64),
+    RestoreSysRegs(VcpuSnapshotEntry),
+    RestorePostGic(VcpuSnapshotEntry),
+    StartRun {
+        mailbox_ipa: Option<u64>,
+        warm_setup_active: bool,
+        vtimer_offset_override: Option<u64>,
+        stop_flag: Arc<AtomicBool>,
+        outcome: Arc<SharedRunOutcome>,
+        all_handles: Arc<Vec<VcpuHandle>>,
+    },
+    CaptureSnapshot,
+    Shutdown,
+}
+
+enum WorkerReply {
+    Ack,
+    Captured(Box<VcpuSnapshotEntry>),
+}
+
+struct SecondaryVcpuHandle {
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+    reply_rx: Receiver<io::Result<WorkerReply>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for SecondaryVcpuHandle {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_secondary_vcpu(
+    cpu_index: u32,
+    gic: Arc<Gic>,
+    devices: Arc<Mutex<DeviceBus>>,
+    memory: Arc<GuestMemory>,
+    psci: Arc<PsciState>,
+) -> io::Result<(SecondaryVcpuHandle, VcpuHandle)> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+    let (reply_tx, reply_rx) = mpsc::channel::<io::Result<WorkerReply>>();
+    let (init_tx, init_rx) = mpsc::sync_channel::<io::Result<VcpuHandle>>(1);
+
+    let join = thread::Builder::new()
+        .name(format!("cowsh-vcpu-{cpu_index}"))
+        .spawn(move || {
+            let mut vcpu = match Vcpu::new().and_then(|v| {
+                v.set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000 | u64::from(cpu_index))?;
+                Ok(v)
+            }) {
+                Ok(v) => {
+                    let h = v.handle();
+                    if init_tx.send(Ok(h)).is_err() {
+                        return;
+                    }
+                    v
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(io::Error::other(err)));
+                    return;
+                }
+            };
+
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    WorkerCmd::SetBootVtimer(offset) => {
+                        let res = vcpu
+                            .set_vtimer_offset(offset)
+                            .map(|()| WorkerReply::Ack)
+                            .map_err(io::Error::other);
+                        let _ = reply_tx.send(res);
+                    }
+                    WorkerCmd::RestoreSysRegs(entry) => {
+                        let res = entry
+                            .regs
+                            .restore_sys_regs(&vcpu)
+                            .and_then(|()| {
+                                vcpu.set_sys_reg(
+                                    sys_reg::MPIDR_EL1,
+                                    0x8000_0000 | u64::from(cpu_index),
+                                )
+                            })
+                            .map(|()| WorkerReply::Ack)
+                            .map_err(io::Error::other);
+                        let _ = reply_tx.send(res);
+                    }
+                    WorkerCmd::RestorePostGic(entry) => {
+                        let res = (|| {
+                            entry.regs.restore_icc_regs(&vcpu, &gic)?;
+                            entry.regs.restore_core_regs(&vcpu)?;
+                            vcpu.set_vtimer_mask(entry.vtimer_masked)?;
+                            Ok::<WorkerReply, cowsh_hv::HvError>(WorkerReply::Ack)
+                        })()
+                        .map_err(io::Error::other);
+                        psci.set_online(cpu_index as usize, entry.online);
+                        let _ = reply_tx.send(res);
+                    }
+                    WorkerCmd::StartRun {
+                        mailbox_ipa,
+                        warm_setup_active,
+                        vtimer_offset_override,
+                        stop_flag,
+                        outcome,
+                        all_handles,
+                    } => {
+                        if let Some(off) = vtimer_offset_override
+                            && let Err(err) = vcpu.set_vtimer_offset(off)
+                        {
+                            outcome.record_stop(
+                                Err(io::Error::other(err)),
+                                &stop_flag,
+                                &psci,
+                                &all_handles,
+                            );
+                            let _ = reply_tx.send(Ok(WorkerReply::Ack));
+                            continue;
+                        }
+                        let mut vtimer_pending_eoi = false;
+                        'outer: loop {
+                            match psci.wait_until_on(cpu_index as usize, &stop_flag) {
+                                WakeAction::Stopped => break 'outer,
+                                WakeAction::ResumeOnline => {}
+                                WakeAction::Boot {
+                                    entry_ipa,
+                                    context_id,
+                                } => {
+                                    let boot_res = (|| {
+                                        vcpu.set_reg(Reg::X0, context_id)?;
+                                        vcpu.set_reg(Reg::X1, 0)?;
+                                        vcpu.set_reg(Reg::X2, 0)?;
+                                        vcpu.set_reg(Reg::X3, 0)?;
+                                        vcpu.set_reg(Reg::Pc, entry_ipa)?;
+                                        vcpu.set_reg(Reg::Cpsr, 0x3c5)?;
+                                        gic.set_icc_reg(&vcpu, gic_icc_reg::SRE_EL1, 1)?;
+                                        gic.set_icc_reg(&vcpu, gic_icc_reg::PMR_EL1, 0xff)?;
+                                        gic.set_icc_reg(&vcpu, gic_icc_reg::IGRPEN1_EL1, 1)?;
+                                        Ok::<(), cowsh_hv::HvError>(())
+                                    })();
+                                    if let Err(err) = boot_res {
+                                        outcome.record_stop(
+                                            Err(io::Error::other(err)),
+                                            &stop_flag,
+                                            &psci,
+                                            &all_handles,
+                                        );
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            loop {
+                                if stop_flag.load(Ordering::Acquire) {
+                                    break 'outer;
+                                }
+                                let exit = match vcpu.run() {
+                                    Ok(e) => e,
+                                    Err(err) => {
+                                        outcome.record_stop(
+                                            Err(io::Error::other(err)),
+                                            &stop_flag,
+                                            &psci,
+                                            &all_handles,
+                                        );
+                                        break 'outer;
+                                    }
+                                };
+                                if stop_flag.load(Ordering::Acquire) {
+                                    break 'outer;
+                                }
+                                match handle_exit(
+                                    exit,
+                                    cpu_index,
+                                    &vcpu,
+                                    &gic,
+                                    &devices,
+                                    &memory,
+                                    mailbox_ipa,
+                                    &mut vtimer_pending_eoi,
+                                    warm_setup_active,
+                                    &*psci,
+                                ) {
+                                    Ok(None) => {}
+                                    Ok(Some(RunExit::CpuOff)) => {
+                                        vtimer_pending_eoi = false;
+                                        break;
+                                    }
+                                    Ok(Some(res)) => {
+                                        outcome.record_stop(
+                                            Ok(res),
+                                            &stop_flag,
+                                            &psci,
+                                            &all_handles,
+                                        );
+                                        break 'outer;
+                                    }
+                                    Err(err) => {
+                                        outcome.record_stop(
+                                            Err(err),
+                                            &stop_flag,
+                                            &psci,
+                                            &all_handles,
+                                        );
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = reply_tx.send(Ok(WorkerReply::Ack));
+                    }
+                    WorkerCmd::CaptureSnapshot => {
+                        let res = (|| {
+                            let regs = VcpuSnapshot::capture(&vcpu, &gic)?;
+                            let vtimer_offset = vcpu.get_vtimer_offset()?;
+                            let vtimer_masked = vcpu.get_vtimer_mask()?;
+                            Ok::<WorkerReply, cowsh_hv::HvError>(WorkerReply::Captured(Box::new(
+                                VcpuSnapshotEntry {
+                                    online: psci.is_online(cpu_index as usize),
+                                    vtimer_offset,
+                                    vtimer_masked,
+                                    regs,
+                                },
+                            )))
+                        })()
+                        .map_err(io::Error::other);
+                        let _ = reply_tx.send(res);
+                    }
+                    WorkerCmd::Shutdown => break,
+                }
+            }
+        })?;
+
+    let vcpu_handle = init_rx
+        .recv()
+        .map_err(|_| io::Error::other("secondary vCPU thread failed during startup"))??;
+    Ok((
+        SecondaryVcpuHandle {
+            cmd_tx,
+            reply_rx,
+            handle: Some(join),
+        },
+        vcpu_handle,
+    ))
+}
+
+struct RunStopGuard<'a> {
+    workers: &'a [SecondaryVcpuHandle],
+    stop_flag: &'a AtomicBool,
+    psci: &'a PsciState,
+    handles: &'a [VcpuHandle],
+    active: bool,
+}
+
+impl Drop for RunStopGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active || self.workers.is_empty() {
+            return;
+        }
+        self.stop_flag.store(true, Ordering::Release);
+        self.psci.wake_all();
+        let _ = VcpuHandle::request_exit_many(self.handles);
+        for w in self.workers {
+            let _ = w.reply_rx.recv();
+        }
+    }
+}
+
+/// One Hypervisor.framework VM. Drop order is intentional: destroy vCPU 0, join secondary
+/// vCPU threads (destroying their vCPUs), destroy the process-global VM (unmapping guest RAM),
+/// then drop `Arc<GuestMemory>` so `munmap` runs strictly after `hv_vm_destroy`.
 struct Machine {
     vcpu: Vcpu,
-    gic: Gic,
-    devices: DeviceBus,
+    vcpu_handles: Vec<VcpuHandle>,
+    workers: Vec<SecondaryVcpuHandle>,
+    gic: Arc<Gic>,
+    devices: Arc<Mutex<DeviceBus>>,
     mailbox_ipa: Option<u64>,
+    psci: Arc<PsciState>,
     _vm: Vm,
-    // The VM's mapping must be destroyed before `GuestMemory` unmaps its host pages.
-    memory: GuestMemory,
+    memory: Arc<GuestMemory>,
 }
 
 impl Machine {
     fn new(
         memory: GuestMemory,
         params: cowsh_hv::GicParams,
+        vcpu_count: u32,
         uart_stdout: Box<dyn Write + Send>,
         vsock_stdout: Box<dyn Write + Send>,
         vsock_stderr: Box<dyn Write + Send>,
@@ -251,6 +720,7 @@ impl Machine {
         Self::new_traced(
             memory,
             params,
+            vcpu_count,
             uart_stdout,
             vsock_stdout,
             vsock_stderr,
@@ -261,17 +731,21 @@ impl Machine {
     fn new_traced(
         memory: GuestMemory,
         params: cowsh_hv::GicParams,
+        vcpu_count: u32,
         uart_stdout: Box<dyn Write + Send>,
         vsock_stdout: Box<dyn Write + Send>,
         vsock_stderr: Box<dyn Write + Send>,
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<Self> {
+        let vcpu_count = validate_vcpu_count(vcpu_count, &params)?;
+        let memory = Arc::new(memory);
         let t_vm = trace.as_ref().map(|_| Instant::now());
         let config = VmConfig::new().map_err(io::Error::other)?;
         let vm = Vm::new(Some(&config)).map_err(io::Error::other)?;
-        let gic = vm
-            .create_gic(GICD_BASE, GICR_BASE)
-            .map_err(io::Error::other)?;
+        let gic = Arc::new(
+            vm.create_gic(GICD_BASE, GICR_BASE)
+                .map_err(io::Error::other)?,
+        );
         if let Some(ref mut tr) = trace
             && let Some(t) = t_vm
         {
@@ -293,16 +767,9 @@ impl Machine {
         {
             tr.hv_vm_map_ms = elapsed_ms(t);
         }
-        let t_vcpu = trace.as_ref().map(|_| Instant::now());
-        let vcpu = Vcpu::new().map_err(io::Error::other)?;
-        if let Some(ref mut tr) = trace
-            && let Some(t) = t_vcpu
-        {
-            tr.vcpu_create_ms = elapsed_ms(t);
-        }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= VIRTIO_BLK_INTID
+            || spi_end <= VIRTIO_NET_INTID
             || params.vtimer_intid == 0
         {
             return Err(io::Error::new(
@@ -310,14 +777,69 @@ impl Machine {
                 "Hypervisor.framework reported an incompatible GIC interrupt layout",
             ));
         }
+
+        let devices = Arc::new(Mutex::new(DeviceBus::new(
+            uart_stdout,
+            vsock_stdout,
+            vsock_stderr,
+        )));
+        let psci = Arc::new(PsciState::new(vcpu_count));
+
+        let t_vcpu = trace.as_ref().map(|_| Instant::now());
+        let vcpu = Vcpu::new().map_err(io::Error::other)?;
+        vcpu.set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000)
+            .map_err(io::Error::other)?;
+        let mut vcpu_handles = Vec::with_capacity(vcpu_count as usize);
+        vcpu_handles.push(vcpu.handle());
+        let mut workers = Vec::with_capacity((vcpu_count - 1) as usize);
+        for cpu_idx in 1..vcpu_count {
+            let (worker, handle) = spawn_secondary_vcpu(
+                cpu_idx,
+                Arc::clone(&gic),
+                Arc::clone(&devices),
+                Arc::clone(&memory),
+                Arc::clone(&psci),
+            )?;
+            vcpu_handles.push(handle);
+            workers.push(worker);
+        }
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_vcpu
+        {
+            tr.vcpu_create_ms = elapsed_ms(t);
+        }
+
         Ok(Self {
             vcpu,
+            vcpu_handles,
+            workers,
             gic,
-            devices: DeviceBus::new(uart_stdout, vsock_stdout, vsock_stderr),
+            devices,
             mailbox_ipa: None,
+            psci,
             _vm: vm,
             memory,
         })
+    }
+
+    fn vcpu_count(&self) -> u32 {
+        (self.workers.len() + 1) as u32
+    }
+
+    fn wait_workers_ack(&self) -> io::Result<()> {
+        for w in &self.workers {
+            match w
+                .reply_rx
+                .recv()
+                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))??
+            {
+                WorkerReply::Ack => {}
+                WorkerReply::Captured(_) => {
+                    return Err(io::Error::other("unexpected capture reply from worker"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn boot_linux(&self, entry_pc: u64, fdt_ipa: u64) -> io::Result<()> {
@@ -348,6 +870,14 @@ impl Machine {
         self.gic
             .set_icc_reg(&self.vcpu, gic_icc_reg::IGRPEN1_EL1, 1)
             .map_err(io::Error::other)?;
+
+        let boot_vtimer = self.vcpu.get_vtimer_offset().map_err(io::Error::other)?;
+        for w in &self.workers {
+            w.cmd_tx
+                .send(WorkerCmd::SetBootVtimer(boot_vtimer))
+                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        }
+        self.wait_workers_ack()?;
         Ok(())
     }
 
@@ -356,11 +886,31 @@ impl Machine {
         state: &SnapshotState,
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<()> {
+        if state.vcpus.len() != self.vcpu_count() as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "snapshot contains {} vCPUs, machine has {}",
+                    state.vcpus.len(),
+                    self.vcpu_count()
+                ),
+            ));
+        }
+
         let t_sys = trace.as_ref().map(|_| Instant::now());
-        state
-            .vcpu
+        for (w, entry) in self.workers.iter().zip(state.vcpus[1..].iter()) {
+            w.cmd_tx
+                .send(WorkerCmd::RestoreSysRegs(entry.clone()))
+                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        }
+        state.vcpus[0]
+            .regs
             .restore_sys_regs(&self.vcpu)
             .map_err(io::Error::other)?;
+        self.vcpu
+            .set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000)
+            .map_err(io::Error::other)?;
+        self.wait_workers_ack()?;
         if let Some(ref mut tr) = trace
             && let Some(t) = t_sys
         {
@@ -378,8 +928,13 @@ impl Machine {
         }
 
         let t_icc = trace.as_ref().map(|_| Instant::now());
-        state
-            .vcpu
+        for (w, entry) in self.workers.iter().zip(state.vcpus[1..].iter()) {
+            w.cmd_tx
+                .send(WorkerCmd::RestorePostGic(entry.clone()))
+                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        }
+        state.vcpus[0]
+            .regs
             .restore_icc_regs(&self.vcpu, &self.gic)
             .map_err(io::Error::other)?;
         if let Some(ref mut tr) = trace
@@ -389,10 +944,11 @@ impl Machine {
         }
 
         let t_core = trace.as_ref().map(|_| Instant::now());
-        state
-            .vcpu
+        state.vcpus[0]
+            .regs
             .restore_core_regs(&self.vcpu)
             .map_err(io::Error::other)?;
+        self.wait_workers_ack()?;
         if let Some(ref mut tr) = trace
             && let Some(t) = t_core
         {
@@ -401,98 +957,176 @@ impl Machine {
 
         let delta = host_ticks().saturating_sub(state.host_freeze_tick);
         self.vcpu
-            .set_vtimer_offset(state.vtimer_offset.saturating_add(delta))
+            .set_vtimer_offset(state.vcpus[0].vtimer_offset.saturating_add(delta))
             .map_err(io::Error::other)?;
         self.vcpu
-            .set_vtimer_mask(state.vtimer_masked)
+            .set_vtimer_mask(state.vcpus[0].vtimer_masked)
             .map_err(io::Error::other)?;
-        self.devices.restore_state(
+        self.devices.lock().unwrap().restore_state(
             state.uart0,
             state.uart1,
             state.vsock.as_ref(),
             state.blk.as_ref(),
+            state.net.as_ref(),
         );
         self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
     }
 
-    fn drain_guest_events(&mut self, rx: Option<&Receiver<GuestEvent>>, vsock_active: bool) {
+    fn capture_vcpu_snapshots(&self) -> io::Result<Vec<VcpuSnapshotEntry>> {
+        for w in &self.workers {
+            w.cmd_tx
+                .send(WorkerCmd::CaptureSnapshot)
+                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        }
+        let regs0 = VcpuSnapshot::capture(&self.vcpu, &self.gic).map_err(io::Error::other)?;
+        let off0 = self.vcpu.get_vtimer_offset().map_err(io::Error::other)?;
+        let mask0 = self.vcpu.get_vtimer_mask().map_err(io::Error::other)?;
+        let mut entries = Vec::with_capacity(self.workers.len() + 1);
+        entries.push(VcpuSnapshotEntry {
+            online: true,
+            vtimer_offset: off0,
+            vtimer_masked: mask0,
+            regs: regs0,
+        });
+        for w in &self.workers {
+            match w
+                .reply_rx
+                .recv()
+                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))??
+            {
+                WorkerReply::Captured(entry) => entries.push(*entry),
+                WorkerReply::Ack => {
+                    return Err(io::Error::other("unexpected ack reply during snapshot"));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn drain_guest_events_locked(
+        dev: &mut DeviceBus,
+        rx: Option<&Receiver<GuestEvent>>,
+        vsock_active: bool,
+    ) {
         let Some(receiver) = rx else {
             return;
         };
         if vsock_active {
-            while self.devices.vsock.outbound_len() < 256 * 1024
+            while dev.vsock.outbound_len() < 256 * 1024
                 && let Ok(ev) = receiver.try_recv()
             {
                 match ev {
                     GuestEvent::Stdin(bytes) => {
-                        self.devices.vsock.send_frame(VS_FRAME_STDIN, &bytes);
+                        dev.vsock.send_frame(VS_FRAME_STDIN, &bytes);
                     }
                     GuestEvent::StdinEof => {
-                        self.devices.vsock.send_frame(VS_FRAME_STDIN_EOF, &[]);
+                        dev.vsock.send_frame(VS_FRAME_STDIN_EOF, &[]);
                     }
                     GuestEvent::Signal(sig) => {
-                        self.devices
-                            .vsock
-                            .send_frame(VS_FRAME_SIGNAL, &sig.to_le_bytes());
+                        dev.vsock.send_frame(VS_FRAME_SIGNAL, &sig.to_le_bytes());
                     }
                     GuestEvent::Resize { rows, cols } => {
                         let mut buf = [0u8; 4];
                         buf[0..2].copy_from_slice(&rows.to_le_bytes());
                         buf[2..4].copy_from_slice(&cols.to_le_bytes());
-                        self.devices.vsock.send_frame(VS_FRAME_RESIZE, &buf);
+                        dev.vsock.send_frame(VS_FRAME_RESIZE, &buf);
                     }
                 }
             }
         } else {
-            while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
-                && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
+            while dev.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
+                && (dev.uart0.rx_len() == 0 || dev.uart0.rx_irq_enabled())
                 && let Ok(ev) = receiver.try_recv()
             {
                 match ev {
-                    GuestEvent::Stdin(bytes) => self.devices.uart0.push_rx(&bytes),
-                    GuestEvent::StdinEof => self.devices.uart0.push_rx(&[0x04, 0x04]),
+                    GuestEvent::Stdin(bytes) => dev.uart0.push_rx(&bytes),
+                    GuestEvent::StdinEof => dev.uart0.push_rx(&[0x04, 0x04]),
                     GuestEvent::Signal(_) | GuestEvent::Resize { .. } => {}
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         input: Option<&Receiver<GuestEvent>>,
         vsock_active: bool,
+        warm_setup_active: bool,
+        worker_vtimers: Option<&[u64]>,
         deadline: Option<Instant>,
         canceled: Option<&AtomicBool>,
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<RunExit> {
         let t_run = trace.as_ref().map(|_| Instant::now());
         let mut vtimer_pending_eoi = false;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let shared_outcome = Arc::new(SharedRunOutcome::new());
+        let all_handles = Arc::new(self.vcpu_handles.clone());
+
+        if let Some(offsets) = worker_vtimers {
+            self.vcpu
+                .set_vtimer_offset(offsets[0])
+                .map_err(io::Error::other)?;
+        }
+
+        let mut stop_guard = RunStopGuard {
+            workers: &self.workers,
+            stop_flag: &stop_flag,
+            psci: &self.psci,
+            handles: &self.vcpu_handles,
+            active: !self.workers.is_empty(),
+        };
+
+        for (slot, w) in self.workers.iter().enumerate() {
+            let offset_override = worker_vtimers.and_then(|v| v.get(slot + 1).copied());
+            w.cmd_tx
+                .send(WorkerCmd::StartRun {
+                    mailbox_ipa: self.mailbox_ipa,
+                    warm_setup_active,
+                    vtimer_offset_override: offset_override,
+                    stop_flag: Arc::clone(&stop_flag),
+                    outcome: Arc::clone(&shared_outcome),
+                    all_handles: Arc::clone(&all_handles),
+                })
+                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        }
+
+        let mut local_result: Option<io::Result<RunExit>> = None;
         loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
             if let Some(dl) = deadline
                 && Instant::now() >= dl
             {
-                self.devices.uart0.flush_tx();
-                self.devices.vsock.flush_outputs();
-                return Err(io::Error::new(
+                local_result = Some(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "guest execution exceeded configured timeout",
-                ));
+                )));
+                break;
             }
             if canceled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                self.devices.uart0.flush_tx();
-                self.devices.vsock.flush_outputs();
-                return Err(io::Error::new(
+                local_result = Some(Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "guest execution canceled after its client or coordinator disconnected",
-                ));
+                )));
+                break;
             }
-            self.drain_guest_events(input, vsock_active);
-            self.devices.process_virtio(&mut self.memory)?;
-            self.devices
-                .sync_irqs(&self.gic)
-                .map_err(io::Error::other)?;
-            let exit = self.vcpu.run().map_err(io::Error::other)?;
+            {
+                let mut dev = self.devices.lock().unwrap();
+                Self::drain_guest_events_locked(&mut dev, input, vsock_active);
+                dev.process_virtio(&self.memory)?;
+                dev.sync_irqs(&self.gic).map_err(io::Error::other)?;
+            }
+            let exit = match self.vcpu.run() {
+                Ok(e) => e,
+                Err(err) => {
+                    local_result = Some(Err(io::Error::other(err)));
+                    break;
+                }
+            };
             if let Some(ref mut tr) = trace {
                 tr.exits_total += 1;
                 match exit {
@@ -508,38 +1142,80 @@ impl Machine {
                     VcpuExit::Unknown(_) => {}
                 }
             }
-            if let Some(outcome) = handle_exit(
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            match handle_exit(
                 exit,
+                0,
                 &self.vcpu,
                 &self.gic,
-                &mut self.devices,
-                &mut self.memory,
+                &self.devices,
+                &self.memory,
                 self.mailbox_ipa,
                 &mut vtimer_pending_eoi,
-            )? {
-                self.devices.uart0.flush_tx();
-                self.devices.vsock.flush_outputs();
-                if let Some(ref mut tr) = trace
-                    && let Some(t) = t_run
-                {
-                    tr.vcpu_run_ms = elapsed_ms(t);
+                warm_setup_active,
+                &*self.psci,
+            ) {
+                Ok(None) => {}
+                Ok(Some(outcome)) => {
+                    shared_outcome.record_stop(Ok(outcome), &stop_flag, &self.psci, &all_handles);
+                    local_result = Some(Ok(outcome));
+                    break;
                 }
-                return Ok(outcome);
+                Err(err) => {
+                    let msg = err.to_string();
+                    shared_outcome.record_stop(Err(err), &stop_flag, &self.psci, &all_handles);
+                    local_result = Some(Err(io::Error::other(msg)));
+                    break;
+                }
             }
             if let Some(ref mut tr) = trace
                 && tr.time_to_exit_pkt_ms.is_none()
-                && (self.devices.uart1.exit_signaled() || self.devices.vsock.exit_code().is_some())
-                && let Some(t) = t_run
             {
-                tr.time_to_exit_pkt_ms = Some(elapsed_ms(t));
+                let dev = self.devices.lock().unwrap();
+                if (dev.uart1.exit_signaled() || dev.vsock.exit_code().is_some())
+                    && let Some(t) = t_run
+                {
+                    tr.time_to_exit_pkt_ms = Some(elapsed_ms(t));
+                }
             }
             if exit == VcpuExit::Canceled {
-                self.drain_guest_events(input, vsock_active);
-                self.devices.process_virtio(&mut self.memory)?;
+                let mut dev = self.devices.lock().unwrap();
+                Self::drain_guest_events_locked(&mut dev, input, vsock_active);
+                dev.process_virtio(&self.memory)?;
+                dev.sync_irqs(&self.gic).map_err(io::Error::other)?;
             }
-            self.devices
-                .sync_irqs(&self.gic)
-                .map_err(io::Error::other)?;
+        }
+
+        if stop_guard.active {
+            stop_flag.store(true, Ordering::Release);
+            self.psci.wake_all();
+            let _ = VcpuHandle::request_exit_many(&self.vcpu_handles);
+            self.wait_workers_ack()?;
+            stop_guard.active = false;
+        }
+        drop(stop_guard);
+
+        {
+            let mut dev = self.devices.lock().unwrap();
+            dev.uart0.flush_tx();
+            dev.vsock.flush_outputs();
+        }
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_run
+        {
+            tr.vcpu_run_ms = elapsed_ms(t);
+        }
+
+        if let Some(res) = shared_outcome.take() {
+            res
+        } else if let Some(res) = local_result {
+            res
+        } else {
+            Err(io::Error::other(
+                "vCPU execution ended without an exit reason",
+            ))
         }
     }
 }
@@ -552,12 +1228,20 @@ pub enum FreezeDisk {
     CreateMb(u64),
 }
 
+pub struct WarmFreezeSetup {
+    pub wake: WakePacket,
+    pub io: RunIo,
+    pub publish: Vec<(u16, u16)>,
+}
+
 pub struct FreezeOptions {
     pub stdout: Box<dyn Write + Send>,
     pub kernel_file: Option<PathBuf>,
     pub initrd_file: Option<PathBuf>,
     pub disk: FreezeDisk,
+    pub vcpu_count: u32,
     pub if_exists: IfExists,
+    pub warm_setup: Option<WarmFreezeSetup>,
 }
 
 impl Default for FreezeOptions {
@@ -567,7 +1251,9 @@ impl Default for FreezeOptions {
             kernel_file: None,
             initrd_file: None,
             disk: FreezeDisk::None,
+            vcpu_count: 1,
             if_exists: IfExists::Error,
+            warm_setup: None,
         }
     }
 }
@@ -618,6 +1304,7 @@ pub fn boot_and_freeze_with_options(
     options: FreezeOptions,
 ) -> io::Result<SnapshotManifest> {
     let params = Gic::parameters().map_err(io::Error::other)?;
+    let vcpu_count = validate_vcpu_count(options.vcpu_count, &params)?;
     let gic_compat = SnapshotGicCompat::from(&params);
     let staging = match SnapshotStaging::begin(snapshot_dir, &gic_compat, options.if_exists)? {
         StagedFreeze::KeptExisting(manifest) => return Ok(*manifest),
@@ -647,6 +1334,7 @@ pub fn boot_and_freeze_with_options(
         kernel_image,
         initrd,
         ram_size,
+        vcpu_count,
         params,
         staged_disk.is_some(),
         options.stdout,
@@ -655,79 +1343,279 @@ pub fn boot_and_freeze_with_options(
     )?;
     if let Some((ref disk_path, disk_len)) = staged_disk {
         let disk_file = OpenOptions::new().read(true).write(true).open(disk_path)?;
-        machine.devices.blk.attach_disk(disk_file, disk_len, false);
+        machine
+            .devices
+            .lock()
+            .unwrap()
+            .blk
+            .attach_disk(disk_file, disk_len, false);
     }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
-        machine.devices.uart0.set_muted(true);
+        machine.devices.lock().unwrap().uart0.set_muted(true);
     }
     machine.boot_linux(loaded.entry_pc, loaded.fdt_ipa)?;
     machine
         .devices
+        .lock()
+        .unwrap()
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None, false, None, None, None)? {
+    match machine.run(None, false, false, None, None, None, None)? {
         RunExit::Freeze => {
-            machine.devices.uart0.set_muted(false);
-            machine.devices.blk.flush_backing()?;
-            let vcpu =
-                VcpuSnapshot::capture(&machine.vcpu, &machine.gic).map_err(io::Error::other)?;
-            let mailbox_ipa =
-                validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
-            let vsock = machine
-                .devices
-                .uart1
-                .vsock_ready()
-                .then(|| machine.devices.vsock.snapshot());
-            let blk = machine
-                .devices
-                .blk
-                .is_attached()
-                .then(|| machine.devices.blk.snapshot());
-            machine.devices.blk.detach_and_flush()?;
-            let state = SnapshotState::capture(
-                machine.memory.size(),
-                host_ticks(),
-                machine.vcpu.get_vtimer_offset().map_err(io::Error::other)?,
-                machine.vcpu.get_vtimer_mask().map_err(io::Error::other)?,
-                mailbox_ipa,
-                vcpu,
-                machine.gic.save_state().map_err(io::Error::other)?,
-                machine.devices.uart0.snapshot(),
-                machine.devices.uart1.uart.snapshot(),
-                vsock,
-                blk,
-            );
-            let (disk_file, disk_sha256, disk_size) =
-                if let Some((ref disk_path, disk_len)) = staged_disk {
-                    (
-                        Some("base.ext4"),
-                        Some(sha256_file_hex(disk_path)?),
-                        Some(disk_len),
-                    )
-                } else {
-                    (None, None, None)
-                };
-            let meta = FreezeMetadata {
-                gic: gic_compat,
+            if let Some(warm_setup) = options.warm_setup {
+                run_warm_setup_until_freeze(&mut machine, warm_setup, None)?;
+            }
+            capture_and_commit_snapshot(
+                &mut machine,
+                staged_disk.as_ref().map(|(p, len)| (p.as_path(), *len)),
+                staging,
+                gic_compat,
                 kernel_sha256,
                 initramfs_sha256,
-                kernel_file: options.kernel_file.as_deref(),
-                initrd_file: options.initrd_file.as_deref(),
-                disk_file,
-                disk_sha256,
-                disk_size,
-                if_exists: options.if_exists,
-            };
-            staging.commit(&machine.memory, &state, &meta)
+                options.kernel_file.as_deref(),
+                options.initrd_file.as_deref(),
+                options.if_exists,
+            )
         }
         RunExit::Shutdown(code) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!("guest powered off before freeze (exit code {code})"),
         )),
-        RunExit::Reset => Err(io::Error::new(
+        RunExit::Reset | RunExit::CpuOff => Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "guest requested reset before freeze",
+        )),
+    }
+}
+
+struct SnapshotDiskCleanup(Option<PathBuf>);
+
+impl Drop for SnapshotDiskCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Thaws `base_snapshot_dir`, executes `warm_setup` inside the live guest until the command or
+/// interactive session exits cleanly, and atomically freezes the resulting RAM and disk state to
+/// `target_snapshot_dir` (leaving background processes alive in `base.mem`).
+pub fn freeze_from_snapshot(
+    base_snapshot_dir: &Path,
+    target_snapshot_dir: &Path,
+    warm_setup: WarmFreezeSetup,
+    if_exists: IfExists,
+) -> io::Result<SnapshotManifest> {
+    if if_exists == IfExists::Error && target_snapshot_dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "snapshot {} already exists; remove it or pass `--force`",
+                target_snapshot_dir.display()
+            ),
+        ));
+    }
+    let params = Gic::parameters().map_err(io::Error::other)?;
+    let gic_compat = SnapshotGicCompat::from(&params);
+    if if_exists == IfExists::KeepExisting
+        && target_snapshot_dir.exists()
+        && let StagedFreeze::KeptExisting(manifest) =
+            SnapshotStaging::begin(target_snapshot_dir, &gic_compat, if_exists)?
+    {
+        return Ok(*manifest);
+    }
+
+    let tmp_dir = default_disk_tmp_dir(target_snapshot_dir);
+    let mut vm = PrewarmedVm::prepare_with_disk(base_snapshot_dir, None, Some(&tmp_dir), true)?;
+    let mut disk_cleanup = SnapshotDiskCleanup(vm.preserved_disk_path.clone());
+    let disk_len = vm.manifest.disk_size;
+
+    let delta = host_ticks().saturating_sub(vm.host_freeze_tick);
+    let rebased_vtimers: Vec<u64> = vm
+        .saved_vtimer_offsets
+        .iter()
+        .map(|off| off.saturating_add(delta))
+        .collect();
+
+    run_warm_setup_until_freeze(&mut vm.machine, warm_setup, Some(&rebased_vtimers))?;
+
+    let staging = match SnapshotStaging::begin(target_snapshot_dir, &gic_compat, if_exists)? {
+        StagedFreeze::KeptExisting(manifest) => return Ok(*manifest),
+        StagedFreeze::Active(staging) => staging,
+    };
+
+    vm.machine.devices.lock().unwrap().blk.flush_backing()?;
+    let staged_disk = if let Some(tmp_disk_path) = disk_cleanup.0.take() {
+        let dest = staging.staging_dir().join("base.ext4");
+        if fs::rename(&tmp_disk_path, &dest).is_err() {
+            let _ = clone_or_copy_to_staging(&tmp_disk_path, &dest)?;
+            let _ = fs::remove_file(&tmp_disk_path);
+        }
+        let len = match disk_len {
+            Some(l) => l,
+            None => fs::metadata(&dest)?.len(),
+        };
+        Some((dest, len))
+    } else {
+        None
+    };
+
+    capture_and_commit_snapshot(
+        &mut vm.machine,
+        staged_disk.as_ref().map(|(p, len)| (p.as_path(), *len)),
+        staging,
+        gic_compat,
+        vm.manifest.kernel_sha256.clone(),
+        vm.manifest.initramfs_sha256.clone(),
+        vm.manifest.kernel_file.as_deref().map(Path::new),
+        vm.manifest.initrd_file.as_deref().map(Path::new),
+        if_exists,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_and_commit_snapshot(
+    machine: &mut Machine,
+    staged_disk: Option<(&Path, u64)>,
+    staging: SnapshotStaging<'_>,
+    gic_compat: SnapshotGicCompat,
+    kernel_sha256: Option<String>,
+    initramfs_sha256: Option<String>,
+    kernel_file: Option<&Path>,
+    initrd_file: Option<&Path>,
+    if_exists: IfExists,
+) -> io::Result<SnapshotManifest> {
+    let vcpus = machine.capture_vcpu_snapshots()?;
+    let gic_state = machine.gic.save_state().map_err(io::Error::other)?;
+    let (mailbox_ipa, uart0, uart1, vsock, blk, net) = {
+        let mut dev = machine.devices.lock().unwrap();
+        dev.uart0.set_muted(false);
+        dev.blk.flush_backing()?;
+        dev.net.set_notify_fd(None);
+        dev.net.disable_nat();
+        let mailbox_ipa =
+            validated_mailbox_ipa(&machine.memory, dev.uart1.mailbox_ipa()).or(machine.mailbox_ipa);
+        let vsock = (dev.uart1.vsock_ready() || dev.vsock.is_ready()).then(|| dev.vsock.snapshot());
+        let blk = dev.blk.is_attached().then(|| dev.blk.snapshot());
+        let net = dev.net.is_ready().then(|| dev.net.snapshot());
+        dev.blk.detach_and_flush()?;
+        (
+            mailbox_ipa,
+            dev.uart0.snapshot(),
+            dev.uart1.uart.snapshot(),
+            vsock,
+            blk,
+            net,
+        )
+    };
+    let state = SnapshotState::capture(
+        machine.memory.size(),
+        host_ticks(),
+        mailbox_ipa,
+        vcpus,
+        gic_state,
+        uart0,
+        uart1,
+        vsock,
+        blk,
+        net,
+    );
+    let (disk_file, disk_sha256, disk_size) = if let Some((disk_path, disk_len)) = staged_disk {
+        (
+            Some("base.ext4"),
+            Some(sha256_file_hex(disk_path)?),
+            Some(disk_len),
+        )
+    } else {
+        (None, None, None)
+    };
+    let meta = FreezeMetadata {
+        gic: gic_compat,
+        kernel_sha256,
+        initramfs_sha256,
+        kernel_file,
+        initrd_file,
+        disk_file,
+        disk_sha256,
+        disk_size,
+        if_exists,
+    };
+    staging.commit(&machine.memory, &state, &meta)
+}
+
+fn run_warm_setup_until_freeze(
+    machine: &mut Machine,
+    setup: WarmFreezeSetup,
+    worker_vtimers: Option<&[u64]>,
+) -> io::Result<()> {
+    {
+        let dev = machine.devices.lock().unwrap();
+        if !dev.uart1.vsock_ready() && !dev.vsock.is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "warm snapshot setup requires virtio-vsock guest support",
+            ));
+        }
+    }
+    if !setup.wake.mode.is_warm_setup() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "warm snapshot setup requires a WarmSetup WakeMode",
+        ));
+    }
+    let WarmFreezeSetup {
+        wake,
+        io: io_cfg,
+        publish,
+    } = setup;
+    let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
+    let net_active = wake.net || !publish.is_empty();
+    {
+        let mut dev = machine.devices.lock().unwrap();
+        dev.vsock.set_sinks(io_cfg.stdout, io_cfg.stderr);
+        if net_active {
+            dev.net.enable_nat(&publish)?;
+        }
+    }
+    inject_wake_packet_with_port(machine, &wake, true, 50_001)?;
+    {
+        let mut dev = machine.devices.lock().unwrap();
+        dev.process_virtio(&machine.memory)?;
+        dev.force_sync_irqs(&machine.gic)
+            .map_err(io::Error::other)?;
+    }
+
+    let outcome = run_machine_session_internal(
+        machine,
+        true,
+        true,
+        net_active,
+        worker_vtimers,
+        io_cfg.enable_stdin,
+        io_cfg.stdin_fd,
+        io_cfg.cancel_fds,
+        io_cfg.signal_fd,
+        io_cfg.resize_fd,
+        deadline,
+        None,
+    );
+    {
+        let mut dev = machine.devices.lock().unwrap();
+        dev.net.set_notify_fd(None);
+        dev.net.disable_nat();
+        dev.vsock
+            .set_sinks(Box::new(io::sink()), Box::new(io::sink()));
+    }
+    match outcome? {
+        RunExit::Freeze => Ok(()),
+        RunExit::Shutdown(code) => Err(io::Error::other(format!(
+            "warm setup exited with status {code}"
+        ))),
+        RunExit::Reset | RunExit::CpuOff => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "guest requested reset during warm setup",
         )),
     }
 }
@@ -749,6 +1637,37 @@ pub fn cold_boot_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
+    cold_boot_and_run_with_cpus(kernel_image, initrd, ram_size, 1, wake, io_cfg)
+}
+
+pub fn cold_boot_and_run_with_cpus(
+    kernel_image: &[u8],
+    initrd: Option<&[u8]>,
+    ram_size: usize,
+    vcpu_count: u32,
+    wake: WakePacket,
+    io_cfg: RunIo,
+) -> io::Result<i32> {
+    cold_boot_and_run_with_options(
+        kernel_image,
+        initrd,
+        ram_size,
+        vcpu_count,
+        wake,
+        io_cfg,
+        &[],
+    )
+}
+
+pub fn cold_boot_and_run_with_options(
+    kernel_image: &[u8],
+    initrd: Option<&[u8]>,
+    ram_size: usize,
+    vcpu_count: u32,
+    wake: WakePacket,
+    io_cfg: RunIo,
+    publish: &[(u16, u16)],
+) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
     let cold_disk = if let Some(ref disk_path) = io_cfg.cold_disk {
         let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
@@ -762,33 +1681,42 @@ pub fn cold_boot_and_run_with_io(
         kernel_image,
         initrd,
         ram_size,
+        vcpu_count,
         cold_disk.is_some(),
         io_cfg.stdout,
         Box::new(io::sink()),
         io_cfg.stderr,
     )?;
     if let Some((disk_file, disk_len)) = cold_disk {
-        machine.devices.blk.attach_disk(disk_file, disk_len, false);
+        machine
+            .devices
+            .lock()
+            .unwrap()
+            .blk
+            .attach_disk(disk_file, disk_len, false);
     }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
-        machine.devices.uart0.set_muted(true);
+        machine.devices.lock().unwrap().uart0.set_muted(true);
     }
     machine.boot_linux(loaded.entry_pc, loaded.fdt_ipa)?;
     machine
         .devices
+        .lock()
+        .unwrap()
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
     {
-        let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
-        match machine.run(None, false, deadline, None, None)? {
+        let _watchdog = RunWatchdog::start(&machine.vcpu_handles, deadline)?;
+        match machine.run(None, false, false, None, deadline, None, None)? {
             RunExit::Freeze => {
-                machine.devices.uart0.set_muted(false);
+                let mut dev = machine.devices.lock().unwrap();
+                dev.uart0.set_muted(false);
                 machine.mailbox_ipa =
-                    validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
-                if machine.devices.uart1.vsock_ready() {
-                    let stdout_sink = machine.devices.uart0.replace_sink(Box::new(io::sink()));
-                    machine.devices.vsock.set_stdout(stdout_sink);
+                    validated_mailbox_ipa(&machine.memory, dev.uart1.mailbox_ipa());
+                if dev.uart1.vsock_ready() {
+                    let stdout_sink = dev.uart0.replace_sink(Box::new(io::sink()));
+                    dev.vsock.set_stdout(stdout_sink);
                 }
             }
             RunExit::Shutdown(code) => {
@@ -797,7 +1725,7 @@ pub fn cold_boot_and_run_with_io(
                     format!("guest powered off before ready (exit code {code})"),
                 ));
             }
-            RunExit::Reset => {
+            RunExit::Reset | RunExit::CpuOff => {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "guest requested reset before ready",
@@ -805,19 +1733,26 @@ pub fn cold_boot_and_run_with_io(
             }
         }
     }
-    let vsock_active = machine.devices.uart1.vsock_ready();
-    inject_wake_packet(&mut machine, &wake, vsock_active)?;
-    if vsock_active {
-        machine.devices.process_virtio(&mut machine.memory)?;
+    let vsock_active = machine.devices.lock().unwrap().uart1.vsock_ready();
+    let net_active = wake.net || !publish.is_empty();
+    if net_active {
+        machine.devices.lock().unwrap().net.enable_nat(publish)?;
     }
-    machine
-        .devices
-        .force_sync_irqs(&machine.gic)
-        .map_err(io::Error::other)?;
+    inject_wake_packet(&mut machine, &wake, vsock_active)?;
+    {
+        let mut dev = machine.devices.lock().unwrap();
+        if vsock_active {
+            dev.process_virtio(&machine.memory)?;
+        }
+        dev.force_sync_irqs(&machine.gic)
+            .map_err(io::Error::other)?;
+    }
 
     let code = run_machine_session(
         &mut machine,
         vsock_active,
+        net_active,
+        None,
         io_cfg.enable_stdin,
         io_cfg.stdin_fd,
         io_cfg.cancel_fds,
@@ -826,14 +1761,16 @@ pub fn cold_boot_and_run_with_io(
         deadline,
         None,
     )?;
-    machine.devices.blk.detach_and_flush()?;
+    machine.devices.lock().unwrap().blk.detach_and_flush()?;
     Ok(code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn boot_machine(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
+    vcpu_count: u32,
     attach_blk: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
@@ -844,6 +1781,7 @@ fn boot_machine(
         kernel_image,
         initrd,
         ram_size,
+        vcpu_count,
         params,
         attach_blk,
         uart_stdout,
@@ -857,31 +1795,35 @@ fn boot_machine_with_params(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
+    vcpu_count: u32,
     params: cowsh_hv::GicParams,
     attach_blk: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
+    let vcpu_count = validate_vcpu_count(vcpu_count, &params)?;
     let mut memory = GuestMemory::allocate_anonymous(RAM_BASE, ram_size)?;
     let bootargs = std::env::var("COWSH_BOOTARGS").unwrap_or_else(|_| DEFAULT_BOOTARGS.to_owned());
-    let virtio_slots = [
+    let mut active_slots = vec![
         VirtioMmioSlot {
             base: VIRTIO_VSOCK_BASE,
             size: VIRTIO_VSOCK_SIZE,
             spi: VIRTIO_VSOCK_SPI,
         },
         VirtioMmioSlot {
+            base: VIRTIO_NET_BASE,
+            size: VIRTIO_NET_SIZE,
+            spi: VIRTIO_NET_SPI,
+        },
+    ];
+    if attach_blk {
+        active_slots.push(VirtioMmioSlot {
             base: VIRTIO_BLK_BASE,
             size: VIRTIO_BLK_SIZE,
             spi: VIRTIO_BLK_SPI,
-        },
-    ];
-    let active_slots = if attach_blk {
-        &virtio_slots[..]
-    } else {
-        &virtio_slots[..1]
-    };
+        });
+    }
     let loaded = load_linux_and_fdt(
         &mut memory,
         kernel_image,
@@ -892,22 +1834,30 @@ fn boot_machine_with_params(
             build_machine_fdt(&MachineFdtConfig {
                 ram_base: RAM_BASE,
                 ram_size: ram_size as u64,
+                vcpu_count,
                 gicd_base: GICD_BASE,
                 gicd_size: params.distributor_size as u64,
                 gicr_base: GICR_BASE,
-                gicr_size: params.redistributor_size as u64,
+                gicr_size: (params.redistributor_size as u64) * u64::from(vcpu_count),
                 uart0_base: crate::layout::UART0_BASE,
                 uart0_spi: crate::layout::UART0_SPI,
                 uart1_base: crate::layout::UART1_BASE,
                 uart1_spi: crate::layout::UART1_SPI,
-                virtio_mmio: active_slots,
+                virtio_mmio: &active_slots,
                 initrd_start,
                 initrd_end,
                 bootargs: &bootargs,
             })
         },
     )?;
-    let machine = Machine::new(memory, params, uart_stdout, vsock_stdout, vsock_stderr)?;
+    let machine = Machine::new(
+        memory,
+        params,
+        vcpu_count,
+        uart_stdout,
+        vsock_stdout,
+        vsock_stderr,
+    )?;
     Ok((machine, loaded))
 }
 
@@ -931,7 +1881,7 @@ fn default_disk_tmp_dir(snapshot_dir: &Path) -> PathBuf {
 pub struct PrewarmedVm {
     machine: Machine,
     manifest: SnapshotManifest,
-    saved_vtimer_offset: u64,
+    saved_vtimer_offsets: Vec<u64>,
     host_freeze_tick: u64,
     vsock_active: bool,
     preserved_disk_path: Option<PathBuf>,
@@ -1003,23 +1953,30 @@ impl PrewarmedVm {
         let mut machine = Machine::new_traced(
             memory,
             params,
+            manifest.vcpu_count,
             Box::new(io::sink()),
             Box::new(io::sink()),
             Box::new(io::sink()),
             trace.as_mut(),
         )?;
         let preserved_disk_path = if let Some(disk) = cloned_disk {
-            machine.devices.blk.attach_disk(disk.file, disk.len, false);
+            machine
+                .devices
+                .lock()
+                .unwrap()
+                .blk
+                .attach_disk(disk.file, disk.len, false);
             disk.preserved_path
         } else {
             None
         };
         machine.restore_state(&state, trace.as_mut())?;
+        let saved_vtimer_offsets = state.vcpus.iter().map(|v| v.vtimer_offset).collect();
 
         Ok(Self {
             machine,
             manifest,
-            saved_vtimer_offset: state.vtimer_offset,
+            saved_vtimer_offsets,
             host_freeze_tick: state.host_freeze_tick,
             vsock_active: state.vsock.is_some(),
             preserved_disk_path,
@@ -1042,12 +1999,23 @@ impl PrewarmedVm {
     /// Re-synchronizes virtual timer drift relative to dispatch time, injects `wake`,
     /// binds I/O, runs the guest to shutdown/timeout, and optionally formats a startup trace.
     pub fn run_traced(
-        mut self,
+        self,
         wake: WakePacket,
         io_cfg: RunIo,
         trace_kind: &str,
     ) -> io::Result<(i32, Option<String>)> {
+        self.run_traced_with_net(wake, io_cfg, trace_kind, &[])
+    }
+
+    pub fn run_traced_with_net(
+        mut self,
+        wake: WakePacket,
+        io_cfg: RunIo,
+        trace_kind: &str,
+        publish: &[(u16, u16)],
+    ) -> io::Result<(i32, Option<String>)> {
         let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
+        let net_active = wake.net || !publish.is_empty();
         if self.trace.is_none()
             && let Some(t0) = io_cfg.trace_startup
         {
@@ -1056,33 +2024,38 @@ impl PrewarmedVm {
                 ..StartupTrace::default()
             });
         }
-        if self.vsock_active {
-            self.machine
-                .devices
-                .vsock
-                .set_sinks(io_cfg.stdout, io_cfg.stderr);
-        } else {
-            self.machine.devices.uart0.set_sink(io_cfg.stdout);
+        {
+            let mut dev = self.machine.devices.lock().unwrap();
+            if self.vsock_active {
+                dev.vsock.set_sinks(io_cfg.stdout, io_cfg.stderr);
+            } else {
+                dev.uart0.set_sink(io_cfg.stdout);
+            }
+            if net_active {
+                dev.net.enable_nat(publish)?;
+            } else {
+                dev.net.disable_nat();
+            }
         }
 
         let t_wake = self.trace.as_ref().map(|_| Instant::now());
         // Always recompute vtimer offset at dispatch time rather than prepare time so an idle
         // dwell in a warm pool does not advance guest virtual time or trigger watchdog stalls.
         let delta = host_ticks().saturating_sub(self.host_freeze_tick);
-        self.machine
-            .vcpu
-            .set_vtimer_offset(self.saved_vtimer_offset.saturating_add(delta))
-            .map_err(io::Error::other)?;
+        let worker_vtimers: Vec<u64> = self
+            .saved_vtimer_offsets
+            .iter()
+            .map(|off| off.saturating_add(delta))
+            .collect();
         inject_wake_packet(&mut self.machine, &wake, self.vsock_active)?;
-        if self.vsock_active {
-            self.machine
-                .devices
-                .process_virtio(&mut self.machine.memory)?;
+        {
+            let mut dev = self.machine.devices.lock().unwrap();
+            if self.vsock_active {
+                dev.process_virtio(&self.machine.memory)?;
+            }
+            dev.force_sync_irqs(&self.machine.gic)
+                .map_err(io::Error::other)?;
         }
-        self.machine
-            .devices
-            .force_sync_irqs(&self.machine.gic)
-            .map_err(io::Error::other)?;
         if let Some(ref mut tr) = self.trace
             && let Some(t) = t_wake
         {
@@ -1092,6 +2065,8 @@ impl PrewarmedVm {
         let code = run_machine_session(
             &mut self.machine,
             self.vsock_active,
+            net_active,
+            Some(&worker_vtimers),
             io_cfg.enable_stdin,
             io_cfg.stdin_fd,
             io_cfg.cancel_fds,
@@ -1102,7 +2077,7 @@ impl PrewarmedVm {
         )?;
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
         if self.preserved_disk_path.is_some() {
-            let _ = self.machine.devices.blk.detach_and_flush();
+            let _ = self.machine.devices.lock().unwrap().blk.detach_and_flush();
         }
         drop(self.machine);
         let report = self.trace.take().map(|mut tr| {
@@ -1137,6 +2112,15 @@ pub fn thaw_and_run_with_disk_outcome(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<(i32, Option<PathBuf>)> {
+    thaw_and_run_with_net(snapshot_dir, wake, io_cfg, &[])
+}
+
+pub fn thaw_and_run_with_net(
+    snapshot_dir: &Path,
+    wake: WakePacket,
+    io_cfg: RunIo,
+    publish: &[(u16, u16)],
+) -> io::Result<(i32, Option<PathBuf>)> {
     let vm = PrewarmedVm::prepare_with_disk(
         snapshot_dir,
         io_cfg.trace_startup,
@@ -1144,7 +2128,7 @@ pub fn thaw_and_run_with_disk_outcome(
         io_cfg.keep_disk,
     )?;
     let preserved = vm.preserved_disk_path().map(Path::to_path_buf);
-    let (code, trace_report) = vm.run_traced(wake, io_cfg, "thaw")?;
+    let (code, trace_report) = vm.run_traced_with_net(wake, io_cfg, "thaw", publish)?;
     if let Some(report) = trace_report {
         eprint!("{report}");
     }
@@ -1173,27 +2157,36 @@ fn inject_wake_packet(
     wake: &WakePacket,
     vsock_active: bool,
 ) -> io::Result<()> {
+    inject_wake_packet_with_port(machine, wake, vsock_active, 50_000)
+}
+
+fn inject_wake_packet_with_port(
+    machine: &mut Machine,
+    wake: &WakePacket,
+    vsock_active: bool,
+    host_port: u32,
+) -> io::Result<()> {
     let encoded = wake.encode();
+    let mut dev = machine.devices.lock().unwrap();
     if vsock_active {
-        machine
-            .devices
-            .vsock
-            .start_session(50_000, VSOCK_CONTROL_PORT);
-        machine.devices.vsock.send_frame(VS_FRAME_WAKE, &encoded);
+        dev.vsock.start_session(host_port, VSOCK_CONTROL_PORT);
+        dev.vsock.send_frame(VS_FRAME_WAKE, &encoded);
         return Ok(());
     }
     if let Some(ipa) = machine.mailbox_ipa
         && encoded.len() <= MAILBOX_MAX_WAKE_BYTES
     {
-        machine.memory.write_at_ipa(ipa, &[0u8; ExitPacket::SIZE])?;
         machine
             .memory
-            .write_at_ipa(ipa + MAILBOX_WAKE_OFFSET as u64, &encoded)?;
-        machine.devices.uart1.set_mailbox_active(true);
-        machine.devices.uart1.uart.push_rx(&[MAILBOX_DOORBELL]);
+            .write_dma_at_ipa(ipa, &[0u8; ExitPacket::SIZE])?;
+        machine
+            .memory
+            .write_dma_at_ipa(ipa + MAILBOX_WAKE_OFFSET as u64, &encoded)?;
+        dev.uart1.set_mailbox_active(true);
+        dev.uart1.uart.push_rx(&[MAILBOX_DOORBELL]);
     } else {
-        machine.devices.uart1.set_mailbox_active(false);
-        machine.devices.uart1.uart.push_rx(&encoded);
+        dev.uart1.set_mailbox_active(false);
+        dev.uart1.uart.push_rx(&encoded);
     }
     Ok(())
 }
@@ -1202,6 +2195,8 @@ fn inject_wake_packet(
 fn run_machine_session(
     machine: &mut Machine,
     vsock_active: bool,
+    net_active: bool,
+    worker_vtimers: Option<&[u64]>,
     enable_stdin: bool,
     stdin_fd: Option<RawFd>,
     cancel_fds: Vec<RawFd>,
@@ -1210,12 +2205,63 @@ fn run_machine_session(
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
-    let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
+    match run_machine_session_internal(
+        machine,
+        vsock_active,
+        false,
+        net_active,
+        worker_vtimers,
+        enable_stdin,
+        stdin_fd,
+        cancel_fds,
+        signal_fd,
+        resize_fd,
+        deadline,
+        trace,
+    )? {
+        RunExit::Shutdown(code) => Ok(code),
+        RunExit::Freeze => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "guest unexpectedly requested another freeze",
+        )),
+        RunExit::Reset | RunExit::CpuOff => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "guest requested reset",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_machine_session_internal(
+    machine: &mut Machine,
+    vsock_active: bool,
+    warm_setup_active: bool,
+    net_active: bool,
+    worker_vtimers: Option<&[u64]>,
+    enable_stdin: bool,
+    stdin_fd: Option<RawFd>,
+    cancel_fds: Vec<RawFd>,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
+    deadline: Option<Instant>,
+    trace: Option<&mut StartupTrace>,
+) -> io::Result<RunExit> {
+    let _watchdog = RunWatchdog::start(&machine.vcpu_handles, deadline)?;
+    let mut net_pump = if net_active {
+        Some(NetPump::start(
+            &machine.vcpu_handles,
+            Arc::clone(&machine.gic),
+            Arc::clone(&machine.devices),
+            Arc::clone(&machine.memory),
+        )?)
+    } else {
+        None
+    };
     let canceled = Arc::new(AtomicBool::new(false));
     let has_cancel_fds = !cancel_fds.is_empty();
     let mut pump = if enable_stdin || has_cancel_fds || signal_fd.is_some() || resize_fd.is_some() {
         Some(StdinPump::start(
-            &machine.vcpu,
+            &machine.vcpu_handles,
             enable_stdin.then(|| stdin_fd.unwrap_or(libc::STDIN_FILENO)),
             cancel_fds,
             signal_fd,
@@ -1229,6 +2275,8 @@ fn run_machine_session(
     let outcome = machine.run(
         rx,
         vsock_active,
+        warm_setup_active,
+        worker_vtimers,
         deadline,
         has_cancel_fds.then_some(canceled.as_ref()),
         trace,
@@ -1236,16 +2284,171 @@ fn run_machine_session(
     if let Some(ref mut p) = pump {
         p.stop_and_join();
     }
-    match outcome? {
-        RunExit::Shutdown(code) => Ok(code),
-        RunExit::Freeze => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "guest unexpectedly requested another freeze",
-        )),
-        RunExit::Reset => Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "guest requested reset",
-        )),
+    if let Some(ref mut np) = net_pump {
+        np.stop_and_join();
+    }
+    outcome
+}
+
+struct NetPump {
+    devices: Arc<Mutex<DeviceBus>>,
+    shutdown_wr: RawFd,
+    notify_wr: RawFd,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl NetPump {
+    fn start(
+        vcpus: &[VcpuHandle],
+        gic: Arc<Gic>,
+        devices: Arc<Mutex<DeviceBus>>,
+        memory: Arc<GuestMemory>,
+    ) -> io::Result<Self> {
+        let mut shutdown = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(shutdown.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut notify = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(notify.as_mut_ptr()) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(shutdown[0]);
+                libc::close(shutdown[1]);
+            }
+            return Err(err);
+        }
+        for fd in [shutdown[0], shutdown[1], notify[0], notify[1]] {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        for fd in [notify[0], notify[1]] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 {
+                unsafe {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+
+        let shutdown_rd = shutdown[0];
+        let shutdown_wr = shutdown[1];
+        let notify_rd = notify[0];
+        let notify_wr = notify[1];
+        devices.lock().unwrap().net.set_notify_fd(Some(notify_wr));
+
+        let vcpu_handles = vcpus.to_vec();
+        let dev_ref = Arc::clone(&devices);
+        let handle = match thread::Builder::new()
+            .name("cowsh-net-poll".to_owned())
+            .spawn(move || {
+                net_poll_loop(shutdown_rd, notify_rd, vcpu_handles, gic, dev_ref, memory);
+                unsafe {
+                    libc::close(shutdown_rd);
+                    libc::close(notify_rd);
+                }
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                devices.lock().unwrap().net.set_notify_fd(None);
+                unsafe {
+                    libc::close(shutdown_rd);
+                    libc::close(shutdown_wr);
+                    libc::close(notify_rd);
+                    libc::close(notify_wr);
+                }
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            devices,
+            shutdown_wr,
+            notify_wr,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop_and_join(&mut self) {
+        self.devices.lock().unwrap().net.set_notify_fd(None);
+        if self.shutdown_wr >= 0 {
+            let byte = [1u8];
+            unsafe {
+                let _ = libc::write(self.shutdown_wr, byte.as_ptr().cast(), 1);
+                libc::close(self.shutdown_wr);
+            }
+            self.shutdown_wr = -1;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if self.notify_wr >= 0 {
+            unsafe {
+                libc::close(self.notify_wr);
+            }
+            self.notify_wr = -1;
+        }
+    }
+}
+
+impl Drop for NetPump {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn net_poll_loop(
+    shutdown_rd: RawFd,
+    notify_rd: RawFd,
+    vcpus: Vec<VcpuHandle>,
+    gic: Arc<Gic>,
+    devices: Arc<Mutex<DeviceBus>>,
+    memory: Arc<GuestMemory>,
+) {
+    let mut pollfds = Vec::with_capacity(64);
+    let mut trash = [0u8; 64];
+    loop {
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: shutdown_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pollfds.push(libc::pollfd {
+            fd: notify_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        {
+            let dev = devices.lock().unwrap();
+            dev.net.push_poll_fds(&mut pollfds);
+        }
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 20) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if pollfds[0].revents != 0 {
+            break;
+        }
+        if pollfds[1].revents != 0 {
+            loop {
+                let n = unsafe { libc::read(notify_rd, trash.as_mut_ptr().cast(), trash.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+        let should_wake = {
+            let mut dev = devices.lock().unwrap();
+            let _ = dev.net.poll_backend(&memory);
+            let _ = dev.sync_irqs(&gic);
+            dev.net.irq_pending()
+        };
+        if should_wake {
+            let _ = VcpuHandle::request_exit_many(&vcpus);
+        }
     }
 }
 
@@ -1255,13 +2458,13 @@ struct RunWatchdog {
 }
 
 impl RunWatchdog {
-    fn start(vcpu: &Vcpu, deadline: Option<Instant>) -> io::Result<Option<Self>> {
+    fn start(vcpus: &[VcpuHandle], deadline: Option<Instant>) -> io::Result<Option<Self>> {
         let Some(deadline) = deadline else {
             return Ok(None);
         };
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_state = Arc::clone(&state);
-        let vcpu_handle = vcpu.handle();
+        let handles = vcpus.to_vec();
         let handle = thread::Builder::new()
             .name("cowsh-watchdog".to_owned())
             .spawn(move || {
@@ -1276,7 +2479,7 @@ impl RunWatchdog {
                     done = guard;
                 }
                 while !*done {
-                    let _ = vcpu_handle.request_exit();
+                    let _ = VcpuHandle::request_exit_many(&handles);
                     let (guard, _) = cvar.wait_timeout(done, Duration::from_millis(2)).unwrap();
                     done = guard;
                 }
@@ -1307,7 +2510,7 @@ struct StdinPump {
 
 impl StdinPump {
     fn start(
-        vcpu: &Vcpu,
+        vcpus: &[VcpuHandle],
         stdin_fd: Option<RawFd>,
         cancel_fds: Vec<RawFd>,
         signal_fd: Option<RawFd>,
@@ -1327,7 +2530,7 @@ impl StdinPump {
         } else {
             (None, None)
         };
-        let vcpu_handle = vcpu.handle();
+        let vcpu_handles = vcpus.to_vec();
         let handle = match thread::Builder::new()
             .name("cowsh-io-watch".to_owned())
             .spawn(move || {
@@ -1338,7 +2541,7 @@ impl StdinPump {
                     cancel_fds,
                     canceled,
                     sender,
-                    vcpu_handle,
+                    vcpu_handles,
                     shutdown_rd,
                 );
                 unsafe {
@@ -1392,9 +2595,10 @@ fn stdin_and_cancel_loop(
     cancel_fds: Vec<RawFd>,
     canceled: Arc<AtomicBool>,
     sender: Option<SyncSender<GuestEvent>>,
-    vcpu: cowsh_hv::VcpuHandle,
+    vcpus: Vec<VcpuHandle>,
     shutdown_rd: RawFd,
 ) {
+    let primary_vcpu = vcpus[0];
     let mut buffer = [0u8; 4096];
     let mut sig_acc = [0u8; 4];
     let mut sig_acc_len = 0usize;
@@ -1447,7 +2651,7 @@ fn stdin_and_cancel_loop(
                 revents: 0,
             }];
             loop {
-                let _ = vcpu.request_exit();
+                let _ = VcpuHandle::request_exit_many(&vcpus);
                 wake[0].revents = 0;
                 if unsafe { libc::poll(&raw mut wake[0], 1, 2) } > 0 && wake[0].revents != 0 {
                     break;
@@ -1470,7 +2674,7 @@ fn stdin_and_cancel_loop(
                         {
                             return;
                         }
-                        let _ = vcpu.request_exit();
+                        let _ = primary_vcpu.request_exit();
                     }
                 }
             } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -1494,7 +2698,7 @@ fn stdin_and_cancel_loop(
                         {
                             return;
                         }
-                        let _ = vcpu.request_exit();
+                        let _ = primary_vcpu.request_exit();
                     }
                 }
             } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -1513,12 +2717,12 @@ fn stdin_and_cancel_loop(
                 {
                     break;
                 }
-                let _ = vcpu.request_exit();
+                let _ = primary_vcpu.request_exit();
             } else if read == 0 {
                 if let Some(ref tx) = sender
                     && tx.send(GuestEvent::StdinEof).is_ok()
                 {
-                    let _ = vcpu.request_exit();
+                    let _ = primary_vcpu.request_exit();
                 }
                 pollfds[1].fd = -1;
                 pollfds[1].events = 0;
@@ -1557,6 +2761,16 @@ pub fn make_wake_packet(
     rows: u16,
     cols: u16,
 ) -> io::Result<WakePacket> {
+    make_wake_packet_with_net(mode, false, command, rows, cols)
+}
+
+pub fn make_wake_packet_with_net(
+    mode: WakeMode,
+    net: bool,
+    command: String,
+    rows: u16,
+    cols: u16,
+) -> io::Result<WakePacket> {
     let mut entropy = [0u8; 64];
     let rc = unsafe { libc::getentropy(entropy.as_mut_ptr().cast(), entropy.len()) };
     if rc != 0 {
@@ -1568,6 +2782,7 @@ pub fn make_wake_packet(
         unix_sec,
         unix_nsec,
         mode,
+        net,
         rows,
         cols,
         command,

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::devices::pl011::Pl011State;
 use crate::devices::virtio_blk::VirtioBlkSnapshot;
+use crate::devices::virtio_net::VirtioNetSnapshot;
 use crate::devices::virtio_queue::VirtqueueState;
 use crate::devices::virtio_vsock::VirtioVsockSnapshot;
 use crate::ext4::validate_disk_size;
@@ -31,13 +32,14 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
-pub const DEVICE_LAYOUT_VERSION: u32 = 3;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 7;
+pub const DEVICE_LAYOUT_VERSION: u32 = 4;
 pub const HOST_OS_MINIMUM: &str = "15.0";
 pub const GIC_VERSION: u32 = 3;
-pub const VCPU_COUNT: u32 = 1;
+pub const DEFAULT_VCPU_COUNT: u32 = 1;
+pub const MAX_VCPU_COUNT: u32 = 8;
 
-const STATE_MAGIC: &[u8; 8] = b"COWSHST6";
+const STATE_MAGIC: &[u8; 8] = b"COWSHST7";
 const STATE_VERSION: u32 = SNAPSHOT_FORMAT_VERSION;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const MINCORE_TOUCHED_MASK: u8 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
@@ -212,18 +214,25 @@ fn is_optional_reg_error(error: &HvError) -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub struct VcpuSnapshotEntry {
+    pub online: bool,
+    pub vtimer_offset: u64,
+    pub vtimer_masked: bool,
+    pub regs: VcpuSnapshot,
+}
+
+#[derive(Debug, Clone)]
 pub struct SnapshotState {
     pub ram_size: u64,
     pub host_freeze_tick: u64,
-    pub vtimer_offset: u64,
-    pub vtimer_masked: bool,
     pub mailbox_ipa: Option<u64>,
-    pub vcpu: VcpuSnapshot,
+    pub vcpus: Vec<VcpuSnapshotEntry>,
     pub gic: Vec<u8>,
     pub uart0: Pl011State,
     pub uart1: Pl011State,
     pub vsock: Option<VirtioVsockSnapshot>,
     pub blk: Option<VirtioBlkSnapshot>,
+    pub net: Option<VirtioNetSnapshot>,
 }
 
 impl SnapshotState {
@@ -231,74 +240,49 @@ impl SnapshotState {
     pub fn capture(
         ram_size: usize,
         host_freeze_tick: u64,
-        vtimer_offset: u64,
-        vtimer_masked: bool,
         mailbox_ipa: Option<u64>,
-        vcpu: VcpuSnapshot,
+        vcpus: Vec<VcpuSnapshotEntry>,
         gic: Vec<u8>,
         uart0: Pl011State,
         uart1: Pl011State,
         vsock: Option<VirtioVsockSnapshot>,
         blk: Option<VirtioBlkSnapshot>,
+        net: Option<VirtioNetSnapshot>,
     ) -> Self {
         Self {
             ram_size: ram_size as u64,
             host_freeze_tick,
-            vtimer_offset,
-            vtimer_masked,
             mailbox_ipa,
-            vcpu,
+            vcpus,
             gic,
             uart0,
             uart1,
             vsock,
             blk,
+            net,
         }
     }
 
     pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let vcpu_count: u32 = self
+            .vcpus
+            .len()
+            .try_into()
+            .map_err(|_| invalid("too many vCPUs in snapshot"))?;
+        if vcpu_count == 0 || vcpu_count > MAX_VCPU_COUNT {
+            return Err(invalid(format!(
+                "invalid snapshot vCPU count {vcpu_count} (supported 1..={MAX_VCPU_COUNT})"
+            )));
+        }
         let mut out = Vec::with_capacity(8192 + self.gic.len());
         out.extend_from_slice(STATE_MAGIC);
         put_u32(&mut out, STATE_VERSION);
         put_u64(&mut out, self.ram_size);
         put_u64(&mut out, self.host_freeze_tick);
-        put_u64(&mut out, self.vtimer_offset);
-        out.push(u8::from(self.vtimer_masked));
         put_u64(&mut out, self.mailbox_ipa.unwrap_or(0));
-        put_u32(&mut out, VCPU_COUNT);
-        for value in self.vcpu.gp_regs {
-            put_u64(&mut out, value);
-        }
-        for value in self.vcpu.simd_regs {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        put_u64(&mut out, self.vcpu.fpcr);
-        put_u64(&mut out, self.vcpu.fpsr);
-
-        put_u32(
-            &mut out,
-            self.vcpu
-                .sys_regs
-                .len()
-                .try_into()
-                .map_err(|_| invalid("too many system registers"))?,
-        );
-        for (reg, value) in &self.vcpu.sys_regs {
-            put_u32(&mut out, u32::from(*reg));
-            put_u64(&mut out, *value);
-        }
-
-        put_u32(
-            &mut out,
-            self.vcpu
-                .icc_regs
-                .len()
-                .try_into()
-                .map_err(|_| invalid("too many GIC ICC registers"))?,
-        );
-        for (reg, value) in &self.vcpu.icc_regs {
-            put_u32(&mut out, u32::from(*reg));
-            put_u64(&mut out, *value);
+        put_u32(&mut out, vcpu_count);
+        for entry in &self.vcpus {
+            encode_vcpu_entry(&mut out, entry)?;
         }
 
         put_u32(
@@ -323,6 +307,12 @@ impl SnapshotState {
         } else {
             out.push(0);
         }
+        if let Some(ref net) = self.net {
+            out.push(1);
+            encode_net(&mut out, net);
+        } else {
+            out.push(0);
+        }
         let checksum = crc32(&out);
         put_u32(&mut out, checksum);
         if out.len() > MAX_STATE_BYTES {
@@ -332,7 +322,7 @@ impl SnapshotState {
     }
 
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() < 8 + 4 + 8 * 3 + 1 + 4 + 4 || bytes.len() > MAX_STATE_BYTES {
+        if bytes.len() < 8 + 4 + 8 * 3 + 4 + 4 || bytes.len() > MAX_STATE_BYTES {
             return Err(invalid("invalid snapshot state size"));
         }
         let checksum_at = bytes.len() - 4;
@@ -344,7 +334,7 @@ impl SnapshotState {
         let magic = c.take(8)?;
         if matches!(
             magic,
-            b"COWSHST1" | b"COWSHST2" | b"COWSHST3" | b"COWSHST4" | b"COWSHST5"
+            b"COWSHST1" | b"COWSHST2" | b"COWSHST3" | b"COWSHST4" | b"COWSHST5" | b"COWSHST6"
         ) {
             return Err(invalid(
                 "outdated snapshot state format; rebuild it with `cowsh freeze <name> --force`",
@@ -361,12 +351,6 @@ impl SnapshotState {
         }
         let ram_size = c.u64()?;
         let host_freeze_tick = c.u64()?;
-        let vtimer_offset = c.u64()?;
-        let vtimer_masked = match c.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("invalid vtimer mask value")),
-        };
         let mailbox_raw = c.u64()?;
         let mailbox_ipa = if mailbox_raw == 0 {
             None
@@ -383,42 +367,15 @@ impl SnapshotState {
             }
             Some(mailbox_raw)
         };
-        if c.u32()? != VCPU_COUNT {
-            return Err(invalid("only single-vCPU snapshots are supported"));
+        let vcpu_count = c.u32()?;
+        if vcpu_count == 0 || vcpu_count > MAX_VCPU_COUNT {
+            return Err(invalid(format!(
+                "unsupported snapshot vCPU count {vcpu_count} (supported 1..={MAX_VCPU_COUNT})"
+            )));
         }
-        let mut gp_regs = [0u64; 33];
-        for v in &mut gp_regs {
-            *v = c.u64()?;
-        }
-        let mut simd_regs = [0u128; 32];
-        for v in &mut simd_regs {
-            *v = u128::from_le_bytes(c.take(16)?.try_into().unwrap());
-        }
-        let fpcr = c.u64()?;
-        let fpsr = c.u64()?;
-
-        let sys_count = c.u32()? as usize;
-        if sys_count > 4096 {
-            return Err(invalid("snapshot has too many system registers"));
-        }
-        let mut sys_regs = Vec::with_capacity(sys_count);
-        for _ in 0..sys_count {
-            let id = c.u32()?;
-            let reg =
-                u16::try_from(id).map_err(|_| invalid("system register ID is out of range"))?;
-            sys_regs.push((reg, c.u64()?));
-        }
-
-        let icc_count = c.u32()? as usize;
-        if icc_count > 256 {
-            return Err(invalid("snapshot has too many GIC ICC registers"));
-        }
-        let mut icc_regs = Vec::with_capacity(icc_count);
-        for _ in 0..icc_count {
-            let id = c.u32()?;
-            let reg =
-                u16::try_from(id).map_err(|_| invalid("GIC ICC register ID is out of range"))?;
-            icc_regs.push((reg, c.u64()?));
+        let mut vcpus = Vec::with_capacity(vcpu_count as usize);
+        for _ in 0..vcpu_count {
+            vcpus.push(decode_vcpu_entry(&mut c)?);
         }
 
         let gic_len = c.u32()? as usize;
@@ -435,6 +392,11 @@ impl SnapshotState {
             1 => Some(decode_blk(&mut c)?),
             _ => return Err(invalid("invalid snapshot blk presence byte")),
         };
+        let net = match c.u8()? {
+            0 => None,
+            1 => Some(decode_net(&mut c)?),
+            _ => return Err(invalid("invalid snapshot net presence byte")),
+        };
         if !c.is_empty() {
             return Err(invalid("unexpected trailing snapshot state bytes"));
         }
@@ -444,24 +406,119 @@ impl SnapshotState {
         Ok(Self {
             ram_size,
             host_freeze_tick,
-            vtimer_offset,
-            vtimer_masked,
             mailbox_ipa,
-            vcpu: VcpuSnapshot {
-                gp_regs,
-                simd_regs,
-                fpcr,
-                fpsr,
-                sys_regs,
-                icc_regs,
-            },
+            vcpus,
             gic,
             uart0,
             uart1,
             vsock,
             blk,
+            net,
         })
     }
+}
+
+fn encode_vcpu_entry(out: &mut Vec<u8>, entry: &VcpuSnapshotEntry) -> io::Result<()> {
+    out.push(u8::from(entry.online));
+    put_u64(out, entry.vtimer_offset);
+    out.push(u8::from(entry.vtimer_masked));
+    for value in entry.regs.gp_regs {
+        put_u64(out, value);
+    }
+    for value in entry.regs.simd_regs {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    put_u64(out, entry.regs.fpcr);
+    put_u64(out, entry.regs.fpsr);
+
+    put_u32(
+        out,
+        entry
+            .regs
+            .sys_regs
+            .len()
+            .try_into()
+            .map_err(|_| invalid("too many system registers"))?,
+    );
+    for (reg, value) in &entry.regs.sys_regs {
+        put_u32(out, u32::from(*reg));
+        put_u64(out, *value);
+    }
+
+    put_u32(
+        out,
+        entry
+            .regs
+            .icc_regs
+            .len()
+            .try_into()
+            .map_err(|_| invalid("too many GIC ICC registers"))?,
+    );
+    for (reg, value) in &entry.regs.icc_regs {
+        put_u32(out, u32::from(*reg));
+        put_u64(out, *value);
+    }
+    Ok(())
+}
+
+fn decode_vcpu_entry(c: &mut Cursor<'_>) -> io::Result<VcpuSnapshotEntry> {
+    let online = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid("invalid vcpu online byte")),
+    };
+    let vtimer_offset = c.u64()?;
+    let vtimer_masked = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid("invalid vtimer mask value")),
+    };
+    let mut gp_regs = [0u64; 33];
+    for v in &mut gp_regs {
+        *v = c.u64()?;
+    }
+    let mut simd_regs = [0u128; 32];
+    for v in &mut simd_regs {
+        *v = u128::from_le_bytes(c.take(16)?.try_into().unwrap());
+    }
+    let fpcr = c.u64()?;
+    let fpsr = c.u64()?;
+
+    let sys_count = c.u32()? as usize;
+    if sys_count > 4096 {
+        return Err(invalid("snapshot has too many system registers"));
+    }
+    let mut sys_regs = Vec::with_capacity(sys_count);
+    for _ in 0..sys_count {
+        let id = c.u32()?;
+        let reg = u16::try_from(id).map_err(|_| invalid("system register ID is out of range"))?;
+        sys_regs.push((reg, c.u64()?));
+    }
+
+    let icc_count = c.u32()? as usize;
+    if icc_count > 256 {
+        return Err(invalid("snapshot has too many GIC ICC registers"));
+    }
+    let mut icc_regs = Vec::with_capacity(icc_count);
+    for _ in 0..icc_count {
+        let id = c.u32()?;
+        let reg = u16::try_from(id).map_err(|_| invalid("GIC ICC register ID is out of range"))?;
+        icc_regs.push((reg, c.u64()?));
+    }
+
+    Ok(VcpuSnapshotEntry {
+        online,
+        vtimer_offset,
+        vtimer_masked,
+        regs: VcpuSnapshot {
+            gp_regs,
+            simd_regs,
+            fpcr,
+            fpsr,
+            sys_regs,
+            icc_regs,
+        },
+    })
 }
 
 /// Advisory file lock serializing freeze/remove writers against shared snapshot readers.
@@ -694,7 +751,7 @@ fn write_into_staging_and_publish(
         host_os_minimum: HOST_OS_MINIMUM.to_owned(),
         memory_page_size: HOST_PAGE_SIZE as u64,
         ram_size: memory.size() as u64,
-        vcpu_count: VCPU_COUNT,
+        vcpu_count: state.vcpus.len() as u32,
         gic_version: GIC_VERSION,
         device_layout_version: DEVICE_LAYOUT_VERSION,
         gic: meta.gic,
@@ -904,6 +961,9 @@ pub(crate) fn open_snapshot_unlocked(
     if state.ram_size != manifest.ram_size {
         return Err(invalid("manifest and state RAM sizes differ"));
     }
+    if state.vcpus.len() != manifest.vcpu_count as usize {
+        return Err(invalid("manifest and state vCPU counts differ"));
+    }
 
     let memory_file = openat_regular_file(&dir_fd, &manifest.memory_file)?;
     let memory_meta = memory_file.metadata()?;
@@ -1073,9 +1133,9 @@ pub fn validate_manifest_compat(
             manifest.memory_page_size
         )));
     }
-    if manifest.vcpu_count != VCPU_COUNT {
+    if manifest.vcpu_count == 0 || manifest.vcpu_count > MAX_VCPU_COUNT {
         return Err(invalid(format!(
-            "snapshot vCPU count {} is unsupported (expected {VCPU_COUNT})",
+            "snapshot vCPU count {} is unsupported (supported 1..={MAX_VCPU_COUNT})",
             manifest.vcpu_count
         )));
     }
@@ -1261,6 +1321,19 @@ fn encode_blk(out: &mut Vec<u8>, blk: &VirtioBlkSnapshot) {
     encode_virtqueue(out, blk.queue);
 }
 
+fn encode_net(out: &mut Vec<u8>, net: &VirtioNetSnapshot) {
+    put_u32(out, net.device_features_sel);
+    put_u64(out, net.driver_features);
+    put_u32(out, net.driver_features_sel);
+    put_u32(out, net.queue_sel);
+    put_u32(out, net.interrupt_status);
+    put_u32(out, net.status);
+    for &q in &net.queues {
+        encode_virtqueue(out, q);
+    }
+    out.extend_from_slice(&net.mac);
+}
+
 fn decode_vsock(c: &mut Cursor<'_>) -> io::Result<VirtioVsockSnapshot> {
     let device_features_sel = c.u32()?;
     let driver_features = c.u64()?;
@@ -1299,6 +1372,30 @@ fn decode_blk(c: &mut Cursor<'_>) -> io::Result<VirtioBlkSnapshot> {
         interrupt_status,
         status,
         queue,
+    })
+}
+
+fn decode_net(c: &mut Cursor<'_>) -> io::Result<VirtioNetSnapshot> {
+    let device_features_sel = c.u32()?;
+    let driver_features = c.u64()?;
+    let driver_features_sel = c.u32()?;
+    let queue_sel = c.u32()?;
+    let interrupt_status = c.u32()?;
+    let status = c.u32()?;
+    let mut queues = [VirtqueueState::default(); 2];
+    for q in &mut queues {
+        *q = decode_virtqueue(c)?;
+    }
+    let mac: [u8; 6] = c.take(6)?.try_into().unwrap();
+    Ok(VirtioNetSnapshot {
+        device_features_sel,
+        driver_features,
+        driver_features_sel,
+        queue_sel,
+        interrupt_status,
+        status,
+        queues,
+        mac,
     })
 }
 
@@ -1379,21 +1476,31 @@ mod tests {
     }
 
     fn dummy_state(ram_size: usize) -> SnapshotState {
+        dummy_smp_state(ram_size, 1)
+    }
+
+    fn dummy_smp_state(ram_size: usize, cpus: usize) -> SnapshotState {
         let uart = Pl011State::default();
+        let vcpus = (0..cpus)
+            .map(|idx| VcpuSnapshotEntry {
+                online: idx == 0,
+                vtimer_offset: 56 + idx as u64,
+                vtimer_masked: false,
+                regs: VcpuSnapshot {
+                    gp_regs: [idx as u64; 33],
+                    simd_regs: [0; 32],
+                    fpcr: 0,
+                    fpsr: 0,
+                    sys_regs: vec![(1, 2 + idx as u64)],
+                    icc_regs: vec![(3, 4 + idx as u64)],
+                },
+            })
+            .collect();
         SnapshotState::capture(
             ram_size,
             1234,
-            56,
-            false,
             None,
-            VcpuSnapshot {
-                gp_regs: [0; 33],
-                simd_regs: [0; 32],
-                fpcr: 0,
-                fpsr: 0,
-                sys_regs: vec![(1, 2)],
-                icc_regs: vec![(3, 4)],
-            },
+            vcpus,
             vec![0xAA, 0xBB],
             uart,
             uart,
@@ -1415,7 +1522,20 @@ mod tests {
                 }; 3],
             }),
             None,
+            None,
         )
+    }
+
+    #[test]
+    fn smp_snapshot_state_roundtrip() {
+        let state = dummy_smp_state(HOST_PAGE_SIZE * 4, 4);
+        let encoded = state.encode().unwrap();
+        let decoded = SnapshotState::decode(&encoded).unwrap();
+        assert_eq!(decoded.vcpus.len(), 4);
+        assert!(decoded.vcpus[0].online);
+        assert!(!decoded.vcpus[3].online);
+        assert_eq!(decoded.vcpus[2].vtimer_offset, 58);
+        assert_eq!(decoded.vcpus[2].regs.gp_regs[0], 2);
     }
 
     #[test]

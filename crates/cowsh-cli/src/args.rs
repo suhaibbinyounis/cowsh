@@ -9,6 +9,9 @@ pub enum Action {
         disk: Option<PathBuf>,
         keep_disk: bool,
         memory_mb: usize,
+        cpus: Option<u32>,
+        net: bool,
+        publish: Vec<(u16, u16)>,
         timeout_secs: Option<f64>,
         trace_startup: bool,
     },
@@ -19,11 +22,31 @@ pub enum Action {
         disk: Option<PathBuf>,
         disk_size_mb: Option<u64>,
         memory_mb: usize,
+        cpus: u32,
         force: bool,
+        from_running: bool,
+        from_snapshot: Option<String>,
+        command: Option<String>,
+        net: bool,
+        publish: Vec<(u16, u16)>,
+        timeout_secs: Option<f64>,
     },
     DiskCreate {
         path: PathBuf,
         size_mb: u64,
+    },
+    DiskDiscard {
+        path: PathBuf,
+    },
+    Diff {
+        base: String,
+        clone: PathBuf,
+        patch: bool,
+        stat: bool,
+        json: bool,
+        commit: bool,
+        discard: bool,
+        keep_clone: bool,
     },
     SnapshotList,
     SnapshotRemove {
@@ -34,6 +57,11 @@ pub enum Action {
     },
     SnapshotVerify {
         name: String,
+    },
+    SnapshotCommit {
+        name: String,
+        clone: PathBuf,
+        keep_clone: bool,
     },
     Doctor,
     PoolStart {
@@ -94,6 +122,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             disk: None,
             keep_disk: false,
             memory_mb: 128,
+            cpus: None,
+            net: false,
+            publish: Vec::new(),
             timeout_secs: None,
             trace_startup: false,
         }),
@@ -104,6 +135,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("uninstall" | "--uninstall") => parse_uninstall(args),
         Some("freeze") => parse_freeze(args),
         Some("disk") => parse_disk(args),
+        Some("diff") => parse_diff(args),
         Some("snapshot") => parse_snapshot(args),
         Some("pool") => parse_pool(args),
         Some("bench") => parse_bench(args),
@@ -120,6 +152,9 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut disk = None;
     let mut keep_disk = false;
     let mut memory_mb = 128usize;
+    let mut cpus = None;
+    let mut net = false;
+    let mut publish = Vec::new();
     let mut timeout_secs = None;
     let mut trace_startup = false;
     while let Some(arg) = args.next() {
@@ -134,6 +169,15 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--keep-disk" => keep_disk = true,
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
+            }
+            "--cpus" => {
+                cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
+            }
+            "--net" => net = true,
+            "-p" | "--publish" => {
+                let spec = args.next().ok_or("missing HOST:GUEST for --publish")?;
+                publish.push(parse_port_forward(&spec)?);
+                net = true;
             }
             "-T" | "--timeout" => {
                 timeout_secs = Some(parse_timeout_secs(
@@ -166,6 +210,12 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 .into(),
         );
     }
+    if cpus.is_some() && !cold {
+        return Err(
+            "`--cpus` requires `--cold`, or freeze a multi-vCPU snapshot via `cowsh freeze <name> --cpus N`"
+                .into(),
+        );
+    }
     if cold && keep_disk {
         return Err("`--keep-disk` applies to thawed Copy-on-Write snapshots, not `--cold`".into());
     }
@@ -176,9 +226,40 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         disk,
         keep_disk,
         memory_mb,
+        cpus,
+        net,
+        publish,
         timeout_secs,
         trace_startup,
     })
+}
+
+fn parse_port_forward(raw: &str) -> Result<(u16, u16), String> {
+    let parse_port = |s: &str| -> Result<u16, String> {
+        let p: u16 = s
+            .parse()
+            .map_err(|_| format!("invalid port number `{s}` in `--publish {raw}`"))?;
+        if p == 0 {
+            return Err(format!("port 0 is not allowed in `--publish {raw}`"));
+        }
+        Ok(p)
+    };
+    if let Some((host, guest)) = raw.split_once(':') {
+        Ok((parse_port(host)?, parse_port(guest)?))
+    } else {
+        let p = parse_port(raw)?;
+        Ok((p, p))
+    }
+}
+
+fn parse_cpus(raw: String) -> Result<u32, String> {
+    let n: u32 = raw
+        .parse()
+        .map_err(|_| "--cpus must be a positive integer (1..=8)")?;
+    if n == 0 || n > 8 {
+        return Err("--cpus must be between 1 and 8".into());
+    }
+    Ok(n)
 }
 
 fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
@@ -188,12 +269,38 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     let mut disk = None;
     let mut disk_size_mb = None;
     let mut memory_mb = 128usize;
+    let mut cpus: Option<u32> = None;
     let mut force = false;
+    let mut from_running = false;
+    let mut from_snapshot = None;
+    let mut command = None;
+    let mut net = false;
+    let mut publish = Vec::new();
+    let mut timeout_secs = None;
     let mut name_seen = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "-f" | "--force" => force = true,
+            "--from-running" => from_running = true,
+            "--from-snapshot" | "-s" | "--snapshot" => {
+                from_snapshot = Some(
+                    args.next()
+                        .ok_or("missing snapshot name for --from-snapshot")?,
+                );
+            }
+            "-c" => command = Some(args.next().ok_or("missing command after -c")?),
+            "--net" => net = true,
+            "-p" | "--publish" => {
+                let spec = args.next().ok_or("missing HOST:GUEST for --publish")?;
+                publish.push(parse_port_forward(&spec)?);
+                net = true;
+            }
+            "-T" | "--timeout" => {
+                timeout_secs = Some(parse_timeout_secs(
+                    args.next().ok_or("missing value for --timeout")?,
+                )?);
+            }
             "-k" | "--kernel" => {
                 kernel = Some(PathBuf::from(
                     args.next().ok_or("missing path for --kernel")?,
@@ -213,6 +320,9 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
             }
+            "--cpus" => {
+                cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
+            }
             value if value.starts_with('-') => {
                 return Err(format!("unknown freeze option `{value}`"));
             }
@@ -226,6 +336,32 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     if disk.is_some() && disk_size_mb.is_some() {
         return Err("`--disk` and `--disk-size` cannot be used together".into());
     }
+    if from_snapshot.is_some()
+        && (kernel.is_some()
+            || initrd.is_some()
+            || disk.is_some()
+            || disk_size_mb.is_some()
+            || cpus.is_some())
+    {
+        return Err(
+            "`--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, or `--cpus`"
+                .into(),
+        );
+    }
+    if command.is_some() && !from_running && from_snapshot.is_none() {
+        return Err("`-c` on `freeze` requires `--from-running` or `--from-snapshot`".into());
+    }
+    if timeout_secs.is_some() && !from_running && from_snapshot.is_none() {
+        return Err(
+            "`--timeout` on `freeze` requires `--from-running` or `--from-snapshot`".into(),
+        );
+    }
+    if net && !from_running && from_snapshot.is_none() {
+        return Err(
+            "`--net` / `--publish` on `freeze` requires `--from-running` or `--from-snapshot`"
+                .into(),
+        );
+    }
     Ok(Action::Freeze {
         name,
         kernel,
@@ -233,7 +369,14 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
         disk,
         disk_size_mb,
         memory_mb,
+        cpus: cpus.unwrap_or(1),
         force,
+        from_running,
+        from_snapshot,
+        command,
+        net,
+        publish,
+        timeout_secs,
     })
 }
 
@@ -277,10 +420,65 @@ fn parse_disk(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
                 size_mb: size_mb.ok_or("expected `--size MB` in `cowsh disk create`")?,
             })
         }
+        Some("discard") => {
+            let mut path = None;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown disk discard option `{val}`"));
+                    }
+                    val if path.is_none() => path = Some(PathBuf::from(val)),
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::DiskDiscard {
+                path: path.ok_or("expected clone path in `cowsh disk discard PATH`")?,
+            })
+        }
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown disk command `{cmd}`")),
-        None => Err("expected `create` after `disk`".into()),
+        None => Err("expected `create` or `discard` after `disk`".into()),
     }
+}
+
+fn parse_diff(args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut base = None;
+    let mut clone = None;
+    let mut patch = false;
+    let mut stat = false;
+    let mut json = false;
+    let mut commit = false;
+    let mut discard = false;
+    let mut keep_clone = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-p" | "--patch" => patch = true,
+            "--stat" => stat = true,
+            "--json" => json = true,
+            "--commit" => commit = true,
+            "--discard" => discard = true,
+            "--keep-clone" => keep_clone = true,
+            val if val.starts_with('-') => return Err(format!("unknown diff option `{val}`")),
+            val if base.is_none() => base = Some(val.to_owned()),
+            val if clone.is_none() => clone = Some(PathBuf::from(val)),
+            val => return Err(format!("unexpected argument `{val}`")),
+        }
+    }
+    if commit && discard {
+        return Err("`--commit` and `--discard` cannot be used together".into());
+    }
+    Ok(Action::Diff {
+        base: base.ok_or("expected `<BASE>` snapshot or ext4 path in `cowsh diff`")?,
+        clone: clone.ok_or("expected `<CLONE>` ext4 path in `cowsh diff`")?,
+        patch,
+        stat,
+        json,
+        commit,
+        discard,
+        keep_clone,
+    })
 }
 
 const MAX_MEMORY_MB: usize = 16 * 1024;
@@ -328,8 +526,32 @@ fn parse_snapshot(mut args: impl Iterator<Item = String>) -> Result<Action, Stri
             };
             no_extra(args, action)
         }
+        Some("commit") => {
+            let mut name = None;
+            let mut clone = None;
+            let mut keep_clone = false;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--keep-clone" => keep_clone = true,
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown snapshot commit option `{val}`"));
+                    }
+                    val if name.is_none() => name = Some(val.to_owned()),
+                    val if clone.is_none() => clone = Some(PathBuf::from(val)),
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::SnapshotCommit {
+                name: name.ok_or("expected snapshot name in `cowsh snapshot commit NAME CLONE`")?,
+                clone: clone.ok_or("expected clone path in `cowsh snapshot commit NAME CLONE`")?,
+                keep_clone,
+            })
+        }
         Some(cmd) => Err(format!("unknown snapshot command `{cmd}`")),
-        None => Err("expected `list`, `inspect`, `verify`, or `rm` after `snapshot`".into()),
+        None => {
+            Err("expected `list`, `inspect`, `verify`, `commit`, or `rm` after `snapshot`".into())
+        }
     }
 }
 
@@ -378,18 +600,18 @@ fn default_pool_size() -> usize {
     std::env::var("COWSH_POOL_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| (1..=crate::pool::MAX_POOL_SIZE).contains(&n))
-        .unwrap_or(crate::pool::DEFAULT_POOL_SIZE)
+        .filter(|&n| (1..=cowsh_sdk::pool::MAX_POOL_SIZE).contains(&n))
+        .unwrap_or(cowsh_sdk::pool::DEFAULT_POOL_SIZE)
 }
 
 fn parse_pool_size(raw: String) -> Result<usize, String> {
     let size = raw
         .parse::<usize>()
         .map_err(|_| "--size must be a positive integer")?;
-    if size == 0 || size > crate::pool::MAX_POOL_SIZE {
+    if size == 0 || size > cowsh_sdk::pool::MAX_POOL_SIZE {
         return Err(format!(
             "--size must be between 1 and {}",
-            crate::pool::MAX_POOL_SIZE
+            cowsh_sdk::pool::MAX_POOL_SIZE
         ));
     }
     Ok(size)
@@ -634,9 +856,11 @@ pub fn help() -> &'static str {
 
 USAGE:
     cowsh [OPTIONS] [-c COMMAND]
-    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [-f|--force]
+    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
     cowsh disk create PATH --size MB
-    cowsh snapshot list|inspect NAME|verify NAME|rm NAME
+    cowsh disk discard PATH
+    cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
+    cowsh snapshot list|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh doctor
@@ -648,12 +872,22 @@ OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
     -c COMMAND            Run a command instead of an interactive shell
     --cold                Boot Linux for this run instead of using a snapshot
+    --from-running        Boot (or attach disk), run interactive/scripted setup, then freeze RAM & disk
+    --from-snapshot NAME  Thaw NAME, run setup/daemons, and freeze as a branched snapshot
     --disk PATH           Attach an ext4/ext2 disk image (with `--cold` or `freeze`)
     --disk-size MB        Create a fresh sparse ext4 disk image of MB MiB during `freeze`
     --keep-disk           Preserve the APFS `clonefile(2)` disk clone path on exit
+    -p, --patch           With `diff`: include unified text diffs for modified UTF-8 files
+    --stat                With `diff`: print summary counts only
+    --commit              With `diff`: commit the clone into the base snapshot via re-freeze
+    --discard             With `diff`: delete the clone image after inspecting
+    --keep-clone          With `snapshot commit` / `diff --commit`: keep `$COWSH_HOME/tmp` clone
     -k, --kernel PATH     ARM64 Linux Image for freeze
     --initrd PATH         Initramfs for freeze
     -m, --memory MB       Guest RAM size in MiB (default: 128)
+    --cpus N              Number of guest vCPUs (1..=8, default: 1; with `--cold` or `freeze`)
+    --net                 Enable user-space NAT networking (`eth0` at 10.0.2.15, gateway 10.0.2.2)
+    -p, --publish H:G     Forward host localhost port H to guest port G (implies `--net`)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
     --trace-startup       Print phase-by-phase restore, exit, IPC hops, and memory fault timings to stderr
     -f, --force           Replace an existing snapshot atomically during freeze
@@ -684,19 +918,33 @@ mod tests {
 
     #[test]
     fn parses_freeze_force_verify_and_bench_iters() {
-        match parse_vec(&["freeze", "demo", "--force", "-m", "256"]).unwrap() {
+        match parse_vec(&["--net", "-p", "8080:80", "-c", "curl http://10.0.2.2:80"]).unwrap() {
+            Action::Run { net, publish, .. } => {
+                assert!(net);
+                assert_eq!(publish, vec![(8080, 80)]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["-p", "0:80", "-c", "ls"]).is_err());
+
+        match parse_vec(&["freeze", "demo", "--force", "-m", "256", "--cpus", "4"]).unwrap() {
             Action::Freeze {
                 name,
                 memory_mb,
+                cpus,
                 force,
                 ..
             } => {
                 assert_eq!(name, "demo");
                 assert_eq!(memory_mb, 256);
+                assert_eq!(cpus, 4);
                 assert!(force);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+        assert!(parse_vec(&["freeze", "bad", "--cpus", "9"]).is_err());
+        assert!(parse_vec(&["--cpus", "2", "-c", "nproc"]).is_err());
+        assert!(parse_vec(&["--cold", "--cpus", "2", "-c", "nproc"]).is_ok());
 
         match parse_vec(&["snapshot", "verify", "default"]).unwrap() {
             Action::SnapshotVerify { name } => assert_eq!(name, "default"),
@@ -780,6 +1028,47 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
+        match parse_vec(&[
+            "freeze",
+            "--from-running",
+            "pydev",
+            "--from-snapshot",
+            "base",
+            "-c",
+            "echo setup",
+            "--force",
+        ])
+        .unwrap()
+        {
+            Action::Freeze {
+                name,
+                force,
+                from_running,
+                from_snapshot,
+                command,
+                ..
+            } => {
+                assert_eq!(name, "pydev");
+                assert!(force);
+                assert!(from_running);
+                assert_eq!(from_snapshot.as_deref(), Some("base"));
+                assert_eq!(command.as_deref(), Some("echo setup"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["freeze", "bad", "-c", "echo no"]).is_err());
+        assert!(
+            parse_vec(&[
+                "freeze",
+                "bad",
+                "--from-snapshot",
+                "base",
+                "--disk-size",
+                "64"
+            ])
+            .is_err()
+        );
+
         match parse_vec(&["freeze", "pydev", "--disk-size", "256"]).unwrap() {
             Action::Freeze {
                 name, disk_size_mb, ..
@@ -858,5 +1147,47 @@ mod tests {
         }
         assert!(parse_vec(&["uninstall", "--keep-data", "--data-only"]).is_err());
         assert!(parse_vec(&["-s", "default", "--update"]).is_err());
+
+        match parse_vec(&["diff", "blkdev", "/tmp/clone.ext4", "--patch", "--commit"]).unwrap() {
+            Action::Diff {
+                base,
+                clone,
+                patch,
+                commit,
+                ..
+            } => {
+                assert_eq!(base, "blkdev");
+                assert_eq!(clone, PathBuf::from("/tmp/clone.ext4"));
+                assert!(patch);
+                assert!(commit);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["diff", "a", "b", "--commit", "--discard"]).is_err());
+
+        match parse_vec(&[
+            "snapshot",
+            "commit",
+            "blkdev",
+            "/tmp/c.ext4",
+            "--keep-clone",
+        ])
+        .unwrap()
+        {
+            Action::SnapshotCommit {
+                name,
+                clone,
+                keep_clone,
+            } => {
+                assert_eq!(name, "blkdev");
+                assert_eq!(clone, PathBuf::from("/tmp/c.ext4"));
+                assert!(keep_clone);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["disk", "discard", "/tmp/c.ext4"]).unwrap() {
+            Action::DiskDiscard { path } => assert_eq!(path, PathBuf::from("/tmp/c.ext4")),
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

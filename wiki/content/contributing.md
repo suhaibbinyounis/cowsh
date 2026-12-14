@@ -1,11 +1,11 @@
 ---
-title: Development, Testing & Documentation Sync
-subtitle: Workspace crate layout, running E2E and stress tests, connecting custom domain cowsh.suhaib.in, and keeping this wiki synchronized
-applies_to: cowsh v0.2.0
+title: SDK, Testing & Documentation Sync
+subtitle: Embeddable cowsh-sdk Rust library, workspace crate layout, running E2E tests, custom domain hosting, and keeping this wiki synchronized
+applies_to: cowsh v0.3.0
 platform: macOS 15.0+ · Rust Workspace + Node Wiki SSG
-crates: cowsh-hv, cowsh-fdt, cowsh-vmm, cowsh-cli, guest/cowsh-init
+crates: cowsh-hv, cowsh-fdt, cowsh-vmm, cowsh-sdk, cowsh-cli, guest/cowsh-init
 protocol: GitHub Pages · AGENTS.md · cowsh-wiki-maintainer skill
-keywords: [contributing, workspace, crates, testing, release, wiki, skills, AGENTS.md, github pages, cowsh.suhaib.in]
+keywords: [contributing, sdk, library, workspace, crates, testing, release, wiki, skills, AGENTS.md, github pages, cowsh.suhaib.in]
 related:
   - benchmarks-and-ci | Benchmarks & CI Boundaries
   - installation | Install, Update & Uninstall
@@ -19,12 +19,27 @@ This guide covers the Rust workspace structure, local test commands, wiki author
 | Path | Role |
 | :--- | :--- |
 | `crates/cowsh-hv` | Safe Rust bindings to Apple `Hypervisor.framework` (`hv_vm`, `hv_vcpu`, `hv_gic`, registers, vTimer) |
-| `crates/cowsh-fdt` | Flattened Device Tree (`.dtb`) generator for GICv3, UARTs, VirtIO-MMIO nodes, PSCI, and `/chosen` |
-| `crates/cowsh-vmm` | Core VMM, IPA layout, `COWSHST6` snapshot serializer/verifier, PL011, `virtio-vsock`, `virtio-blk`, `ext4.rs`, `disk.rs` |
-| `crates/cowsh-cli` | CLI parser (`args.rs`), store/locks (`store.rs`), tarball fetcher (`fetch.rs`), `CWPL` v4 pool (`pool.rs`), `bench` |
-| `guest/cowsh-init` | Static `aarch64-unknown-linux-musl` PID 1 guest agent (`RNDADDENTROPY`, `vsock`, M1 fallback, `/mnt` / `chroot`) |
+| `crates/cowsh-fdt` | Flattened Device Tree (`.dtb`) generator for `1..=8` CPUs, GICv3, UARTs, VirtIO-MMIO nodes, PSCI, and `/chosen` |
+| `crates/cowsh-vmm` | Core VMM, IPA layout, `COWSHST7` snapshot serializer, SMP PSCI, PL011, `virtio-vsock`, `virtio-blk`, `virtio-net`/`net_nat.rs`, `ext4.rs`, `ext4_diff.rs`, `disk.rs` |
+| `crates/cowsh-sdk` | Embeddable high-level Rust API (`Cowsh`), `Store`, base bundle `fetch`, and `CWPL` v4 worker `pool` |
+| `crates/cowsh-cli` | CLI binary parser (`args.rs`), subcommand dispatch (`main.rs`), `update`/`uninstall` (`self_manage.rs`), `bench` |
+| `guest/cowsh-init` | Static `aarch64-unknown-linux-musl` PID 1 guest agent (`RNDADDENTROPY`, `vsock`, M1 fallback, `/mnt`/`chroot`, `eth0` net setup, warm-freeze loop) |
 | `guest/kernel` & `guest/rootfs` | Linux `6.12.11` defconfig, kernel builder, and BusyBox initramfs packager |
 | `wiki/` | Static documentation builder (`build.mjs`), Markdown articles (`wiki/content/*.md`), SVG diagrams, preview server |
+
+## Embedding `cowsh-sdk`
+
+Embed `cowsh` directly inside Rust agent runtimes, test harnesses, or sandboxing orchestration using `crates/cowsh-sdk`:
+
+```rust,no_run
+use cowsh_sdk::{Cowsh, ExecOptions, FreezeConfig};
+
+let client = Cowsh::open_default()?;
+client.freeze("dev", &FreezeConfig { vcpu_count: 2, disk_size_mb: Some(128), force: true, ..Default::default() })?;
+let out = client.exec("dev", "nproc && uname -r", &ExecOptions { net: true, ..Default::default() })?;
+```
+
+See [`crates/cowsh-sdk/tests/sdk_e2e.rs`](https://github.com/suhaibbinyounis/cowsh/blob/main/crates/cowsh-sdk/tests/sdk_e2e.rs) for full examples including `stdin`/`stdout`/`stderr` capture, diffing, commits, and cold runs.
 
 ## Running checks & test suites
 
@@ -71,11 +86,12 @@ This documentation is published canonically at [`https://cowsh.suhaib.in/`](http
 
 | Modified files | Required doc updates |
 | :--- | :--- |
-| `crates/cowsh-cli/src/{args.rs, main.rs, fetch.rs}` | `wiki/content/cli-reference.md`, `wiki/content/installation.md`, `README.md` |
+| `crates/cowsh-cli/src/{args.rs, main.rs, self_manage.rs}` | `wiki/content/cli-reference.md`, `wiki/content/installation.md`, `README.md` |
+| `crates/cowsh-sdk/src/*` | `wiki/content/contributing.md`, `wiki/content/worker-pool.md`, `wiki/content/cli-reference.md` |
 | `crates/cowsh-vmm/src/{layout.rs, lib.rs}`, `cowsh-fdt`, `cowsh-hv` | `wiki/content/architecture.md`, `wiki/diagrams.mjs`, `DESIGN.md` |
 | `crates/cowsh-vmm/src/snapshot.rs` | `wiki/content/snapshots-and-formats.md`, `DESIGN.md` |
 | `crates/cowsh-vmm/src/{protocol.rs, devices/}` | `wiki/content/virtio-and-protocols.md`, `DESIGN.md` |
-| `crates/cowsh-vmm/src/{ext4.rs, disk.rs}`, `guest/cowsh-init` | `wiki/content/storage-and-rootfs.md`, `README.md` |
+| `crates/cowsh-vmm/src/{ext4.rs, ext4_diff.rs, disk.rs}`, `guest/cowsh-init` | `wiki/content/storage-and-rootfs.md`, `README.md` |
 | `crates/cowsh-cli/src/pool.rs`, `docs/pool-protocol.md` | `wiki/content/worker-pool.md`, `wiki/content/virtio-and-protocols.md`, `wiki/diagrams.mjs` |
 | `benchmarks/*`, `scripts/bench.sh`, `.github/workflows/*` | `wiki/content/benchmarks-and-ci.md`, `wiki/diagrams.mjs`, `wiki/content/index.md`, `README.md` |
 | Release version bumps | `wiki/site.config.mjs`, frontmatter `applies_to`, `wiki/content/index.md` |

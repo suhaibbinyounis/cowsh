@@ -43,7 +43,7 @@ impl Drop for FetchLock {
     }
 }
 
-pub(crate) struct StagingCleanup(pub(crate) PathBuf);
+pub struct StagingCleanup(pub PathBuf);
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
@@ -126,7 +126,7 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     Ok((kernel, initrd))
 }
 
-pub(crate) fn inspect_tar_archive(
+pub fn inspect_tar_archive(
     archive: &Path,
     allowed_members: &[&str],
     required_members: &[&str],
@@ -328,7 +328,7 @@ fn publish_bundle_dir(staged: &Path, dest: &Path, parent: &Path) -> io::Result<(
     Ok(())
 }
 
-pub(crate) fn verify_sha256_file(path: &Path, expected_hex: &str) -> io::Result<()> {
+pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> io::Result<()> {
     let actual = sha256_file_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
         return Err(io::Error::new(

@@ -1,8 +1,5 @@
 mod args;
-mod fetch;
-mod pool;
 mod self_manage;
-mod store;
 mod tty;
 
 use std::fs;
@@ -17,15 +14,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use args::Action;
-use cowsh_vmm::{
-    FreezeDisk, FreezeOptions, RunIo, boot_and_freeze_with_options,
-    ext4::create_ext4_image,
-    layout::DEFAULT_RAM_SIZE,
-    make_wake_packet,
-    protocol::WakeMode,
-    snapshot::{self, IfExists, SNAPSHOT_FORMAT_VERSION, SnapshotGicCompat, SnapshotManifest},
+use cowsh_sdk::store::{self, Store};
+use cowsh_sdk::{
+    Cowsh, Ext4DiffChange, Ext4EntryKind, SnapshotCompatStatus, fetch, inspect_snapshot_compat,
+    pool,
 };
-use store::Store;
+use cowsh_vmm::{
+    FreezeDisk, FreezeOptions, RunIo, WarmFreezeSetup, boot_and_freeze_with_options,
+    ext4::create_ext4_image,
+    freeze_from_snapshot, make_wake_packet, make_wake_packet_with_net,
+    protocol::WakeMode,
+    snapshot::{self, IfExists, SnapshotGicCompat},
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -122,9 +122,31 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             disk,
             disk_size_mb,
             memory_mb,
+            cpus,
             force,
+            from_running,
+            from_snapshot,
+            command,
+            net,
+            publish,
+            timeout_secs,
         } => {
-            freeze(&name, kernel, initrd, disk, disk_size_mb, memory_mb, force)?;
+            freeze(
+                &name,
+                kernel,
+                initrd,
+                disk,
+                disk_size_mb,
+                memory_mb,
+                cpus,
+                force,
+                from_running,
+                from_snapshot,
+                command,
+                net,
+                publish,
+                timeout_secs,
+            )?;
             Ok(0)
         }
         Action::DiskCreate { path, size_mb } => {
@@ -136,6 +158,27 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 "Created sparse ext4 disk {} ({size_mb} MiB)",
                 path.display()
             );
+            Ok(0)
+        }
+        Action::DiskDiscard { path } => {
+            let sdk = Cowsh::open()?;
+            sdk.discard_disk(&path)?;
+            println!("Discarded disk clone {}", path.display());
+            Ok(0)
+        }
+        Action::Diff {
+            base,
+            clone,
+            patch,
+            stat,
+            json,
+            commit,
+            discard,
+            keep_clone,
+        } => {
+            diff_command(
+                &base, &clone, patch, stat, json, commit, discard, keep_clone,
+            )?;
             Ok(0)
         }
         Action::SnapshotList => {
@@ -154,6 +197,14 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             snapshot_verify(&name)?;
             Ok(0)
         }
+        Action::SnapshotCommit {
+            name,
+            clone,
+            keep_clone,
+        } => {
+            snapshot_commit(&name, &clone, keep_clone)?;
+            Ok(0)
+        }
         Action::Run {
             snapshot: name,
             command,
@@ -161,6 +212,9 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             disk,
             keep_disk,
             memory_mb,
+            cpus,
+            net,
+            publish,
             timeout_secs,
             trace_startup,
         } => run_guest(
@@ -170,6 +224,9 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             disk,
             keep_disk,
             memory_mb,
+            cpus.unwrap_or(1),
+            net,
+            publish,
             timeout_secs,
             trace_startup,
             process_start,
@@ -210,6 +267,61 @@ fn resolve_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     }
 }
 
+struct TerminalSession {
+    raw_guard: Option<tty::RawTerminalGuard>,
+    sig_forwarder: tty::GuestSignalForwarder,
+    rows: u16,
+    cols: u16,
+}
+
+impl TerminalSession {
+    fn start(interactive: bool) -> io::Result<Self> {
+        let raw_guard = if interactive && io::stdin().is_terminal() {
+            Some(tty::RawTerminalGuard::new(libc::STDIN_FILENO)?)
+        } else {
+            None
+        };
+        let tty_fd = if io::stdin().is_terminal() {
+            libc::STDIN_FILENO
+        } else {
+            libc::STDOUT_FILENO
+        };
+        let sig_forwarder = tty::GuestSignalForwarder::new(
+            interactive && (io::stdin().is_terminal() || io::stdout().is_terminal()),
+            tty_fd,
+        )?;
+        let (rows, cols) = {
+            let (r, c) = tty::terminal_size(libc::STDIN_FILENO);
+            if (r, c) != (24, 80) || io::stdin().is_terminal() {
+                (r, c)
+            } else {
+                tty::terminal_size(libc::STDOUT_FILENO)
+            }
+        };
+        Ok(Self {
+            raw_guard,
+            sig_forwarder,
+            rows,
+            cols,
+        })
+    }
+
+    fn signal_fd(&self) -> std::os::fd::RawFd {
+        self.sig_forwarder.signal_fd()
+    }
+
+    fn resize_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.sig_forwarder.resize_fd()
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if let Some(ref mut guard) = self.raw_guard {
+            guard.restore()?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn freeze(
     name: &str,
@@ -218,78 +330,148 @@ fn freeze(
     disk: Option<PathBuf>,
     disk_size_mb: Option<u64>,
     memory_mb: usize,
+    cpus: u32,
     force: bool,
+    from_running: bool,
+    from_snapshot: Option<String>,
+    command: Option<String>,
+    net: bool,
+    publish: Vec<(u16, u16)>,
+    timeout_secs: Option<f64>,
 ) -> io::Result<()> {
     let store = Store::open()?;
     store.ensure()?;
-    let freeze_disk = match (disk, disk_size_mb) {
-        (Some(path), None) => FreezeDisk::File(path),
-        (None, Some(mb)) => FreezeDisk::CreateMb(mb),
-        (None, None) => FreezeDisk::None,
-        (Some(_), Some(_)) => {
-            return Err(invalid_input("cannot specify both --disk and --disk-size"));
-        }
-    };
-    let (kernel, initrd) = match (kernel, initrd) {
-        (Some(k), Some(i)) => (k, i),
-        (k, i) => {
-            let (default_k, default_i) = if k.is_none() || i.is_none() {
-                resolve_base_images(&store)?
-            } else {
-                unreachable!()
-            };
-            (k.unwrap_or(default_k), i.unwrap_or(default_i))
-        }
-    };
-    if !kernel.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "Linux ARM64 Image not found at {}; pass --kernel PATH",
-                kernel.display()
-            ),
-        ));
-    }
-    if !initrd.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "initramfs not found at {}; pass --initrd PATH",
-                initrd.display()
-            ),
-        ));
-    }
-    let ram_size = ram_bytes_from_mb(memory_mb)?;
-    let dir = store.snapshot(name)?;
-    let quiet_stdout = std::env::var_os("COWSH_BOOTSTRAP").is_some();
-    if quiet_stdout {
-        eprintln!("Booting ARM64 Linux to freeze snapshot `{name}`...");
-    } else {
-        println!("Booting ARM64 Linux to freeze snapshot `{name}`...");
-    }
-    let start = Instant::now();
-    let kernel_bytes = fs::read(&kernel)?;
-    let initrd_bytes = fs::read(&initrd)?;
     let if_exists = if force {
         IfExists::Replace
-    } else if quiet_stdout {
+    } else if std::env::var_os("COWSH_BOOTSTRAP").is_some() {
         IfExists::KeepExisting
     } else {
         IfExists::Error
     };
-    boot_and_freeze_with_options(
-        &dir,
-        &kernel_bytes,
-        Some(&initrd_bytes),
-        ram_size,
-        FreezeOptions {
-            stdout: Box::new(io::stdout()),
-            kernel_file: Some(kernel),
-            initrd_file: Some(initrd),
-            disk: freeze_disk,
-            if_exists,
-        },
-    )?;
+    let dir = store.snapshot(name)?;
+    let quiet_stdout =
+        std::env::var_os("COWSH_BOOTSTRAP").is_some() || from_running || from_snapshot.is_some();
+    let start = Instant::now();
+
+    let warm_mode = from_running || from_snapshot.is_some();
+    let mut term = if warm_mode {
+        Some(TerminalSession::start(command.is_none())?)
+    } else {
+        None
+    };
+
+    let warm_setup = if let Some(ref t) = term {
+        let mode = if command.is_none() {
+            WakeMode::WarmSetupInteractive
+        } else {
+            WakeMode::WarmSetupExec
+        };
+        let net_active = net || !publish.is_empty();
+        let wake = make_wake_packet_with_net(
+            mode,
+            net_active,
+            command.unwrap_or_default(),
+            t.rows,
+            t.cols,
+        )?;
+        let timeout = timeout_secs.map(Duration::from_secs_f64);
+        Some(WarmFreezeSetup {
+            wake,
+            io: RunIo {
+                stdout: Box::new(io::stdout()),
+                stderr: Box::new(io::stderr()),
+                enable_stdin: true,
+                stdin_fd: None,
+                cancel_fds: Vec::new(),
+                signal_fd: Some(t.signal_fd()),
+                resize_fd: t.resize_fd(),
+                cold_disk: None,
+                disk_tmp_dir: None,
+                keep_disk: false,
+                timeout,
+                trace_startup: None,
+            },
+            publish,
+        })
+    } else {
+        None
+    };
+
+    let result = if let Some(ref base_name) = from_snapshot {
+        ensure_snapshot(base_name, &store).map_err(|e| io::Error::other(e.to_string()))?;
+        let base_dir = store.snapshot(base_name)?;
+        eprintln!("Warming snapshot `{name}` from `{base_name}`...");
+        let setup = warm_setup.expect("warm_setup initialized for from_snapshot");
+        freeze_from_snapshot(&base_dir, &dir, setup, if_exists)
+    } else {
+        let freeze_disk = match (disk, disk_size_mb) {
+            (Some(path), None) => FreezeDisk::File(path),
+            (None, Some(mb)) => FreezeDisk::CreateMb(mb),
+            (None, None) => FreezeDisk::None,
+            (Some(_), Some(_)) => {
+                return Err(invalid_input("cannot specify both --disk and --disk-size"));
+            }
+        };
+        let (kernel, initrd) = match (kernel, initrd) {
+            (Some(k), Some(i)) => (k, i),
+            (k, i) => {
+                let (default_k, default_i) = if k.is_none() || i.is_none() {
+                    resolve_base_images(&store)?
+                } else {
+                    unreachable!()
+                };
+                (k.unwrap_or(default_k), i.unwrap_or(default_i))
+            }
+        };
+        if !kernel.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Linux ARM64 Image not found at {}; pass --kernel PATH",
+                    kernel.display()
+                ),
+            ));
+        }
+        if !initrd.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "initramfs not found at {}; pass --initrd PATH",
+                    initrd.display()
+                ),
+            ));
+        }
+        let ram_size = ram_bytes_from_mb(memory_mb)?;
+        if quiet_stdout {
+            eprintln!("Booting ARM64 Linux to freeze snapshot `{name}`...");
+        } else {
+            println!("Booting ARM64 Linux to freeze snapshot `{name}`...");
+        }
+        let kernel_bytes = fs::read(&kernel)?;
+        let initrd_bytes = fs::read(&initrd)?;
+        boot_and_freeze_with_options(
+            &dir,
+            &kernel_bytes,
+            Some(&initrd_bytes),
+            ram_size,
+            FreezeOptions {
+                stdout: Box::new(io::stdout()),
+                kernel_file: Some(kernel),
+                initrd_file: Some(initrd),
+                disk: freeze_disk,
+                vcpu_count: cpus,
+                if_exists,
+                warm_setup,
+            },
+        )
+    };
+
+    if let Some(ref mut t) = term {
+        let _ = t.restore();
+        drop(term);
+    }
+    result?;
+
     if force {
         pool::reload_if_running(&store, name)?;
     }
@@ -310,6 +492,9 @@ fn run_guest(
     disk: Option<PathBuf>,
     keep_disk: bool,
     memory_mb: usize,
+    cpus: u32,
+    net: bool,
+    publish: Vec<(u16, u16)>,
     timeout_secs: Option<f64>,
     trace_startup: bool,
     process_start: Instant,
@@ -321,33 +506,15 @@ fn run_guest(
         ensure_snapshot(name, &store)?;
     }
     let interactive = command.is_none();
-    let mut raw_guard = if interactive && io::stdin().is_terminal() {
-        Some(tty::RawTerminalGuard::new(libc::STDIN_FILENO)?)
-    } else {
-        None
-    };
-    let tty_fd = if io::stdin().is_terminal() {
-        libc::STDIN_FILENO
-    } else {
-        libc::STDOUT_FILENO
-    };
-    let sig_forwarder = tty::GuestSignalForwarder::new(
-        interactive && (io::stdin().is_terminal() || io::stdout().is_terminal()),
-        tty_fd,
-    )?;
-    let (rows, cols) = {
-        let (r, c) = tty::terminal_size(libc::STDIN_FILENO);
-        if (r, c) != (24, 80) || io::stdin().is_terminal() {
-            (r, c)
-        } else {
-            tty::terminal_size(libc::STDOUT_FILENO)
-        }
-    };
+    let mut term = TerminalSession::start(interactive)?;
+    let rows = term.rows;
+    let cols = term.cols;
     let mode = if interactive {
         WakeMode::Interactive
     } else {
         WakeMode::Exec
     };
+    let net_active = net || !publish.is_empty();
     let cmd_str = command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
     let result = if cold {
@@ -355,30 +522,32 @@ fn run_guest(
         let ram_size = ram_bytes_from_mb(memory_mb)?;
         let kernel_bytes = fs::read(kernel)?;
         let initrd_bytes = fs::read(initrd)?;
-        let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
+        let wake = make_wake_packet_with_net(mode, net_active, cmd_str, rows, cols)?;
         let io_cfg = RunIo {
             stdout: Box::new(io::stdout()),
             stderr: Box::new(io::stderr()),
             enable_stdin: true,
             stdin_fd: None,
             cancel_fds: Vec::new(),
-            signal_fd: Some(sig_forwarder.signal_fd()),
-            resize_fd: sig_forwarder.resize_fd(),
+            signal_fd: Some(term.signal_fd()),
+            resize_fd: term.resize_fd(),
             cold_disk: disk,
             disk_tmp_dir: None,
             keep_disk: false,
             timeout,
             trace_startup: trace_start,
         };
-        cowsh_vmm::cold_boot_and_run_with_io(
+        cowsh_vmm::cold_boot_and_run_with_options(
             &kernel_bytes,
             Some(&initrd_bytes),
             ram_size,
+            cpus,
             wake,
             io_cfg,
+            &publish,
         )
     } else {
-        let use_pool = !keep_disk && std::env::var_os("COWSH_NO_POOL").is_none();
+        let use_pool = !keep_disk && !net_active && std::env::var_os("COWSH_NO_POOL").is_none();
         let pooled = if use_pool {
             let env = cowsh_vmm::collect_safe_env();
             match pool::try_exec(
@@ -393,16 +562,14 @@ fn run_guest(
                 libc::STDOUT_FILENO,
                 libc::STDERR_FILENO,
                 true,
-                Some(sig_forwarder.signal_fd()),
-                sig_forwarder.resize_fd(),
+                Some(term.signal_fd()),
+                term.resize_fd(),
                 timeout,
                 trace_start.is_some(),
             ) {
                 Ok(outcome) => outcome,
                 Err(err) => {
-                    if let Some(guard) = &mut raw_guard {
-                        let _ = guard.restore();
-                    }
+                    let _ = term.restore();
                     return Err(err.into());
                 }
             }
@@ -422,22 +589,22 @@ fn run_guest(
             Ok(outcome.exit_code)
         } else {
             let dir = store.snapshot(name)?;
-            let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
+            let wake = make_wake_packet_with_net(mode, net_active, cmd_str, rows, cols)?;
             let io_cfg = RunIo {
                 stdout: Box::new(io::stdout()),
                 stderr: Box::new(io::stderr()),
                 enable_stdin: true,
                 stdin_fd: None,
                 cancel_fds: Vec::new(),
-                signal_fd: Some(sig_forwarder.signal_fd()),
-                resize_fd: sig_forwarder.resize_fd(),
+                signal_fd: Some(term.signal_fd()),
+                resize_fd: term.resize_fd(),
                 cold_disk: None,
                 disk_tmp_dir: Some(store.root().join("tmp")),
                 keep_disk,
                 timeout,
                 trace_startup: trace_start,
             };
-            cowsh_vmm::thaw_and_run_with_disk_outcome(&dir, wake, io_cfg).and_then(
+            cowsh_vmm::thaw_and_run_with_net(&dir, wake, io_cfg, &publish).and_then(
                 |(code, preserved)| {
                     if keep_disk {
                         if let Some(path) = preserved {
@@ -454,138 +621,9 @@ fn run_guest(
             )
         }
     };
-    drop(sig_forwarder);
-    if let Some(guard) = &mut raw_guard {
-        guard.restore()?;
-    }
+    term.restore()?;
+    drop(term);
     Ok(result?.clamp(0, 255) as u8)
-}
-
-enum DefaultSnapshotStatus {
-    Missing,
-    Ready(Box<SnapshotManifest>),
-    Incompatible {
-        reason: String,
-        can_auto_upgrade: bool,
-    },
-}
-
-fn inspect_snapshot_compat(
-    dir: &std::path::Path,
-    expected_gic: Option<&SnapshotGicCompat>,
-    allow_auto_upgrade: bool,
-) -> DefaultSnapshotStatus {
-    let manifest_path = dir.join("manifest.json");
-    let meta = match fs::symlink_metadata(&manifest_path) {
-        Ok(meta) if meta.file_type().is_file() => meta,
-        Ok(_) => {
-            return DefaultSnapshotStatus::Incompatible {
-                reason: "manifest.json is not a regular file".into(),
-                can_auto_upgrade: false,
-            };
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return DefaultSnapshotStatus::Missing;
-        }
-        Err(err) => {
-            return DefaultSnapshotStatus::Incompatible {
-                reason: format!("failed to inspect manifest.json: {err}"),
-                can_auto_upgrade: false,
-            };
-        }
-    };
-    if meta.len() > 256 * 1024 {
-        return DefaultSnapshotStatus::Incompatible {
-            reason: "manifest.json exceeds maximum supported size".into(),
-            can_auto_upgrade: false,
-        };
-    }
-    let bytes = match fs::read(&manifest_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return DefaultSnapshotStatus::Incompatible {
-                reason: format!("failed to read manifest.json: {err}"),
-                can_auto_upgrade: false,
-            };
-        }
-    };
-
-    match serde_json::from_slice::<SnapshotManifest>(&bytes) {
-        Ok(manifest) => {
-            if let Err(err) = snapshot::validate_manifest_compat(&manifest, expected_gic) {
-                return DefaultSnapshotStatus::Incompatible {
-                    reason: err.to_string(),
-                    can_auto_upgrade: allow_auto_upgrade
-                        && is_plain_default_snapshot_dir(dir, &bytes),
-                };
-            }
-            let has_core_files = dir.join(&manifest.memory_file).is_file()
-                && dir.join(&manifest.state_file).is_file()
-                && manifest
-                    .disk_file
-                    .as_ref()
-                    .is_none_or(|disk| dir.join(disk).is_file());
-            if !has_core_files {
-                return DefaultSnapshotStatus::Incompatible {
-                    reason: "snapshot is missing base.mem, base.state, or base.ext4".into(),
-                    can_auto_upgrade: allow_auto_upgrade
-                        && is_plain_default_snapshot_dir(dir, &bytes),
-                };
-            }
-            DefaultSnapshotStatus::Ready(Box::new(manifest))
-        }
-        Err(err) => {
-            let reason = if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                && let Some(version) = raw.get("format_version").and_then(|v| v.as_u64())
-                && version != u64::from(SNAPSHOT_FORMAT_VERSION)
-            {
-                format!(
-                    "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
-                )
-            } else {
-                format!("invalid manifest: {err}")
-            };
-            DefaultSnapshotStatus::Incompatible {
-                reason,
-                can_auto_upgrade: allow_auto_upgrade && is_plain_default_snapshot_dir(dir, &bytes),
-            }
-        }
-    }
-}
-
-fn is_plain_default_snapshot_dir(dir: &std::path::Path, manifest_bytes: &[u8]) -> bool {
-    if fs::symlink_metadata(dir.join("base.ext4")).is_ok() {
-        return false;
-    }
-    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(manifest_bytes) else {
-        return false;
-    };
-    let Some(obj) = raw.as_object() else {
-        return false;
-    };
-    if obj.get("disk_file").is_some_and(|v| !v.is_null())
-        || obj.get("disk_size").is_some_and(|v| !v.is_null())
-    {
-        return false;
-    }
-    if obj
-        .get("ram_size")
-        .and_then(|v| v.as_u64())
-        .is_some_and(|ram| ram != DEFAULT_RAM_SIZE as u64)
-    {
-        return false;
-    }
-    let standard_kernel = match obj.get("kernel_file") {
-        None => true,
-        Some(v) if v.is_null() => true,
-        Some(v) => v.as_str() == Some("Image"),
-    };
-    let standard_initrd = match obj.get("initrd_file") {
-        None => true,
-        Some(v) if v.is_null() => true,
-        Some(v) => matches!(v.as_str(), Some("initramfs.cpio.gz" | "initrd.img")),
-    };
-    standard_kernel && standard_initrd
 }
 
 fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::Error>> {
@@ -602,9 +640,9 @@ fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::
     }
 
     let force_rebuild = match inspect_snapshot_compat(&dir, None, true) {
-        DefaultSnapshotStatus::Ready(_) => return Ok(()),
-        DefaultSnapshotStatus::Missing => false,
-        DefaultSnapshotStatus::Incompatible {
+        SnapshotCompatStatus::Ready(_) => return Ok(()),
+        SnapshotCompatStatus::Missing => false,
+        SnapshotCompatStatus::Incompatible {
             reason,
             can_auto_upgrade: true,
         } => {
@@ -614,7 +652,7 @@ fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::
             );
             true
         }
-        DefaultSnapshotStatus::Incompatible {
+        SnapshotCompatStatus::Incompatible {
             reason,
             can_auto_upgrade: false,
         } => {
@@ -824,6 +862,9 @@ fn pool_exec(
             None,
             false,
             128,
+            1,
+            false,
+            Vec::new(),
             timeout_secs,
             trace_startup,
             process_start,
@@ -1238,7 +1279,14 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
             None,
             None,
             128,
+            1,
             false,
+            false,
+            None,
+            None,
+            false,
+            Vec::new(),
+            None,
         )?;
     }
     let executable = std::env::current_exe()?;
@@ -1584,6 +1632,80 @@ fn snapshot_verify(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn diff_command(
+    base: &str,
+    clone: &std::path::Path,
+    patch: bool,
+    stat: bool,
+    json_out: bool,
+    commit: bool,
+    discard: bool,
+    keep_clone: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let sdk = Cowsh::with_home(store.root());
+    let report = sdk.diff_disk(base, clone, patch && !stat)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        if !stat {
+            for entry in &report.entries {
+                let code = match entry.change {
+                    Ext4DiffChange::Added => 'A',
+                    Ext4DiffChange::Modified => 'M',
+                    Ext4DiffChange::Deleted => 'D',
+                };
+                let kind = match entry.kind {
+                    Ext4EntryKind::File => "file",
+                    Ext4EntryKind::Directory => "dir",
+                    Ext4EntryKind::Symlink => "symlink",
+                    Ext4EntryKind::Other => "other",
+                };
+                println!("{code} [{kind}] {}", entry.path);
+                if let Some(ref p) = entry.patch {
+                    print!("{p}");
+                }
+            }
+        }
+        println!(
+            "{} added, {} modified, {} deleted",
+            report.added, report.modified, report.deleted
+        );
+    }
+    if commit {
+        if store::validate_name(base).is_err() || !store.snapshot(base)?.join("base.ext4").is_file()
+        {
+            return Err(invalid_input(format!(
+                "`--commit` requires `<BASE>` to be a snapshot name with a base.ext4 disk (got `{base}`)"
+            ))
+            .into());
+        }
+        snapshot_commit(base, clone, keep_clone)?;
+    } else if discard {
+        sdk.discard_disk(clone)?;
+        println!("Discarded disk clone {}", clone.display());
+    }
+    Ok(())
+}
+
+fn snapshot_commit(
+    name: &str,
+    clone: &std::path::Path,
+    keep_clone: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let (kernel, initrd) = resolve_base_images(&store)?;
+    let sdk = Cowsh::with_home(store.root());
+    let manifest = sdk.commit_disk(name, clone, keep_clone, Some(&kernel), Some(&initrd))?;
+    println!(
+        "Committed {} into snapshot `{name}` (base.ext4 SHA-256: {})",
+        clone.display(),
+        manifest.disk_sha256.as_deref().unwrap_or("-")
+    );
+    Ok(())
+}
+
 fn doctor() -> Result<(), Box<dyn std::error::Error>> {
     if !cfg!(target_os = "macos") {
         return Err(invalid_input("cowsh requires macOS on Apple Silicon").into());
@@ -1627,16 +1749,16 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|p| SnapshotGicCompat::from(&p));
     match inspect_snapshot_compat(&default_dir, expected_gic.as_ref(), true) {
-        DefaultSnapshotStatus::Missing => {
+        SnapshotCompatStatus::Missing => {
             println!("default snapshot: not created yet (will auto-freeze on first run)");
         }
-        DefaultSnapshotStatus::Ready(manifest) => {
+        SnapshotCompatStatus::Ready(manifest) => {
             println!(
                 "default snapshot: ready (format v{}, cowsh {})",
                 manifest.format_version, manifest.vmm_version
             );
         }
-        DefaultSnapshotStatus::Incompatible {
+        SnapshotCompatStatus::Incompatible {
             reason,
             can_auto_upgrade: true,
         } => {
@@ -1644,7 +1766,7 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
                 "default snapshot: outdated ({reason}; will auto-rebuild on next `cowsh` run, or run `cowsh freeze default --force`)"
             );
         }
-        DefaultSnapshotStatus::Incompatible {
+        SnapshotCompatStatus::Incompatible {
             reason,
             can_auto_upgrade: false,
         } => {
@@ -1699,100 +1821,4 @@ fn repo_root() -> PathBuf {
 
 fn invalid_input(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_snapshot_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "cowsh-cli-main-test-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn old_v2_plain_default_snapshot_allows_auto_upgrade() {
-        let dir = temp_snapshot_dir("v2-plain");
-        let v2_manifest = serde_json::json!({
-            "format_version": 2,
-            "architecture": "aarch64-apple-darwin",
-            "ram_size": DEFAULT_RAM_SIZE,
-            "created_at_unix": 1797169537,
-            "memory_file": "base.mem",
-            "state_file": "base.state",
-            "kernel_file": null,
-            "initrd_file": null
-        });
-        fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_vec(&v2_manifest).unwrap(),
-        )
-        .unwrap();
-
-        match inspect_snapshot_compat(&dir, None, true) {
-            DefaultSnapshotStatus::Incompatible {
-                reason,
-                can_auto_upgrade,
-            } => {
-                assert!(reason.contains("version 2"));
-                assert!(can_auto_upgrade);
-            }
-            _ => panic!("expected incompatible auto-upgradeable v2 snapshot"),
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn outdated_default_snapshot_with_disk_or_custom_ram_does_not_auto_upgrade() {
-        let dir_disk = temp_snapshot_dir("v2-disk");
-        let v2_manifest = serde_json::json!({
-            "format_version": 2,
-            "ram_size": DEFAULT_RAM_SIZE,
-            "kernel_file": null,
-            "initrd_file": null
-        });
-        fs::write(
-            dir_disk.join("manifest.json"),
-            serde_json::to_vec(&v2_manifest).unwrap(),
-        )
-        .unwrap();
-        fs::write(dir_disk.join("base.ext4"), b"disk").unwrap();
-        match inspect_snapshot_compat(&dir_disk, None, true) {
-            DefaultSnapshotStatus::Incompatible {
-                can_auto_upgrade, ..
-            } => assert!(!can_auto_upgrade),
-            _ => panic!("expected incompatible non-auto-upgradeable disk snapshot"),
-        }
-        let _ = fs::remove_dir_all(&dir_disk);
-
-        let dir_ram = temp_snapshot_dir("v2-ram");
-        let v2_ram = serde_json::json!({
-            "format_version": 2,
-            "ram_size": 256 * 1024 * 1024u64,
-            "kernel_file": null,
-            "initrd_file": null
-        });
-        fs::write(
-            dir_ram.join("manifest.json"),
-            serde_json::to_vec(&v2_ram).unwrap(),
-        )
-        .unwrap();
-        match inspect_snapshot_compat(&dir_ram, None, true) {
-            DefaultSnapshotStatus::Incompatible {
-                can_auto_upgrade, ..
-            } => assert!(!can_auto_upgrade),
-            _ => panic!("expected incompatible non-auto-upgradeable custom RAM snapshot"),
-        }
-        let _ = fs::remove_dir_all(&dir_ram);
-    }
 }

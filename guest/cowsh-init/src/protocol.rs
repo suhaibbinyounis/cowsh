@@ -27,6 +27,7 @@ pub struct WakePacket {
     pub unix_sec: i64,
     pub unix_nsec: u32,
     pub mode: u8,
+    pub net: bool,
     pub rows: u16,
     pub cols: u16,
     pub command: String,
@@ -85,8 +86,10 @@ impl WakePacket {
         if unix_nsec >= 1_000_000_000 {
             return Err(invalid("wake packet nanoseconds out of range"));
         }
-        let mode = c.u8()?;
-        if mode > 1 {
+        let mode_byte = c.u8()?;
+        let net = (mode_byte & 0x80) != 0;
+        let mode = mode_byte & 0x7f;
+        if mode > 3 {
             return Err(invalid("unknown wake mode"));
         }
         let rows = c.u16()?;
@@ -108,6 +111,7 @@ impl WakePacket {
             unix_sec,
             unix_nsec,
             mode,
+            net,
             rows,
             cols,
             command,

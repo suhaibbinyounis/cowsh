@@ -108,7 +108,8 @@ function memoryMapDiagram() {
         <li><code>0x0901_0000</code><span><strong>PL011 UART 1</strong> · control (INTID 34)</span></li>
         <li class="ipa-highlight"><code>0x0A00_0000</code><span><strong>VirtIO Slot 0 · vsock</strong> · INTID 48</span></li>
         <li class="ipa-strong"><code>0x0A00_4000</code><span><strong>VirtIO Slot 1 · blk</strong> · INTID 49</span></li>
-        <li class="ipa-dashed"><code>0x0A00_8000–1FFFF</code><span><strong>VirtIO Slots 2–7</strong> · reserved</span></li>
+        <li class="ipa-strong"><code>0x0A00_8000</code><span><strong>VirtIO Slot 2 · net</strong> · INTID 50</span></li>
+        <li class="ipa-dashed"><code>0x0A00_C000–1FFFF</code><span><strong>VirtIO Slots 3–7</strong> · reserved</span></li>
       </ul>
     </div>
 

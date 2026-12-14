@@ -1,11 +1,11 @@
 ---
 title: Install, Update & Uninstall
 subtitle: Installing, updating, and removing cowsh on Apple Silicon, refreshing snapshots and base images, verifying Hypervisor entitlements, and compiling from source
-applies_to: cowsh v0.2.0
+applies_to: cowsh v0.3.0
 platform: macOS 15.0+ (Sequoia) · Apple Silicon (M1–M4+)
-crates: cowsh-cli, guest/cowsh-init
-protocol: com.apple.security.hypervisor · base-0.2.0
-keywords: [install, installation, update, upgrade, uninstall, delete, remove, codesign, entitlements, doctor, source, musl, kernel, initramfs, base-0.2.0]
+crates: cowsh-sdk, cowsh-cli, guest/cowsh-init
+protocol: com.apple.security.hypervisor · Homebrew Formula · base-0.3.0
+keywords: [install, installation, homebrew, brew, update, upgrade, uninstall, delete, remove, codesign, entitlements, doctor, source, musl, kernel, initramfs]
 related:
   - cli-reference | CLI & Environment Reference
   - architecture | Architecture & VM Lifecycle
@@ -28,6 +28,19 @@ Look for `kern.hv_support: 1` and `arm64`.
 > Virtualized CI runners often report `kern.hv_support: 0`. Building and running Rust unit tests still works there, while `cowsh freeze`, `cowsh doctor`, `--cold`, and guest E2E tests require physical hardware with `kern.hv_support=1`.
 
 ## Quick binary install
+
+### Homebrew
+
+Tap the repository directly (`Formula/cowsh.rb` applies `codesign` with `entitlements.plist` during installation; add `--HEAD` to build `main` from source):
+
+```bash
+brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh
+brew install cowsh
+# Or build HEAD from main:
+# brew install --HEAD suhaibbinyounis/cowsh/cowsh
+```
+
+### One-line install script
 
 The install script downloads `cowsh-darwin-arm64.tar.gz`, verifies its SHA-256 checksum, checks archive paths safely, applies the Hypervisor entitlement with `codesign`, installs to `/usr/local/bin`, and runs `cowsh doctor`:
 
@@ -216,7 +229,7 @@ To rebuild Linux `6.12.11` from the repository defconfig on an ARM64 Linux host:
 
 ### Upgrading `v0.1.x` snapshots
 
-`cowsh v0.2.0` uses snapshot format `COWSHST6`. Plain auto-bootstrapped `default` snapshots rebuild automatically when an older format is detected, while named or customized `v0.1.x` snapshots (`COWSHST1`–`COWSHST5`) are cleanly rejected so machine registers never mismatch. Recreate any saved custom snapshot once:
+`cowsh` uses snapshot format `COWSHST7` (v0.3.0). Plain auto-bootstrapped `default` snapshots rebuild automatically when an older format (`COWSHST1`–`COWSHST6`) is detected, while named or customized snapshots are cleanly rejected so machine registers never mismatch. Recreate any saved custom snapshot once:
 
 ```bash
 cowsh freeze default --force

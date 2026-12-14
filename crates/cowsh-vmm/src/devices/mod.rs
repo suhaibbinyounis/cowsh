@@ -1,6 +1,8 @@
 pub mod control;
+pub mod net_nat;
 pub mod pl011;
 pub mod virtio_blk;
+pub mod virtio_net;
 pub mod virtio_queue;
 pub mod virtio_vsock;
 
@@ -10,12 +12,14 @@ use cowsh_hv::Gic;
 
 use crate::layout::{
     UART0_BASE, UART0_INTID, UART0_SIZE, UART1_BASE, UART1_INTID, UART1_SIZE, VIRTIO_BLK_BASE,
-    VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_INTID, VIRTIO_VSOCK_SIZE,
+    VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE, VIRTIO_NET_BASE, VIRTIO_NET_INTID, VIRTIO_NET_SIZE,
+    VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_INTID, VIRTIO_VSOCK_SIZE,
 };
 use crate::memory::GuestMemory;
 use control::ControlUart;
 use pl011::{Pl011, Pl011State};
 use virtio_blk::{VirtioBlk, VirtioBlkSnapshot};
+use virtio_net::{VirtioNet, VirtioNetSnapshot};
 use virtio_vsock::{VirtioVsock, VirtioVsockSnapshot};
 
 pub trait MmioDevice {
@@ -28,10 +32,12 @@ pub struct DeviceBus {
     pub uart1: ControlUart,
     pub vsock: VirtioVsock,
     pub blk: VirtioBlk,
+    pub net: VirtioNet,
     uart0_irq_level: bool,
     uart1_irq_level: bool,
     vsock_irq_level: bool,
     blk_irq_level: bool,
+    net_irq_level: bool,
 }
 
 impl DeviceBus {
@@ -45,10 +51,12 @@ impl DeviceBus {
             uart1: ControlUart::new(),
             vsock: VirtioVsock::new(vsock_stdout, vsock_stderr),
             blk: VirtioBlk::new(),
+            net: VirtioNet::new(),
             uart0_irq_level: false,
             uart1_irq_level: false,
             vsock_irq_level: false,
             blk_irq_level: false,
+            net_irq_level: false,
         }
     }
 
@@ -61,6 +69,8 @@ impl DeviceBus {
             self.vsock.read(ipa - VIRTIO_VSOCK_BASE, size)
         } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&ipa) {
             self.blk.read(ipa - VIRTIO_BLK_BASE, size)
+        } else if (VIRTIO_NET_BASE..VIRTIO_NET_BASE + VIRTIO_NET_SIZE).contains(&ipa) {
+            self.net.read(ipa - VIRTIO_NET_BASE, size)
         } else {
             0
         }
@@ -75,15 +85,20 @@ impl DeviceBus {
             self.vsock.write(ipa - VIRTIO_VSOCK_BASE, size, value);
         } else if (VIRTIO_BLK_BASE..VIRTIO_BLK_BASE + VIRTIO_BLK_SIZE).contains(&ipa) {
             self.blk.write(ipa - VIRTIO_BLK_BASE, size, value);
+        } else if (VIRTIO_NET_BASE..VIRTIO_NET_BASE + VIRTIO_NET_SIZE).contains(&ipa) {
+            self.net.write(ipa - VIRTIO_NET_BASE, size, value);
         }
     }
 
-    pub fn process_virtio(&mut self, mem: &mut GuestMemory) -> io::Result<()> {
+    pub fn process_virtio(&mut self, mem: &GuestMemory) -> io::Result<()> {
         if self.vsock.has_pending_work() {
             self.vsock.process(mem)?;
         }
         if self.blk.has_pending_work() {
             self.blk.process(mem)?;
+        }
+        if self.net.has_pending_work() {
+            self.net.process(mem)?;
         }
         Ok(())
     }
@@ -109,6 +124,11 @@ impl DeviceBus {
             gic.set_spi(VIRTIO_BLK_INTID, lvl_blk)?;
             self.blk_irq_level = lvl_blk;
         }
+        let lvl_net = self.net.irq_pending();
+        if lvl_net != self.net_irq_level {
+            gic.set_spi(VIRTIO_NET_INTID, lvl_net)?;
+            self.net_irq_level = lvl_net;
+        }
         Ok(())
     }
 
@@ -121,6 +141,8 @@ impl DeviceBus {
         gic.set_spi(VIRTIO_VSOCK_INTID, self.vsock_irq_level)?;
         self.blk_irq_level = self.blk.irq_pending();
         gic.set_spi(VIRTIO_BLK_INTID, self.blk_irq_level)?;
+        self.net_irq_level = self.net.irq_pending();
+        gic.set_spi(VIRTIO_NET_INTID, self.net_irq_level)?;
         Ok(())
     }
 
@@ -129,6 +151,7 @@ impl DeviceBus {
             || self.uart1.uart.irq_pending()
             || self.vsock.irq_pending()
             || self.blk.irq_pending()
+            || self.net.irq_pending()
     }
 
     pub fn restore_state(
@@ -137,6 +160,7 @@ impl DeviceBus {
         uart1: Pl011State,
         vsock: Option<&VirtioVsockSnapshot>,
         blk: Option<&VirtioBlkSnapshot>,
+        net: Option<&VirtioNetSnapshot>,
     ) {
         self.uart0.restore(uart0);
         self.uart1.uart.restore(uart1);
@@ -149,6 +173,11 @@ impl DeviceBus {
             self.blk.restore(b);
         } else {
             self.blk.reset_device();
+        }
+        if let Some(n) = net {
+            self.net.restore(n);
+        } else {
+            self.net.reset_device();
         }
     }
 }

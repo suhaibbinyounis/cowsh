@@ -19,16 +19,34 @@ jobs:
           cargo build --release -p cowsh-cli
           ./scripts/sign.sh target/release/cowsh
           codesign --verify --strict target/release/cowsh
-      - name: Package release tarball
+      - name: Package release tarball and Homebrew formula
         run: |
           mkdir -p dist/stage
           cp target/release/cowsh dist/stage/cowsh
           cp entitlements.plist dist/stage/entitlements.plist
           COPYFILE_DISABLE=1 tar -C dist/stage -czf dist/cowsh-darwin-arm64.tar.gz cowsh entitlements.plist
           (cd dist && shasum -a 256 cowsh-darwin-arm64.tar.gz > cowsh-darwin-arm64.tar.gz.sha256)
+          TAG="${GITHUB_REF_NAME#v}"
+          SHA="$(awk '{print $1}' dist/cowsh-darwin-arm64.tar.gz.sha256)"
+          python3 -c '
+          import pathlib, re, sys
+          tag, full_tag, sha = sys.argv[1:4]
+          text = pathlib.Path("Formula/cowsh.rb").read_text()
+          text = re.sub(r"  version \"[^\"]+\"", f"  version \"{tag}\"", text, count=1)
+          text = re.sub(
+              r"  url \"https://github\.com/suhaibbinyounis/cowsh/releases/download/[^\"]+\"",
+              f"  url \"https://github.com/suhaibbinyounis/cowsh/releases/download/{full_tag}/cowsh-darwin-arm64.tar.gz\"",
+              text,
+              count=1,
+          )
+          text = re.sub(r"  sha256 \"[0-9a-f]+\"", f"  sha256 \"{sha}\"", text, count=1)
+          pathlib.Path("dist/cowsh.rb").write_text(text)
+          ' "${TAG}" "${GITHUB_REF_NAME}" "${SHA}"
+          ruby -c dist/cowsh.rb
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/cowsh-darwin-arm64.tar.gz
             dist/cowsh-darwin-arm64.tar.gz.sha256
+            dist/cowsh.rb

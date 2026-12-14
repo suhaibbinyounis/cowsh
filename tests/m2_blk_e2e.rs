@@ -187,6 +187,7 @@ fn m2_virtio_blk_cow_and_rootfs_end_to_end() {
             initrd_file: Some(initrd_path.clone()),
             disk: FreezeDisk::CreateMb(16),
             if_exists: IfExists::Error,
+            ..FreezeOptions::default()
         },
     )
     .expect("freeze data-disk snapshot");
@@ -305,6 +306,7 @@ fn m2_virtio_blk_cow_and_rootfs_end_to_end() {
             initrd_file: Some(initrd_path),
             disk: FreezeDisk::File(rootfs_disk),
             if_exists: IfExists::Error,
+            ..FreezeOptions::default()
         },
     )
     .expect("freeze rootfs snapshot");

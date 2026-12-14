@@ -177,6 +177,8 @@ impl VsockStreamDecoder {
 pub enum WakeMode {
     Interactive = 0,
     Exec = 1,
+    WarmSetupInteractive = 2,
+    WarmSetupExec = 3,
 }
 
 impl WakeMode {
@@ -184,11 +186,21 @@ impl WakeMode {
         match v {
             0 => Ok(Self::Interactive),
             1 => Ok(Self::Exec),
+            2 => Ok(Self::WarmSetupInteractive),
+            3 => Ok(Self::WarmSetupExec),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown wake mode {v}"),
             )),
         }
+    }
+
+    pub const fn is_warm_setup(self) -> bool {
+        matches!(self, Self::WarmSetupInteractive | Self::WarmSetupExec)
+    }
+
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Self::Interactive | Self::WarmSetupInteractive)
     }
 }
 
@@ -212,11 +224,14 @@ pub struct WakePacket {
     pub unix_sec: i64,
     pub unix_nsec: u32,
     pub mode: WakeMode,
+    pub net: bool,
     pub rows: u16,
     pub cols: u16,
     pub command: String,
     pub env: Vec<String>,
 }
+
+const WAKE_MODE_NET_BIT: u8 = 0x80;
 
 impl WakePacket {
     pub fn encode(&self) -> Vec<u8> {
@@ -224,7 +239,8 @@ impl WakePacket {
         payload.extend_from_slice(&self.entropy);
         payload.extend_from_slice(&self.unix_sec.to_le_bytes());
         payload.extend_from_slice(&self.unix_nsec.to_le_bytes());
-        payload.push(self.mode as u8);
+        let mode_byte = (self.mode as u8) | if self.net { WAKE_MODE_NET_BIT } else { 0 };
+        payload.push(mode_byte);
         payload.extend_from_slice(&self.rows.to_le_bytes());
         payload.extend_from_slice(&self.cols.to_le_bytes());
 
@@ -300,7 +316,9 @@ impl WakePacket {
         entropy.copy_from_slice(read_exact(&mut cursor, 64)?);
         let unix_sec = i64::from_le_bytes(read_exact(&mut cursor, 8)?.try_into().unwrap());
         let unix_nsec = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap());
-        let mode = WakeMode::from_u8(read_exact(&mut cursor, 1)?[0])?;
+        let mode_byte = read_exact(&mut cursor, 1)?[0];
+        let net = (mode_byte & WAKE_MODE_NET_BIT) != 0;
+        let mode = WakeMode::from_u8(mode_byte & !WAKE_MODE_NET_BIT)?;
         let rows = u16::from_le_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
         let cols = u16::from_le_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
 
@@ -323,6 +341,7 @@ impl WakePacket {
             unix_sec,
             unix_nsec,
             mode,
+            net,
             rows,
             cols,
             command,
@@ -440,6 +459,7 @@ mod tests {
             unix_sec: 1_797_000_000,
             unix_nsec: 123_456_789,
             mode: WakeMode::Exec,
+            net: true,
             rows: 40,
             cols: 120,
             command: "uname -a".into(),

@@ -1,11 +1,11 @@
 ---
-title: Copy-on-Write Storage & Rootfs
-subtitle: Pure-Rust sparse ext4 creation, APFS fclonefileat(2) per-run disk cloning, --keep-disk preservation, and automatic chroot rootfs switching
-applies_to: cowsh v0.2.0
+title: Copy-on-Write Storage, Diffs & Rootfs
+subtitle: Pure-Rust sparse ext4 creation, APFS fclonefileat(2) cloning, --keep-disk diff/commit/discard workflows, and automatic chroot rootfs switching
+applies_to: cowsh v0.3.0
 platform: APFS (with non-APFS copy fallback) · Linux ext4/ext2
-crates: crates/cowsh-vmm/src/{ext4.rs, disk.rs, devices/virtio_blk.rs} · guest/cowsh-init
+crates: crates/cowsh-vmm/src/{ext4.rs, ext4_diff.rs, disk.rs, devices/virtio_blk.rs} · guest/cowsh-init
 protocol: virtio-blk (Slot 1 · 0x0A00_4000 · SPI 17)
-keywords: [ext4, disk, clonefile, fclonefileat, apfs, virtio-blk, chroot, rootfs, keep-disk, DataMount, ChrootRootfs]
+keywords: [ext4, disk, clonefile, fclonefileat, apfs, virtio-blk, chroot, rootfs, keep-disk, diff, commit, discard, DataMount, ChrootRootfs]
 related:
   - cli-reference | CLI & Environment Reference
   - snapshots-and-formats | Snapshots & Binary Formats
@@ -27,16 +27,25 @@ cowsh -s workspace -c "echo isolated > /workspace/note.txt && ls -l /workspace"
 
 Every subsequent `cowsh -s workspace` run starts cleanly with an empty `/workspace`.
 
-### Preserving disk writes with `--keep-disk`
+### Preserving, diffing & committing disk writes (`--keep-disk`, `cowsh diff`)
 
-Pass `--keep-disk` when you want to inspect or re-freeze changes from a single isolated run:
+Pass `--keep-disk` when you want to inspect, diff, or commit changes from a single isolated run back into a snapshot—all purely on macOS via `ext4_diff.rs` without mounting anything:
 
 ```bash
 cowsh -s workspace --keep-disk -c "echo artifact > /workspace/out.txt"
 # Prints preserved clone path on stderr, e.g. ~/.cowsh/tmp/run-12345.ext4
 
-cowsh freeze workspace-v2 --disk ~/.cowsh/tmp/run-12345.ext4
+# Inspect added, modified, and removed files against the base snapshot
+cowsh diff workspace ~/.cowsh/tmp/run-12345.ext4 --patch
+cowsh diff workspace ~/.cowsh/tmp/run-12345.ext4 --stat --json
+
+# Commit the updated ext4 clone atomically into a snapshot (or discard it)
+cowsh snapshot commit workspace-v2 ~/.cowsh/tmp/run-12345.ext4
+cowsh disk discard ~/.cowsh/tmp/run-12345.ext4
 ```
+
+> [!TIP]
+> `cowsh diff BASE CLONE --commit` and `cowsh diff BASE CLONE --discard` perform diffing followed directly by commit or clone cleanup (add `--keep-clone` to preserve the source clone under `$COWSH_HOME/tmp/`).
 
 ### Creating standalone images (`cowsh disk create`)
 

@@ -1,11 +1,11 @@
 ---
 title: cowsh
 subtitle: Snapshot-restored Copy-on-Write Linux microVMs for Apple Silicon — boot Linux once, execute commands in milliseconds
-applies_to: cowsh v0.2.0
+applies_to: cowsh v0.3.0
 platform: macOS 15.0+ · Apple Silicon
-crates: cowsh-hv, cowsh-fdt, cowsh-vmm, cowsh-cli, cowsh-init
-protocol: COWSHST6 · virtio-vsock · virtio-blk · CWPL v4
-keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, vsock, clonefile, ext4, worker pool]
+crates: cowsh-hv, cowsh-fdt, cowsh-vmm, cowsh-sdk, cowsh-cli, cowsh-init
+protocol: COWSHST7 · virtio-vsock · virtio-blk · virtio-net · CWPL v4
+keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, vsock, clonefile, ext4, worker pool, smp, virtio-net, sdk]
 ---
 
 `cowsh` runs isolated ARM64 Linux commands on macOS without keeping an always-on VM running in the background and without rebooting Linux for every invocation. You boot an upstream Linux kernel once (`cowsh freeze`), save its RAM, CPU, interrupt controller, and optional ext4 disk state, and wake fresh Copy-on-Write VMs per command over Apple's `Hypervisor.framework`.
@@ -19,7 +19,9 @@ keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, v
 Install the latest signed release and run your first Linux command:
 
 ```bash
-# Install the signed binary into /usr/local/bin and run host checks
+# Install via Homebrew (or curl installer below)
+brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh && brew install cowsh
+# Or zero-dependency script:
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 
 # First invocation downloads the verified Linux 6.12.11 bundle, freezes `default`, and runs uname
@@ -91,13 +93,12 @@ Traditional macOS tools force a choice between speed and isolation:
 | **Lima / Colima** | Persistent VM + SSH/socket | Shared kernel inside VM | qcow2/raw disks, virtiofs/9p, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Cold boot per microVM | Fresh kernel per run | OCI / disk attachments via host APIs | `Virtualization.framework` (Apple entitlements) |
 | **`libkrun`** | Cold boot inside host process | Fresh kernel per run | VirtIO block, filesystem, networking (`tsi`) | `Hypervisor.framework` |
-| **`cowsh` (`v0.2.0`)** | CoW snapshot thaw (**7.6 ms**; **1.4 ms** pooled) | Fresh disposable VM per command | `virtio-vsock` separated stdio/signals + APFS CoW `ext4` disks (no `virtio-net` yet) | Raw `Hypervisor.framework` (ad-hoc `codesign` only) |
+| **`cowsh` (`v0.3.0`)** | CoW snapshot thaw (**7.6 ms**; **1.4 ms** pooled) | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `diff`/commit + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` (ad-hoc `codesign` only) |
 
 ## Browse documentation
 
 {{category-portal}}
 
-## Milestone status (`v0.2.0`)
+## Milestone status (`v0.3.0`)
 
-* **Shipped (M1 + M2):** Hardware ARM64 vCPU/GICv3 VMM, transactional `COWSHST6` snapshots with SHA-256 + CRC-32 checks, `RNDADDENTROPY` CSPRNG reseeding + `CLOCK_REALTIME` sync on every thaw, `virtio-vsock` separated `stdout`/`stderr` + signals + `SIGWINCH`, pure-Rust sparse `ext4` creation + APFS `fclonefileat` CoW disks (`DataMount` & `ChrootRootfs`), and optional `CWPL` v4 pre-warmed pools.
-* **Planned (M3):** Freezing warm application runtimes mid-session (`--from-running`), `cowsh diff` / commit helpers for `--keep-disk` clones, multi-vCPU guests, and `virtio-net` networking.
+* **Shipped (M1 + M2 + M3):** `cowsh-sdk` embeddable crate, hardware ARM64 SMP vCPUs (`1..=8` with PSCI `CPU_ON`/`CPU_OFF`), transactional `COWSHST7` snapshots (`base.mem` + `base.state` + `base.ext4`) with `RNDADDENTROPY` CSPRNG reseeding + `CLOCK_REALTIME` sync, `virtio-vsock` separated `stdout`/`stderr` + signals + `SIGWINCH`, pure-Rust sparse `ext4` creation + `cowsh diff`/`snapshot commit`/`disk discard` + APFS `fclonefileat` CoW disks (`DataMount` & `ChrootRootfs`), `--from-running` / `--from-snapshot` warm runtime branching, opt-in `virtio-net` user-space NAT (`--net`, `-p HOST:GUEST`), optional `CWPL` v4 pre-warmed pools, `cowsh update`/`uninstall`, and `Formula/cowsh.rb`.

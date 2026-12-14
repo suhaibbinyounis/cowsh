@@ -249,6 +249,14 @@ impl VirtioVsock {
         self.exit_code
     }
 
+    pub fn clear_exit_code(&mut self) {
+        self.exit_code = None;
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.status & 0x04 != 0
+    }
+
     pub fn irq_pending(&self) -> bool {
         self.interrupt_status != 0
     }
@@ -301,7 +309,7 @@ impl VirtioVsock {
         }
     }
 
-    pub fn process(&mut self, mem: &mut GuestMemory) -> io::Result<()> {
+    pub fn process(&mut self, mem: &GuestMemory) -> io::Result<()> {
         self.work_pending = false;
         let mut need_irq = false;
 
@@ -727,6 +735,7 @@ mod tests {
             unix_sec: 123,
             unix_nsec: 456,
             mode: WakeMode::Exec,
+            net: false,
             rows: 24,
             cols: 80,
             command: "echo hi; echo err >&2".into(),
@@ -734,7 +743,7 @@ mod tests {
         };
         vsock.start_session(50_000, 1024);
         vsock.send_frame(VS_FRAME_WAKE, &wake.encode());
-        vsock.process(&mut mem).unwrap();
+        vsock.process(&mem).unwrap();
         assert!(vsock.irq_pending());
 
         // Guest reads OP_REQUEST from RX descriptor 0.
@@ -758,7 +767,7 @@ mod tests {
         };
         post_tx_pkt(&mut mem, tx_ring, 0, RAM_BASE + 0x4_0000, &resp.encode());
         vsock.write(0x050, 4, 1);
-        vsock.process(&mut mem).unwrap();
+        vsock.process(&mem).unwrap();
 
         // Host automatically queued VS_FRAME_WAKE in RX descriptor 1.
         let mut rx_wake_hdr = [0u8; VIRTIO_VSOCK_HDR_LEN];
@@ -799,7 +808,7 @@ mod tests {
         tx_pkt.extend_from_slice(&guest_stream);
         post_tx_pkt(&mut mem, tx_ring, 1, RAM_BASE + 0x4_1000, &tx_pkt);
         vsock.write(0x050, 4, 1);
-        vsock.process(&mut mem).unwrap();
+        vsock.process(&mem).unwrap();
 
         assert_eq!(&*out_buf.lock().unwrap(), b"hi\n");
         assert_eq!(&*err_buf.lock().unwrap(), b"err\n");
@@ -879,7 +888,7 @@ mod tests {
         mem.write_at_ipa(tx_ring + 0x1004, &0u16.to_le_bytes())
             .unwrap();
 
-        let err = vsock.process(&mut mem).unwrap_err();
+        let err = vsock.process(&mem).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         // Flooding unmatched connection requests must hit MAX_PENDING_CTRL without growing unbounded.

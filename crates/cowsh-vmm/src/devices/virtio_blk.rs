@@ -166,7 +166,7 @@ impl VirtioBlk {
         features
     }
 
-    pub fn process(&mut self, mem: &mut GuestMemory) -> io::Result<()> {
+    pub fn process(&mut self, mem: &GuestMemory) -> io::Result<()> {
         self.work_pending = false;
         if self.backing.is_none() || !self.queue.ready {
             return Ok(());
@@ -186,7 +186,7 @@ impl VirtioBlk {
 
     fn handle_chain(
         &mut self,
-        mem: &mut GuestMemory,
+        mem: &GuestMemory,
         chain: &crate::devices::virtio_queue::VirtqChain,
     ) -> io::Result<u32> {
         let total_w = chain.checked_total_writable()?;
@@ -522,7 +522,7 @@ mod tests {
         write_desc(&mut mem, q_base, 2, status_ipa, 1, VRING_DESC_F_WRITE, 0);
         post_avail(&mut mem, q_base, 0, 0);
         blk.write(0x050, 4, 0);
-        blk.process(&mut mem).unwrap();
+        blk.process(&mem).unwrap();
         let mut st = [0xffu8; 1];
         mem.read_at_ipa(status_ipa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_OK);
@@ -539,7 +539,7 @@ mod tests {
         write_desc(&mut mem, q_base, 4, status_ipa, 1, VRING_DESC_F_WRITE, 0);
         post_avail(&mut mem, q_base, 1, 3);
         blk.write(0x050, 4, 0);
-        blk.process(&mut mem).unwrap();
+        blk.process(&mem).unwrap();
         mem.read_at_ipa(status_ipa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_OK);
 
@@ -564,7 +564,7 @@ mod tests {
         write_desc(&mut mem, q_base, 7, status_ipa, 1, VRING_DESC_F_WRITE, 0);
         post_avail(&mut mem, q_base, 2, 5);
         blk.write(0x050, 4, 0);
-        blk.process(&mut mem).unwrap();
+        blk.process(&mem).unwrap();
         mem.read_at_ipa(status_ipa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_OK);
         let mut read_back = [0u8; 512];
@@ -588,7 +588,7 @@ mod tests {
         write_desc(&mut mem, q_base, 10, status_ipa, 1, VRING_DESC_F_WRITE, 0);
         post_avail(&mut mem, q_base, 3, 8);
         blk.write(0x050, 4, 0);
-        blk.process(&mut mem).unwrap();
+        blk.process(&mem).unwrap();
         mem.read_at_ipa(status_ipa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
 
@@ -601,7 +601,7 @@ mod tests {
             readable: vec![(hdr_ipa, 16)],
             writable: vec![(read_ipa, (MAX_BLK_IO_BYTES + 512) as u32), (status_ipa, 1)],
         };
-        assert_eq!(blk.handle_chain(&mut mem, &big_chain).unwrap(), 1);
+        assert_eq!(blk.handle_chain(&mem, &big_chain).unwrap(), 1);
         mem.read_at_ipa(status_ipa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
 

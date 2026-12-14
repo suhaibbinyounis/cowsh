@@ -30,8 +30,8 @@ jobs:
       - name: Unit tests (serialization, FDT, protocol, snapshot, CLI, pool)
         run: cargo test --workspace --lib --bins
 
-  build-m2-base:
-    name: Build M2 Guest Kernel & Initramfs
+  build-guest-base:
+    name: Build Guest Kernel & Initramfs
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +46,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/Image
-          key: ${{ runner.os }}-m2-kernel-6.12.11-${{ hashFiles('guest/kernel/cowsh_arm64_defconfig', 'guest/kernel/build-kernel.sh') }}
+          key: ${{ runner.os }}-kernel-6.12.11-${{ hashFiles('guest/kernel/cowsh_arm64_defconfig', 'guest/kernel/build-kernel.sh') }}
       - name: Install guest image build dependencies
         run: |
           sudo apt-get update
@@ -63,10 +63,10 @@ jobs:
           (cd guest/cowsh-init && cargo build --release --target aarch64-unknown-linux-musl)
           COWSH_BUSYBOX=/bin/busybox ./guest/rootfs/build-initramfs.sh
           (cd build && sha256sum Image initramfs.cpio.gz > SHA256SUMS)
-      - name: Upload branch M2 guest artifacts
+      - name: Upload branch guest artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cowsh-m2-base
+          name: cowsh-guest-base
           retention-days: 1
           path: |
             build/Image
@@ -76,30 +76,27 @@ jobs:
   guest-e2e:
     name: Hypervisor & Guest E2E (Apple Silicon)
     runs-on: macos-15
-    needs: [unit-and-lint, build-m2-base]
+    needs: [unit-and-lint, build-guest-base]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Download branch M2 kernel & initramfs
+      - name: Download branch guest kernel & initramfs
         uses: actions/download-artifact@v4
         with:
-          name: cowsh-m2-base
+          name: cowsh-guest-base
           path: build
-      - name: Verify M2 guest artifact checksums
+      - name: Verify guest artifact checksums
         run: (cd build && shasum -a 256 -c SHA256SUMS)
-      - name: Run mandatory M1 & M2 Hypervisor E2E suite when hardware HV is available
+      - name: Run mandatory Hypervisor E2E suite when hardware HV is available
         run: |
           HV_SUPPORT="$(sysctl -n kern.hv_support 2>/dev/null || echo 0)"
           echo "Host kern.hv_support=${HV_SUPPORT}"
           if [ "${HV_SUPPORT}" != "1" ]; then
-            echo "Hypervisor.framework is disabled on this virtualized CI runner (kern.hv_support=${HV_SUPPORT}); M2 guest E2E requires Apple Silicon hardware with HV access (run \`COWSH_REQUIRE_M2=1 make test-e2e\` locally)." | tee -a "${GITHUB_STEP_SUMMARY}"
+            echo "Hypervisor.framework is disabled on this virtualized CI runner (kern.hv_support=${HV_SUPPORT}); live Hypervisor E2E requires Apple Silicon hardware with HV access (run \`COWSH_REQUIRE_M2=1 make test-e2e\` locally)." | tee -a "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
           cargo test -p cowsh-vmm --test m1_vcpu_smoke -- --nocapture
-          COWSH_REQUIRE_E2E=1 COWSH_REQUIRE_M2=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
-          COWSH_REQUIRE_E2E=1 COWSH_REQUIRE_M2=1 cargo test -p cowsh-vmm --test m2_vsock_e2e -- --nocapture
-          COWSH_REQUIRE_E2E=1 COWSH_REQUIRE_M2=1 cargo test -p cowsh-vmm --test m2_blk_e2e -- --nocapture
-          COWSH_REQUIRE_E2E=1 COWSH_REQUIRE_M2=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
+          COWSH_REQUIRE_E2E=1 COWSH_REQUIRE_M2=1 make test-e2e
           COWSH_REQUIRE_M2=1 make test-release-pool
-          echo "Mandatory M1 & M2 guest E2E passed with live Hypervisor.framework execution." >> "${GITHUB_STEP_SUMMARY}"
+          echo "Mandatory M1/M2/M3 guest E2E passed with live Hypervisor.framework execution." >> "${GITHUB_STEP_SUMMARY}"

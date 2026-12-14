@@ -1,11 +1,11 @@
 ---
 title: Snapshots & Binary Formats
-subtitle: $COWSH_HOME layout, transactional atomic publishing, manifest.json compatibility rules, sparse base.mem, and COWSHST6 state encoding
-applies_to: cowsh v0.2.0
+subtitle: $COWSH_HOME layout, transactional atomic publishing, manifest.json compatibility rules, sparse base.mem, and COWSHST7 state encoding
+applies_to: cowsh v0.3.0
 platform: APFS / POSIX Filesystem
 crates: crates/cowsh-vmm/src/{snapshot.rs, memory.rs, sha256.rs}
-protocol: COWSHST6 · format_version=6 · device_layout_version=3
-keywords: [snapshot, COWSHST6, manifest.json, base.mem, base.state, base.ext4, mincore, renamex_np, flock, O_NOFOLLOW, crc32, sha256]
+protocol: COWSHST7 · format_version=7 · device_layout_version=4
+keywords: [snapshot, COWSHST7, manifest.json, base.mem, base.state, base.ext4, mincore, renamex_np, flock, O_NOFOLLOW, crc32, sha256, smp]
 related:
   - architecture | Architecture & VM Lifecycle
   - storage-and-rootfs | CoW Storage & Rootfs
@@ -24,7 +24,7 @@ Each saved snapshot lives in a self-contained directory under `$COWSH_HOME/snaps
 │   └── default/
 │       ├── manifest.json      # Compatibility schema + SHA-256 digests + disk metadata
 │       ├── base.mem           # Sparse 16 KiB-page RAM file (~28 MiB used of 128 MiB virtual)
-│       ├── base.state         # Binary COWSHST6 CPU, timer, GICv3, PL011, and VirtIO snapshot
+│       ├── base.state         # Binary COWSHST7 per-vCPU, GICv3, PL011, and VirtIO snapshot
 │       └── base.ext4          # Optional ext4 disk image cloned per run via APFS fclonefileat(2)
 ├── run/                       # Worker pool socket, PID, and lock files
 └── tmp/                       # Preserved `--keep-disk` clones (regular clones unlink on open)
@@ -41,22 +41,22 @@ Snapshot writes in `crates/cowsh-vmm/src/snapshot.rs` guarantee readers never se
 
 ## Compatibility manifest (`manifest.json`)
 
-Every snapshot stores explicit compatibility metadata (`format_version = 6`, `device_layout_version = 3`) alongside SHA-256 digests so VMM upgrades or mismatched GIC/kernel topologies fail cleanly with a clear upgrade prompt. Plain auto-bootstrapped `default` snapshots refresh automatically when outdated, while named or customized legacy `COWSHST1`–`COWSHST5` snapshots are rejected cleanly with instructions to run `cowsh freeze <name> --force`.
+Every snapshot stores explicit compatibility metadata (`format_version = 7`, `device_layout_version = 4`) alongside SHA-256 digests so VMM upgrades or mismatched GIC/kernel topologies fail cleanly with a clear upgrade prompt. Plain auto-bootstrapped `default` snapshots refresh automatically when outdated, while named or customized legacy `COWSHST1`–`COWSHST6` snapshots are rejected cleanly with instructions to run `cowsh freeze <name> --force`.
 
 <details>
 <summary>Expand full manifest.json schema example</summary>
 
 ```json
 {
-  "format_version": 6,
-  "vmm_version": "0.2.0",
+  "format_version": 7,
+  "vmm_version": "0.3.0",
   "architecture": "arm64",
   "host_os_minimum": "15.0",
   "memory_page_size": 16384,
   "ram_size": 134217728,
-  "vcpu_count": 1,
+  "vcpu_count": 4,
   "gic_version": 3,
-  "device_layout_version": 3,
+  "device_layout_version": 4,
   "gic": {
     "distributor_size": 65536,
     "redistributor_size": 131072,
@@ -81,17 +81,17 @@ Every snapshot stores explicit compatibility metadata (`format_version = 6`, `de
 
 </details>
 
-## Binary state wire format (`COWSHST6`)
+## Binary state wire format (`COWSHST7`)
 
 `base.state` uses little-endian binary framing (`MAX_STATE_BYTES = 16 MiB`) verified both by full-file **SHA-256** in `manifest.json` and a trailing slice-by-8 **CRC-32** checksum over the payload.
 
 | Sequence | Field | Encoding & validation |
 | :--- | :--- | :--- |
-| Header | `magic`, `version` | `b"COWSHST6"`, `u32` (`6`) |
-| Machine & Timer | `ram_size`, `host_freeze_tick`, `vtimer_offset`, `vtimer_masked`, `mailbox_ipa` | Page-aligned RAM; `mailbox_ipa` (`0` or 4 KiB-aligned inside RAM); `vcpu_count == 1` |
-| CPU Registers | `gp_regs`, `simd_regs`, `fpcr`, `fpsr` | `33 x u64` GP/PC/CPSR + `32 x u128` SIMD + `fpcr`/`fpsr` |
-| System & GIC | `sys_regs`, `icc_regs`, `gic_blob` | Mutable sysregs (`<= 4096`), EL1 ICC regs (`<= 256`), serialized GICD/GICR bytes |
-| Devices | `uart0`, `uart1`, `vsock`, `blk` | Fixed PL011 states + optional `VirtioVsockSnapshot` (3 queues) & `VirtioBlkSnapshot` |
+| Header | `magic`, `version` | `b"COWSHST7"`, `u32` (`7`) |
+| Machine & Count | `ram_size`, `host_freeze_tick`, `mailbox_ipa`, `vcpu_count` | Page-aligned RAM; `mailbox_ipa` (`0` or 4 KiB-aligned inside RAM); `1 <= vcpu_count <= 8` |
+| Shared GIC & UARTS | `gic_blob`, `uart0`, `uart1` | Serialized GICD/GICR distributor/redistributor state + fixed PL011 UART states |
+| Per-vCPU Entries | `vcpus[0..vcpu_count]` (`VcpuSnapshotEntry`) | Per-core `online`, `vtimer_offset`, `vtimer_masked`, `33 x u64` GP/PC/CPSR, `32 x u128` SIMD, `fpcr`/`fpsr`, mutable sysregs (`<= 4096`), EL1 ICC regs (`<= 256`) |
+| VirtIO Devices | `vsock`, `blk`, `net` | Optional `VirtioVsockSnapshot` (3 queues), `VirtioBlkSnapshot`, & `VirtioNetSnapshot` (RX/TX queues) |
 | Integrity | `crc32` | `u32` LE IEEE CRC-32 across all preceding bytes |
 
 > [!NOTE]

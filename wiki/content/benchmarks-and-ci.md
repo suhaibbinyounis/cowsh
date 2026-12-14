@@ -60,6 +60,6 @@ COWSH_TRACE_STARTUP=1 cowsh pool exec -c "true"
 
 | Suite | Environment | What passing proves |
 | :--- | :--- | :--- |
-| **Hosted CI (`.github/workflows/ci.yml`)** | GitHub `macos-15` + `ubuntu-24.04-arm` | Formatting, Clippy (`host` + `aarch64-unknown-linux-musl`), workspace unit tests, reproducible Linux `6.12.11` + `cowsh-init` builds, and SHA-256 checksums. |
-| **Live HV E2E (`COWSH_REQUIRE_M2=1 make test-e2e`)** | Apple Silicon Mac (`kern.hv_support=1`) | Live VM cold boot, `freeze`, M1 smoke/thaw, M2 `virtio-vsock` streams/signals/`SIGWINCH`, M2 `virtio-blk` APFS cloning + `--keep-disk` + `ChrootRootfs`, and `pool_e2e` crashes/concurrency. |
+| **Hosted CI (`.github/workflows/ci.yml`)** | GitHub `macos-15` + `ubuntu-24.04-arm` | Formatting, Clippy (`host` + `aarch64-unknown-linux-musl`), workspace unit tests, reproducible Linux `6.12.11` + `cowsh-init` builds (`cowsh-guest-base`), and SHA-256 checksums. |
+| **Live HV E2E (`COWSH_REQUIRE_M2=1 make test-e2e`)** | Apple Silicon Mac (`kern.hv_support=1`) | Live VM cold boot, `freeze`, M1 smoke/thaw, `m2_vsock_e2e` streams/signals/`SIGWINCH`, `m2_blk_e2e` APFS cloning + `ChrootRootfs`, `sdk_e2e`, `self_manage_e2e`, `m3_diff_commit_e2e`, `m3_warm_freeze_e2e`, `m3_smp_e2e`, `m3_net_e2e`, and `pool_e2e` crashes/concurrency. |
 | **Release pool smoke (`COWSH_REQUIRE_M2=1 make test-release-pool`)** | Apple Silicon Mac (`kern.hv_support=1`) | Signed `--release` binary passes `pool_e2e` normal and block paths. |

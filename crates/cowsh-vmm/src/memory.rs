@@ -164,9 +164,23 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Writes DMA payload or virtqueue ring bytes into guest RAM without requiring an exclusive
+    /// borrow over all of `GuestMemory`, enabling multi-vCPU hosts where `DeviceBus` serializes
+    /// ring ownership separately from guest vCPU threads.
+    pub fn write_dma_at_ipa(&self, ipa: u64, data: &[u8]) -> io::Result<()> {
+        let off = self.checked_offset(ipa, data.len())?;
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(off), data.len());
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     pub fn read_at_ipa(&self, ipa: u64, out: &mut [u8]) -> io::Result<()> {
         let off = self.checked_offset(ipa, out.len())?;
-        out.copy_from_slice(&self.as_slice()[off..off + out.len()]);
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.as_ptr().add(off), out.as_mut_ptr(), out.len());
+        }
         Ok(())
     }
 

@@ -34,7 +34,13 @@ test-e2e:
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_vsock_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_blk_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-sdk --test sdk_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test self_manage_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_diff_commit_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_warm_freeze_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_smp_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_net_e2e -- --nocapture
 
 test-release-pool: build
 	COWSH_REQUIRE_E2E=1 COWSH_TEST_BIN="$(BIN_RELEASE)" COWSH_TEST_SKIP_FAULT_INJECTION=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture

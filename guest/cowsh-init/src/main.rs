@@ -98,34 +98,56 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
             libc::sync();
         }
     }
+    let mut console = Some(console);
+    if let Some(listener) = vsock_listener {
+        loop {
+            reap_zombies();
+            control.write_all(FREEZE_MAGIC)?;
+            control.flush()?;
+
+            let conn = accept_vsock(listener.as_raw_fd())?;
+            *vsock_slot = Some(conn);
+            let conn_fd = vsock_slot.as_ref().unwrap().as_raw_fd();
+            let (kind, payload) = read_vsock_frame_blocking(conn_fd)?;
+            if kind != VS_FRAME_WAKE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected VS_FRAME_WAKE (1), got frame kind {kind}"),
+                ));
+            }
+            let wake = WakePacket::decode_slice(&payload)?;
+            reseed_kernel_rng(&urandom, &wake.entropy)?;
+            set_clock(wake.unix_sec, wake.unix_nsec)?;
+            configure_guest_networking(wake.net, disk_mode)?;
+            let warm_setup = is_warm_setup_mode(wake.mode);
+            if !warm_setup {
+                console.take();
+            }
+            let exit_code = run_payload_vsock(&wake, conn_fd, disk_mode)?;
+            if !warm_setup || exit_code != 0 {
+                teardown_block_disk(disk_mode);
+            }
+            write_vsock_frame_fd(conn_fd, VS_FRAME_EXIT, &exit_code.to_le_bytes())?;
+            unsafe {
+                let _ = libc::shutdown(conn_fd, libc::SHUT_WR);
+            }
+            drain_vsock_until_eof(conn_fd);
+            *vsock_slot = None;
+            if !warm_setup || exit_code != 0 {
+                drop(listener);
+                poweroff();
+            }
+            if disk_mode != DiskMode::None {
+                unsafe {
+                    libc::sync();
+                }
+            }
+        }
+    }
+
+    let console = console.expect("console open for PL011 fallback");
     control.write_all(FREEZE_MAGIC)?;
     control.flush()?;
-
-    if let Some(listener) = vsock_listener {
-        let conn = accept_vsock(listener.as_raw_fd())?;
-        drop(listener);
-        *vsock_slot = Some(conn);
-        let conn_fd = vsock_slot.as_ref().unwrap().as_raw_fd();
-        let (kind, payload) = read_vsock_frame_blocking(conn_fd)?;
-        if kind != VS_FRAME_WAKE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("expected VS_FRAME_WAKE (1), got frame kind {kind}"),
-            ));
-        }
-        let wake = WakePacket::decode_slice(&payload)?;
-        reseed_kernel_rng(&urandom, &wake.entropy)?;
-        set_clock(wake.unix_sec, wake.unix_nsec)?;
-        drop(console);
-        let exit_code = run_payload_vsock(&wake, conn_fd, disk_mode)?;
-        teardown_block_disk(disk_mode);
-        write_vsock_frame_fd(conn_fd, VS_FRAME_EXIT, &exit_code.to_le_bytes())?;
-        unsafe {
-            let _ = libc::shutdown(conn_fd, libc::SHUT_WR);
-        }
-        drain_vsock_until_eof(conn_fd);
-        poweroff();
-    }
 
     let mut doorbell = [0u8; 1];
     control.read_exact(&mut doorbell)?;
@@ -142,6 +164,7 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
     };
     reseed_kernel_rng(&urandom, &wake.entropy)?;
     set_clock(wake.unix_sec, wake.unix_nsec)?;
+    configure_guest_networking(wake.net, disk_mode)?;
     configure_console_tty_fd(console.as_raw_fd(), wake.mode, wake.rows, wake.cols)?;
 
     let exit_code = run_payload(&wake, &console, disk_mode)?;
@@ -483,8 +506,127 @@ fn set_clock(seconds: i64, nanoseconds: u32) -> io::Result<()> {
     Ok(())
 }
 
+const fn is_interactive_mode(mode: u8) -> bool {
+    matches!(mode, 0 | 2)
+}
+
+const fn is_warm_setup_mode(mode: u8) -> bool {
+    matches!(mode, 2 | 3)
+}
+
+fn reap_zombies() {
+    loop {
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if pid <= 0 {
+            break;
+        }
+    }
+}
+
+fn inet_sockaddr(octets: [u8; 4]) -> libc::sockaddr {
+    let sin = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(octets),
+        },
+        sin_zero: [0; 8],
+    };
+    unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sin) }
+}
+
+fn make_ifreq(ifname: &str) -> libc::ifreq {
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    let bytes = ifname.as_bytes();
+    let copy_len = bytes.len().min(libc::IFNAMSIZ.saturating_sub(1));
+    for (dst, &b) in ifr.ifr_name[..copy_len].iter_mut().zip(&bytes[..copy_len]) {
+        *dst = b as libc::c_char;
+    }
+    ifr
+}
+
+fn set_if_up(sock: RawFd, ifname: &str, up: bool) -> io::Result<()> {
+    let mut ifr = make_ifreq(ifname);
+    if unsafe { libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &raw mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = unsafe { ifr.ifr_ifru.ifru_flags };
+    let want = if up {
+        flags | ((libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short)
+    } else {
+        flags & !((libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short)
+    };
+    if want != flags {
+        ifr.ifr_ifru.ifru_flags = want;
+        if unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &raw mut ifr) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn set_if_ipv4(sock: RawFd, ifname: &str, ip: [u8; 4], mask: [u8; 4]) -> io::Result<()> {
+    let mut ifr_addr = make_ifreq(ifname);
+    ifr_addr.ifr_ifru.ifru_addr = inet_sockaddr(ip);
+    if unsafe { libc::ioctl(sock, libc::SIOCSIFADDR as _, &raw mut ifr_addr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut ifr_mask = make_ifreq(ifname);
+    ifr_mask.ifr_ifru.ifru_netmask = inet_sockaddr(mask);
+    if unsafe { libc::ioctl(sock, libc::SIOCSIFNETMASK as _, &raw mut ifr_mask) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn add_default_gateway(sock: RawFd, ifname: &str, gateway: [u8; 4]) -> io::Result<()> {
+    let dev_c = std::ffi::CString::new(ifname)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut route: libc::rtentry = unsafe { std::mem::zeroed() };
+    route.rt_dst = inet_sockaddr([0, 0, 0, 0]);
+    route.rt_genmask = inet_sockaddr([0, 0, 0, 0]);
+    route.rt_gateway = inet_sockaddr(gateway);
+    route.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+    route.rt_dev = dev_c.as_ptr().cast_mut();
+    if unsafe { libc::ioctl(sock, libc::SIOCADDRT as _, &raw mut route) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn configure_guest_networking(enable: bool, disk_mode: DiskMode) -> io::Result<()> {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = unsafe { OwnedFd::from_raw_fd(sock) };
+    if enable {
+        let _ = set_if_up(sock, "lo", true);
+        if Path::new("/sys/class/net/eth0").exists() {
+            set_if_up(sock, "eth0", true)?;
+            set_if_ipv4(sock, "eth0", [10, 0, 2, 15], [255, 255, 255, 0])?;
+            add_default_gateway(sock, "eth0", [10, 0, 2, 2])?;
+            let resolv_path = if disk_mode == DiskMode::ChrootRootfs {
+                Path::new("/mnt/etc/resolv.conf")
+            } else {
+                Path::new("/etc/resolv.conf")
+            };
+            if let Some(parent) = resolv_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(resolv_path, b"nameserver 10.0.2.3\n")?;
+        }
+    } else if Path::new("/sys/class/net/eth0").exists() {
+        let _ = set_if_up(sock, "eth0", false);
+    }
+    Ok(())
+}
+
 fn configure_console_tty_fd(fd: libc::c_int, mode: u8, rows: u16, cols: u16) -> io::Result<()> {
-    if mode == 0 {
+    if is_interactive_mode(mode) {
         let mut termios = unsafe { std::mem::zeroed::<libc::termios>() };
         if unsafe { libc::tcgetattr(fd, &mut termios) } == 0 {
             termios.c_iflag |= libc::ICRNL | libc::IXON;
@@ -508,7 +650,7 @@ fn configure_console_tty_fd(fd: libc::c_int, mode: u8, rows: u16, cols: u16) -> 
         }
     }
 
-    if rows > 0 && cols > 0 && (mode == 0 || rows != 24 || cols != 80) {
+    if rows > 0 && cols > 0 && (is_interactive_mode(mode) || rows != 24 || cols != 80) {
         let size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -586,7 +728,7 @@ fn run_payload(wake: &WakePacket, console: &fs::File, disk_mode: DiskMode) -> io
     let stderr = console.try_clone()?;
 
     let mut command = Command::new(shell_program_for(disk_mode));
-    if wake.mode == 0 {
+    if is_interactive_mode(wake.mode) {
         command.arg("-i");
     } else {
         command.arg("-c").arg(&wake.command);
@@ -597,7 +739,7 @@ fn run_payload(wake: &WakePacket, console: &fs::File, disk_mode: DiskMode) -> io
         .stderr(Stdio::from(stderr));
     apply_command_env(&mut command, wake, disk_mode);
 
-    let interactive = wake.mode == 0;
+    let interactive = is_interactive_mode(wake.mode);
     let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
     unsafe {
         command.pre_exec(move || prepare_child_session(interactive, chroot_rootfs));
@@ -783,7 +925,8 @@ fn open_pty_pair(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
 
 fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> io::Result<i32> {
     let sigchld = SigchldWatcher::install()?;
-    let interactive = wake.mode == 0;
+    let interactive = is_interactive_mode(wake.mode);
+    let warm_setup = is_warm_setup_mode(wake.mode);
     let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
 
     let mut command = Command::new(shell_program_for(disk_mode));
@@ -818,6 +961,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
             None,
             Some(master),
             Some(master_fd),
+            warm_setup,
         )
     } else {
         let (stdin_rd, stdin_wr) = make_pipe_cloexec(false, true)?;
@@ -841,6 +985,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
             Some(stderr_rd),
             None,
             None,
+            warm_setup,
         )
     }
 }
@@ -855,6 +1000,7 @@ fn pump_vsock_child(
     mut stderr_rd: Option<OwnedFd>,
     mut pty_master: Option<OwnedFd>,
     pty_winsize_fd: Option<RawFd>,
+    warm_setup: bool,
 ) -> io::Result<i32> {
     let child_pid = child.id() as libc::pid_t;
     let mut decoder = VsockStreamDecoder::new();
@@ -914,7 +1060,18 @@ fn pump_vsock_child(
             },
         ];
 
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        let poll_timeout_ms = if warm_setup && child_status.is_some() {
+            5
+        } else {
+            -1
+        };
+        let rc = unsafe {
+            libc::poll(
+                pfds.as_mut_ptr(),
+                pfds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -1034,6 +1191,9 @@ fn pump_vsock_child(
             && !forward_nonblock_stream(fd, conn_fd, VS_FRAME_STDERR, &mut io_buf)?
         {
             stderr_rd.take();
+        }
+        if warm_setup && child_status.is_some() {
+            break;
         }
     }
 

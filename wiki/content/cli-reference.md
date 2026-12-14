@@ -1,11 +1,11 @@
 ---
 title: CLI & Environment Reference
 subtitle: Every cowsh subcommand, command-line flag, allowed numeric range, environment variable, and exit status
-applies_to: cowsh v0.2.0
+applies_to: cowsh v0.3.0
 platform: macOS 15.0+ · Apple Silicon
-crates: crates/cowsh-cli/src/{args.rs, main.rs, pool.rs, self_manage.rs}
+crates: crates/cowsh-cli/src/{args.rs, main.rs, self_manage.rs} · crates/cowsh-sdk/src/
 protocol: POSIX Exit Codes · SIGINT/SIGTERM/SIGWINCH
-keywords: [cli, flags, subcommands, freeze, disk, snapshot, pool, bench, update, uninstall, environment, timeout, trace-startup, keep-disk]
+keywords: [cli, flags, subcommands, freeze, from-running, from-snapshot, diff, commit, discard, cpus, net, publish, disk, snapshot, pool, bench, update, uninstall, environment]
 related:
   - installation | Install, Update & Uninstall
   - storage-and-rootfs | CoW Storage & Rootfs
@@ -18,9 +18,11 @@ A single `cowsh` binary handles running commands, freezing snapshots, creating d
 
 ```text
 cowsh [OPTIONS] [-c COMMAND]
-cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [-f|--force]
+cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [--net] [-p HOST:GUEST] [-T SECS]
 cowsh disk create PATH --size MB
-cowsh snapshot list|inspect NAME|verify NAME|rm NAME
+cowsh disk discard PATH
+cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
+cowsh snapshot list|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
 cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
 cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
 cowsh doctor
@@ -41,6 +43,9 @@ Omitting `-c` starts an interactive Linux shell inside the guest; `-c COMMAND` e
 | `--disk PATH` | None | Attach an ext4/ext2 image during `--cold` (for CoW snapshots, use `freeze --disk` once). |
 | `--keep-disk` | `false` | Keep the APFS CoW disk clone under `$COWSH_HOME/tmp/run-*.ext4` and print its path on exit. |
 | `-m`, `--memory MB` | `128` | Guest RAM in MiB (`1..=16384`) for cold runs. |
+| `--cpus N` | `1` | Guest vCPU count (`1..=8`) for `--cold` or `freeze`. |
+| `--net` | `false` | Enable pure-Rust user-space NAT (`eth0` at `10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`). Bypasses pool. |
+| `-p`, `--publish HOST:GUEST` | None | Forward host `127.0.0.1:HOST` TCP port to guest `GUEST` (implies `--net`, repeatable). |
 | `-T`, `--timeout SECS` | None | Cancel guest execution if runtime exceeds `SECS` (`(0, 86400.0]`). |
 | `--trace-startup` | `false` | Print per-stage latency, VM exits, IPC ticks, and `rusage` counters to `stderr`. |
 
@@ -50,21 +55,28 @@ Omitting `-c` starts an interactive Linux shell inside the guest; `-c COMMAND` e
 
 ```bash
 cowsh freeze default --force
-cowsh freeze dev --disk-size 256
-cowsh freeze pybox --disk ./rootfs.ext4 -m 512
+cowsh freeze dev --disk-size 256 --cpus 4
+cowsh freeze pybox --disk ./rootfs.ext4 -m 512 --from-running -c "pip list > /dev/null"
+cowsh freeze pybox-branch --from-snapshot pybox -c "python3 -m http.server 8000 &"
 ```
 
 * **`-f`, `--force`**: Atomically swap an existing snapshot (`renamex_np(RENAME_SWAP)`) and signal active pools to reload.
 * **`--disk PATH` vs `--disk-size MB`**: Attach an existing ext4 image or generate a fresh sparse one (`1..=65536` MiB). These two flags cannot be used together.
+* **`--cpus N`**: Freeze `1..=8` vCPUs (`MPIDR_EL1` + GICv3 SMP redistributors + PSCI). Subsequent thaws restore the saved vCPU topology automatically.
+* **`--from-running` & `--from-snapshot BASE`**: Run interactive (omit `-c`) or scripted (`-c COMMAND`) setup—including starting resident background processes or installing files—then freeze live memory + disk on setup exit (`0`). Setup failures abort cleanly without publishing partial snapshots.
+* **`--net` / `-p HOST:GUEST`**: Enable networking during `--from-running` / `--from-snapshot` setup.
 * **`-k`, `--kernel PATH` / `--initrd PATH`**: Use a custom kernel or initramfs instead of `~/.cowsh/kernels/linux-arm64/`.
 
-### `cowsh snapshot` & `cowsh disk`
+### `cowsh snapshot`, `cowsh diff` & `cowsh disk`
 
 * `cowsh snapshot list` (`ls`): Show saved snapshots, sizes, and creation dates.
 * `cowsh snapshot inspect NAME`: Print parsed `manifest.json` metadata and hashes.
-* `cowsh snapshot verify NAME`: Acquire a shared lock, check for symlinks, and recompute full SHA-256 digests + `COWSHST6` CRC-32.
+* `cowsh snapshot verify NAME`: Acquire a shared lock, check for symlinks, and recompute full SHA-256 digests + `COWSHST7` CRC-32.
+* `cowsh snapshot commit NAME CLONE [--keep-clone]`: Commit changes from an `ext4` clone into `NAME` (atomically replacing via `--force` semantics while validating clone paths inside `$COWSH_HOME/tmp` unless overridden safely).
 * `cowsh snapshot rm NAME`: Atomically trash and remove a snapshot directory.
+* `cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]`: Compare a `--keep-disk` clone's ext4 tree against `BASE` (without mounting), optionally emitting unified text diffs, JSON output, committing into `BASE`, or deleting `CLONE`.
 * `cowsh disk create PATH --size MB`: Format a sparse ext4 file (`1..=65536` MiB) on macOS with zero external tools.
+* `cowsh disk discard PATH`: Safely remove a preserved clone inside `$COWSH_HOME/tmp/`.
 
 ## Worker pool & benchmarks
 
@@ -85,7 +97,7 @@ cowsh freeze pybox --disk ./rootfs.ext4 -m 512
 | :--- | :--- | :--- |
 | `COWSH_HOME` | `~/.cowsh` | Storage directory for `kernels/`, `snapshots/`, `run/`, and `tmp/`. |
 | `COWSH_KERNEL` / `COWSH_INITRD` | Cached base bundle | Override kernel `Image` or `initramfs.cpio.gz` paths during `freeze` / `--cold`. |
-| `COWSH_BASE_URL` / `COWSH_BASE_SHA256` | `base-0.2.0` release | Override download URL and expected tarball SHA-256 checksum. |
+| `COWSH_BASE_URL` / `COWSH_BASE_SHA256` | `base-0.3.0` release | Override download URL and expected tarball SHA-256 checksum. |
 | `COWSH_VERSION` / `COWSH_RELEASE_URL` | `latest` / GitHub Releases | Override target release tag or release mirror directory used by `cowsh update`. |
 | `COWSH_POOL_SIZE` | `4` (`1..=64`) | Default standby worker count when `--size` is omitted. |
 | `COWSH_NO_POOL=1` | Unset | Force daemonless direct CoW thaw even when a pool is running. |
