@@ -11,6 +11,10 @@ use cowsh_hv::{GP_REGS_ALL, Gic, GicParams, HvError, Reg, SimdFpReg, Vcpu, gic_i
 use serde::{Deserialize, Serialize};
 
 use crate::devices::pl011::Pl011State;
+use crate::devices::virtio_blk::VirtioBlkSnapshot;
+use crate::devices::virtio_queue::VirtqueueState;
+use crate::devices::virtio_vsock::VirtioVsockSnapshot;
+use crate::ext4::validate_disk_size;
 use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
 use crate::memory::GuestMemory;
 use crate::protocol::{MAILBOX_PAGE_SIZE, crc32};
@@ -27,13 +31,13 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
-pub const DEVICE_LAYOUT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
+pub const DEVICE_LAYOUT_VERSION: u32 = 3;
 pub const HOST_OS_MINIMUM: &str = "15.0";
 pub const GIC_VERSION: u32 = 3;
 pub const VCPU_COUNT: u32 = 1;
 
-const STATE_MAGIC: &[u8; 8] = b"COWSHST4";
+const STATE_MAGIC: &[u8; 8] = b"COWSHST6";
 const STATE_VERSION: u32 = SNAPSHOT_FORMAT_VERSION;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const MINCORE_TOUCHED_MASK: u8 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
@@ -82,6 +86,12 @@ pub struct SnapshotManifest {
     pub initramfs_sha256: Option<String>,
     pub kernel_file: Option<String>,
     pub initrd_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,6 +109,9 @@ pub struct FreezeMetadata<'a> {
     pub initramfs_sha256: Option<String>,
     pub kernel_file: Option<&'a Path>,
     pub initrd_file: Option<&'a Path>,
+    pub disk_file: Option<&'a str>,
+    pub disk_sha256: Option<String>,
+    pub disk_size: Option<u64>,
     pub if_exists: IfExists,
 }
 
@@ -209,6 +222,8 @@ pub struct SnapshotState {
     pub gic: Vec<u8>,
     pub uart0: Pl011State,
     pub uart1: Pl011State,
+    pub vsock: Option<VirtioVsockSnapshot>,
+    pub blk: Option<VirtioBlkSnapshot>,
 }
 
 impl SnapshotState {
@@ -223,6 +238,8 @@ impl SnapshotState {
         gic: Vec<u8>,
         uart0: Pl011State,
         uart1: Pl011State,
+        vsock: Option<VirtioVsockSnapshot>,
+        blk: Option<VirtioBlkSnapshot>,
     ) -> Self {
         Self {
             ram_size: ram_size as u64,
@@ -234,6 +251,8 @@ impl SnapshotState {
             gic,
             uart0,
             uart1,
+            vsock,
+            blk,
         }
     }
 
@@ -292,6 +311,18 @@ impl SnapshotState {
         out.extend_from_slice(&self.gic);
         encode_uart(&mut out, self.uart0);
         encode_uart(&mut out, self.uart1);
+        if let Some(ref vs) = self.vsock {
+            out.push(1);
+            encode_vsock(&mut out, vs);
+        } else {
+            out.push(0);
+        }
+        if let Some(ref blk) = self.blk {
+            out.push(1);
+            encode_blk(&mut out, blk);
+        } else {
+            out.push(0);
+        }
         let checksum = crc32(&out);
         put_u32(&mut out, checksum);
         if out.len() > MAX_STATE_BYTES {
@@ -311,7 +342,10 @@ impl SnapshotState {
         }
         let mut c = Cursor::new(&bytes[..checksum_at]);
         let magic = c.take(8)?;
-        if magic == b"COWSHST1" || magic == b"COWSHST2" || magic == b"COWSHST3" {
+        if matches!(
+            magic,
+            b"COWSHST1" | b"COWSHST2" | b"COWSHST3" | b"COWSHST4" | b"COWSHST5"
+        ) {
             return Err(invalid(
                 "outdated snapshot state format; rebuild it with `cowsh freeze <name> --force`",
             ));
@@ -391,6 +425,16 @@ impl SnapshotState {
         let gic = c.take(gic_len)?.to_vec();
         let uart0 = decode_uart(&mut c)?;
         let uart1 = decode_uart(&mut c)?;
+        let vsock = match c.u8()? {
+            0 => None,
+            1 => Some(decode_vsock(&mut c)?),
+            _ => return Err(invalid("invalid snapshot vsock presence byte")),
+        };
+        let blk = match c.u8()? {
+            0 => None,
+            1 => Some(decode_blk(&mut c)?),
+            _ => return Err(invalid("invalid snapshot blk presence byte")),
+        };
         if !c.is_empty() {
             return Err(invalid("unexpected trailing snapshot state bytes"));
         }
@@ -414,6 +458,8 @@ impl SnapshotState {
             gic,
             uart0,
             uart1,
+            vsock,
+            blk,
         })
     }
 }
@@ -495,6 +541,7 @@ pub struct OpenedSnapshot {
     pub manifest: SnapshotManifest,
     pub state: SnapshotState,
     pub memory_file: File,
+    pub disk_file: Option<File>,
     pub timings: SnapshotOpenTimings,
     _lock: Option<SnapshotLock>,
 }
@@ -507,18 +554,103 @@ impl Drop for StagingDirGuard {
     }
 }
 
+pub enum StagedFreeze<'a> {
+    KeptExisting(Box<SnapshotManifest>),
+    Active(SnapshotStaging<'a>),
+}
+
+/// Exclusive snapshot transaction holding `.freeze-<name>.lock` and a staging directory so
+/// disk images (`base.ext4`), `base.mem`, `base.state`, and `manifest.json` publish atomically.
+pub struct SnapshotStaging<'a> {
+    dir: &'a Path,
+    parent: &'a Path,
+    staging_dir: PathBuf,
+    if_exists: IfExists,
+    _guard: StagingDirGuard,
+    _lock: SnapshotLock,
+}
+
+impl<'a> SnapshotStaging<'a> {
+    pub fn begin(
+        dir: &'a Path,
+        expected_gic: &SnapshotGicCompat,
+        if_exists: IfExists,
+    ) -> io::Result<StagedFreeze<'a>> {
+        let lock = SnapshotLock::acquire_for_dir(dir)?;
+        let (parent, snap_name) = split_snapshot_dir(dir)?;
+        fs::create_dir_all(parent)?;
+        cleanup_stale_transaction_dirs(parent, snap_name)?;
+
+        if dir.exists() {
+            match if_exists {
+                IfExists::Error => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "snapshot {} already exists; remove it (`cowsh snapshot rm {snap_name}`) or pass `--force`",
+                            dir.display()
+                        ),
+                    ));
+                }
+                IfExists::KeepExisting => {
+                    let opened = open_snapshot_unlocked(dir, Some(expected_gic))?;
+                    return Ok(StagedFreeze::KeptExisting(Box::new(opened.manifest)));
+                }
+                IfExists::Replace => {}
+            }
+        }
+
+        let staging_dir = unique_sibling_dir(parent, snap_name, "staging");
+        fs::create_dir(&staging_dir)?;
+        Ok(StagedFreeze::Active(Self {
+            dir,
+            parent,
+            staging_dir: staging_dir.clone(),
+            if_exists,
+            _guard: StagingDirGuard(staging_dir),
+            _lock: lock,
+        }))
+    }
+
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    pub fn commit(
+        self,
+        memory: &GuestMemory,
+        state: &SnapshotState,
+        meta: &FreezeMetadata<'_>,
+    ) -> io::Result<SnapshotManifest> {
+        write_into_staging_and_publish(
+            &self.staging_dir,
+            self.dir,
+            self.parent,
+            self.if_exists,
+            memory,
+            state,
+            meta,
+        )
+    }
+}
+
 pub fn write_snapshot(
     dir: &Path,
     memory: &GuestMemory,
     state: &SnapshotState,
     meta: &FreezeMetadata<'_>,
 ) -> io::Result<SnapshotManifest> {
-    let _lock = SnapshotLock::acquire_for_dir(dir)?;
-    write_snapshot_locked(dir, memory, state, meta)
+    match SnapshotStaging::begin(dir, &meta.gic, meta.if_exists)? {
+        StagedFreeze::KeptExisting(manifest) => Ok(*manifest),
+        StagedFreeze::Active(staging) => staging.commit(memory, state, meta),
+    }
 }
 
-pub(crate) fn write_snapshot_locked(
+fn write_into_staging_and_publish(
+    staging_dir: &Path,
     dir: &Path,
+    parent: &Path,
+    if_exists: IfExists,
     memory: &GuestMemory,
     state: &SnapshotState,
     meta: &FreezeMetadata<'_>,
@@ -528,32 +660,6 @@ pub(crate) fn write_snapshot_locked(
             "snapshot state RAM size does not match guest memory",
         ));
     }
-    let (parent, snap_name) = split_snapshot_dir(dir)?;
-    fs::create_dir_all(parent)?;
-    cleanup_stale_transaction_dirs(parent, snap_name)?;
-
-    if dir.exists() {
-        match meta.if_exists {
-            IfExists::Error => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "snapshot {} already exists; remove it (`cowsh snapshot rm {snap_name}`) or pass `--force`",
-                        dir.display()
-                    ),
-                ));
-            }
-            IfExists::KeepExisting => {
-                let opened = open_snapshot_unlocked(dir, Some(&meta.gic))?;
-                return Ok(opened.manifest);
-            }
-            IfExists::Replace => {}
-        }
-    }
-
-    let staging_dir = unique_sibling_dir(parent, snap_name, "staging");
-    fs::create_dir(&staging_dir)?;
-    let _staging_guard = StagingDirGuard(staging_dir.clone());
 
     let memory_path = staging_dir.join("base.mem");
     let state_path = staging_dir.join("base.state");
@@ -601,6 +707,9 @@ pub(crate) fn write_snapshot_locked(
         initramfs_sha256: meta.initramfs_sha256.clone(),
         kernel_file: meta.kernel_file.map(|p| p.to_string_lossy().into_owned()),
         initrd_file: meta.initrd_file.map(|p| p.to_string_lossy().into_owned()),
+        disk_file: meta.disk_file.map(str::to_owned),
+        disk_sha256: meta.disk_sha256.clone(),
+        disk_size: meta.disk_size,
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
     let mut file = OpenOptions::new()
@@ -613,12 +722,12 @@ pub(crate) fn write_snapshot_locked(
     drop(file);
 
     // Self-validate via O_DIRECTORY + openat before making the directory visible.
-    let _ = open_snapshot_unlocked(&staging_dir, Some(&meta.gic))?;
-    sync_dir(&staging_dir)?;
+    let _ = open_snapshot_unlocked(staging_dir, Some(&meta.gic))?;
+    sync_dir(staging_dir)?;
 
-    atomic_publish_dir(&staging_dir, dir, meta.if_exists == IfExists::Replace)?;
+    atomic_publish_dir(staging_dir, dir, if_exists == IfExists::Replace)?;
     sync_dir(parent)?;
-    // If RENAME_SWAP ran, staging_dir now holds the superseded snapshot; _staging_guard cleans it up.
+    // If RENAME_SWAP ran, staging_dir now holds the superseded snapshot; StagingDirGuard cleans it up.
     Ok(manifest)
 }
 
@@ -805,11 +914,39 @@ pub(crate) fn open_snapshot_unlocked(
             manifest.ram_size
         )));
     }
+    let disk_file = match (&manifest.disk_file, manifest.disk_size) {
+        (Some(name), Some(expected_len)) => {
+            if state.blk.is_none() {
+                return Err(invalid(
+                    "snapshot manifest specifies base.ext4 but state has no virtio-blk state",
+                ));
+            }
+            let f = openat_regular_file(&dir_fd, name)?;
+            let meta = f.metadata()?;
+            if meta.len() != expected_len {
+                return Err(invalid(format!(
+                    "snapshot disk file has length {}, expected {expected_len}",
+                    meta.len()
+                )));
+            }
+            Some(f)
+        }
+        (None, None) => {
+            if state.blk.is_some() {
+                return Err(invalid(
+                    "snapshot state contains virtio-blk state without manifest disk entry",
+                ));
+            }
+            None
+        }
+        _ => return Err(invalid("inconsistent snapshot manifest disk metadata")),
+    };
     let state_ms = t_state.elapsed().as_secs_f64() * 1000.0;
     Ok(OpenedSnapshot {
         manifest,
         state,
         memory_file,
+        disk_file,
         timings: SnapshotOpenTimings {
             manifest_ms,
             state_ms,
@@ -818,7 +955,7 @@ pub(crate) fn open_snapshot_unlocked(
     })
 }
 
-/// Validates manifest metadata plus full SHA-256 digests of `base.state` and `base.mem`.
+/// Validates manifest metadata plus full SHA-256 digests of `base.state`, `base.mem`, and optional `base.ext4`.
 pub fn verify_snapshot(
     dir: &Path,
     expected_gic: Option<&SnapshotGicCompat>,
@@ -830,6 +967,17 @@ pub fn verify_snapshot(
             "snapshot memory SHA-256 mismatch (expected {}, got {actual_mem_sha})",
             opened.manifest.memory_sha256
         )));
+    }
+    if let (Some(disk_file), Some(expected_disk_sha)) = (
+        opened.disk_file.as_mut(),
+        opened.manifest.disk_sha256.as_deref(),
+    ) {
+        let actual_disk_sha = sha256_reader_hex(disk_file)?;
+        if !actual_disk_sha.eq_ignore_ascii_case(expected_disk_sha) {
+            return Err(invalid(format!(
+                "snapshot disk SHA-256 mismatch (expected {expected_disk_sha}, got {actual_disk_sha})"
+            )));
+        }
     }
     Ok(opened.manifest)
 }
@@ -967,6 +1115,18 @@ pub fn validate_manifest_compat(
             "snapshot manifest contains malformed initramfs SHA-256",
         ));
     }
+    match (
+        manifest.disk_file.as_deref(),
+        manifest.disk_sha256.as_deref(),
+        manifest.disk_size,
+    ) {
+        (None, None, None) => {}
+        (Some("base.ext4"), Some(sha), Some(size))
+            if is_sha256_hex(sha) && validate_disk_size(size).is_ok() => {}
+        _ => {
+            return Err(invalid("snapshot manifest contains invalid disk metadata"));
+        }
+    }
     if let Some(host_gic) = expected_gic
         && manifest.gic != *host_gic
     {
@@ -1044,6 +1204,102 @@ fn encode_uart(out: &mut Vec<u8>, s: Pl011State) {
     ] {
         put_u32(out, v);
     }
+}
+
+fn encode_virtqueue(out: &mut Vec<u8>, q: VirtqueueState) {
+    out.extend_from_slice(&q.num.to_le_bytes());
+    out.push(u8::from(q.ready));
+    put_u64(out, q.desc_addr);
+    put_u64(out, q.driver_addr);
+    put_u64(out, q.device_addr);
+    out.extend_from_slice(&q.last_avail_idx.to_le_bytes());
+    out.extend_from_slice(&q.used_idx.to_le_bytes());
+}
+
+fn decode_virtqueue(c: &mut Cursor<'_>) -> io::Result<VirtqueueState> {
+    let num = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+    let ready = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid("invalid snapshot virtqueue ready flag")),
+    };
+    let desc_addr = c.u64()?;
+    let driver_addr = c.u64()?;
+    let device_addr = c.u64()?;
+    let last_avail_idx = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+    let used_idx = u16::from_le_bytes(c.take(2)?.try_into().unwrap());
+    Ok(VirtqueueState {
+        num,
+        ready,
+        desc_addr,
+        driver_addr,
+        device_addr,
+        last_avail_idx,
+        used_idx,
+    })
+}
+
+fn encode_vsock(out: &mut Vec<u8>, vs: &VirtioVsockSnapshot) {
+    put_u32(out, vs.device_features_sel);
+    put_u64(out, vs.driver_features);
+    put_u32(out, vs.driver_features_sel);
+    put_u32(out, vs.queue_sel);
+    put_u32(out, vs.interrupt_status);
+    put_u32(out, vs.status);
+    for &q in &vs.queues {
+        encode_virtqueue(out, q);
+    }
+}
+
+fn encode_blk(out: &mut Vec<u8>, blk: &VirtioBlkSnapshot) {
+    put_u32(out, blk.device_features_sel);
+    put_u64(out, blk.driver_features);
+    put_u32(out, blk.driver_features_sel);
+    put_u32(out, blk.queue_sel);
+    put_u32(out, blk.interrupt_status);
+    put_u32(out, blk.status);
+    encode_virtqueue(out, blk.queue);
+}
+
+fn decode_vsock(c: &mut Cursor<'_>) -> io::Result<VirtioVsockSnapshot> {
+    let device_features_sel = c.u32()?;
+    let driver_features = c.u64()?;
+    let driver_features_sel = c.u32()?;
+    let queue_sel = c.u32()?;
+    let interrupt_status = c.u32()?;
+    let status = c.u32()?;
+    let mut queues = [VirtqueueState::default(); 3];
+    for q in &mut queues {
+        *q = decode_virtqueue(c)?;
+    }
+    Ok(VirtioVsockSnapshot {
+        device_features_sel,
+        driver_features,
+        driver_features_sel,
+        queue_sel,
+        interrupt_status,
+        status,
+        queues,
+    })
+}
+
+fn decode_blk(c: &mut Cursor<'_>) -> io::Result<VirtioBlkSnapshot> {
+    let device_features_sel = c.u32()?;
+    let driver_features = c.u64()?;
+    let driver_features_sel = c.u32()?;
+    let queue_sel = c.u32()?;
+    let interrupt_status = c.u32()?;
+    let status = c.u32()?;
+    let queue = decode_virtqueue(c)?;
+    Ok(VirtioBlkSnapshot {
+        device_features_sel,
+        driver_features,
+        driver_features_sel,
+        queue_sel,
+        interrupt_status,
+        status,
+        queue,
+    })
 }
 
 fn decode_uart(c: &mut Cursor<'_>) -> io::Result<Pl011State> {
@@ -1141,6 +1397,24 @@ mod tests {
             vec![0xAA, 0xBB],
             uart,
             uart,
+            Some(VirtioVsockSnapshot {
+                device_features_sel: 1,
+                driver_features: 1u64 << 32,
+                driver_features_sel: 1,
+                queue_sel: 0,
+                interrupt_status: 0,
+                status: 0xf,
+                queues: [VirtqueueState {
+                    num: 128,
+                    ready: true,
+                    desc_addr: RAM_BASE + 0x1000,
+                    driver_addr: RAM_BASE + 0x2000,
+                    device_addr: RAM_BASE + 0x3000,
+                    last_avail_idx: 3,
+                    used_idx: 1,
+                }; 3],
+            }),
+            None,
         )
     }
 
@@ -1184,8 +1458,12 @@ mod tests {
             initramfs_sha256: Some(sha256_hex(b"fake-initrd")),
             kernel_file: None,
             initrd_file: None,
+            disk_file: None,
+            disk_sha256: None,
+            disk_size: None,
             if_exists: IfExists::Error,
         };
+        let replace_meta_template = meta.clone();
 
         let manifest = write_snapshot(&snap_dir, &mem, &state, &meta).unwrap();
         assert!(!stale_staging.exists(), "stale staging directory survived");
@@ -1218,7 +1496,7 @@ mod tests {
         // Replace overwrites atomically with fresh valid data.
         let replace_meta = FreezeMetadata {
             if_exists: IfExists::Replace,
-            ..meta
+            ..replace_meta_template
         };
         write_snapshot(&snap_dir, &mem, &state, &replace_meta).unwrap();
         verify_snapshot(&snap_dir, Some(&gic)).unwrap();
@@ -1262,6 +1540,9 @@ mod tests {
             initramfs_sha256: None,
             kernel_file: None,
             initrd_file: None,
+            disk_file: None,
+            disk_sha256: None,
+            disk_size: None,
             if_exists: IfExists::Error,
         };
         write_snapshot(&snap_dir, &mem, &state, &meta).unwrap();
@@ -1284,6 +1565,40 @@ mod tests {
         fs::rename(snap_dir.join("manifest.json"), &real_manifest).unwrap();
         std::os::unix::fs::symlink(&real_manifest, snap_dir.join("manifest.json")).unwrap();
         assert!(open_snapshot_for_thaw(&snap_dir, Some(&gic)).is_err());
+
+        // Restore manifest.json and write a snapshot with base.ext4, then symlink base.ext4 -> must fail.
+        fs::remove_file(snap_dir.join("manifest.json")).unwrap();
+        fs::rename(&real_manifest, snap_dir.join("manifest.json")).unwrap();
+        let disk_snap_dir = root.join("demo-blk");
+        let blk_size = 1024 * 1024u64;
+        let staging = match SnapshotStaging::begin(&disk_snap_dir, &gic, IfExists::Error).unwrap() {
+            StagedFreeze::Active(s) => s,
+            StagedFreeze::KeptExisting(_) => unreachable!(),
+        };
+        let staged_blk = staging.staging_dir().join("base.ext4");
+        crate::ext4::create_ext4_image(&staged_blk, blk_size).unwrap();
+        let disk_sha = sha256_reader_hex(&mut File::open(&staged_blk).unwrap()).unwrap();
+        let meta_with_disk = FreezeMetadata {
+            gic,
+            kernel_sha256: None,
+            initramfs_sha256: None,
+            kernel_file: None,
+            initrd_file: None,
+            disk_file: Some("base.ext4"),
+            disk_sha256: Some(disk_sha),
+            disk_size: Some(blk_size),
+            if_exists: IfExists::Error,
+        };
+        let mut state_with_blk = state;
+        state_with_blk.blk = Some(crate::devices::virtio_blk::VirtioBlk::new().snapshot());
+        staging
+            .commit(&mem, &state_with_blk, &meta_with_disk)
+            .unwrap();
+        let real_blk = root.join("real.ext4");
+        fs::rename(disk_snap_dir.join("base.ext4"), &real_blk).unwrap();
+        std::os::unix::fs::symlink(&real_blk, disk_snap_dir.join("base.ext4")).unwrap();
+        assert!(open_snapshot_for_thaw(&disk_snap_dir, Some(&gic)).is_err());
+        assert!(verify_snapshot(&disk_snap_dir, Some(&gic)).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1315,6 +1630,9 @@ mod tests {
             initramfs_sha256: None,
             kernel_file: None,
             initrd_file: None,
+            disk_file: None,
+            disk_sha256: None,
+            disk_size: None,
             if_exists: IfExists::Replace,
         };
         write_snapshot(&snap_dir, &mem_a, &state, &meta_replace).unwrap();

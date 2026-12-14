@@ -7,6 +7,13 @@ const GIC_SPI: u32 = 0;
 const GIC_PPI: u32 = 1;
 const IRQ_TYPE_LEVEL_HIGH: u32 = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioMmioSlot {
+    pub base: u64,
+    pub size: u64,
+    pub spi: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct MachineFdtConfig<'a> {
     pub ram_base: u64,
@@ -19,6 +26,7 @@ pub struct MachineFdtConfig<'a> {
     pub uart0_spi: u32,
     pub uart1_base: u64,
     pub uart1_spi: u32,
+    pub virtio_mmio: &'a [VirtioMmioSlot],
     pub initrd_start: Option<u64>,
     pub initrd_end: Option<u64>,
     pub bootargs: &'a str,
@@ -120,8 +128,21 @@ pub fn build_machine_fdt(cfg: &MachineFdtConfig<'_>) -> Vec<u8> {
     // PL011 UART 1 (guest-host control channel)
     add_pl011_node(&mut fdt, cfg.uart1_base, cfg.uart1_spi);
 
+    for &slot in cfg.virtio_mmio {
+        add_virtio_mmio_node(&mut fdt, slot);
+    }
+
     fdt.end_node(); // /
     fdt.finish()
+}
+
+fn add_virtio_mmio_node(fdt: &mut FdtBuilder, slot: VirtioMmioSlot) {
+    fdt.begin_node(&format!("virtio_mmio@{:x}", slot.base));
+    fdt.prop_str("compatible", "virtio,mmio");
+    fdt.prop_u64_array("reg", &[slot.base, slot.size]);
+    fdt.prop_u32_array("interrupts", &[GIC_SPI, slot.spi, IRQ_TYPE_LEVEL_HIGH]);
+    fdt.prop_empty("dma-coherent");
+    fdt.end_node();
 }
 
 fn add_pl011_node(fdt: &mut FdtBuilder, base: u64, spi: u32) {
@@ -151,6 +172,11 @@ mod tests {
             uart0_spi: 1,
             uart1_base: 0x0901_0000,
             uart1_spi: 2,
+            virtio_mmio: &[VirtioMmioSlot {
+                base: 0x0A00_0000,
+                size: 0x1000,
+                spi: 16,
+            }],
             initrd_start: Some(0x4600_0000),
             initrd_end: Some(0x4610_0000),
             bootargs: "console=ttyAMA0 rdinit=/init",
@@ -158,5 +184,6 @@ mod tests {
         assert!(dtb.len() > 256);
         assert!(dtb.windows(9).any(|w| w == b"arm,pl011"));
         assert!(dtb.windows(10).any(|w| w == b"arm,gic-v3"));
+        assert!(dtb.windows(11).any(|w| w == b"virtio,mmio"));
     }
 }

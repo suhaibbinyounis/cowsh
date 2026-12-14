@@ -1,5 +1,7 @@
 pub mod devices;
+pub mod disk;
 pub mod exit;
+pub mod ext4;
 pub mod layout;
 pub mod loader;
 pub mod memory;
@@ -8,6 +10,7 @@ pub mod sha256;
 pub mod snapshot;
 
 use std::fmt::Write as _;
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -19,22 +22,28 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cowsh_fdt::machine::{MachineFdtConfig, build_machine_fdt};
+use cowsh_fdt::machine::{MachineFdtConfig, VirtioMmioSlot, build_machine_fdt};
 use cowsh_hv::{Gic, MemoryFlags, Reg, Vcpu, VcpuExit, Vm, VmConfig, gic_icc_reg, sys_reg};
 
 use crate::devices::DeviceBus;
+use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
 use crate::exit::{RunExit, handle_exit};
-use crate::layout::{GICD_BASE, GICR_BASE, RAM_BASE};
+use crate::ext4::{create_ext4_image, validate_disk_size};
+use crate::layout::{
+    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE,
+    VIRTIO_BLK_SPI, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
+};
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
 use crate::protocol::{
     ExitPacket, MAILBOX_DOORBELL, MAILBOX_MAX_WAKE_BYTES, MAILBOX_PAGE_SIZE, MAILBOX_WAKE_OFFSET,
-    WakeMode, WakePacket,
+    VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDIN, VS_FRAME_STDIN_EOF, VS_FRAME_WAKE, WakeMode,
+    WakePacket,
 };
-use crate::sha256::sha256_hex;
+use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::snapshot::{
-    FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotLock, SnapshotManifest, SnapshotState,
-    VcpuSnapshot, open_snapshot_for_thaw, open_snapshot_unlocked, write_snapshot_locked,
+    FreezeMetadata, IfExists, SnapshotGicCompat, SnapshotManifest, SnapshotStaging, SnapshotState,
+    StagedFreeze, VcpuSnapshot, open_snapshot_for_thaw,
 };
 
 const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
@@ -76,9 +85,15 @@ pub fn ticks_to_ms(ticks: u64) -> f64 {
 
 pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
+    pub stderr: Box<dyn Write + Send>,
     pub enable_stdin: bool,
     pub stdin_fd: Option<RawFd>,
     pub cancel_fds: Vec<RawFd>,
+    pub signal_fd: Option<RawFd>,
+    pub resize_fd: Option<RawFd>,
+    pub cold_disk: Option<PathBuf>,
+    pub disk_tmp_dir: Option<PathBuf>,
+    pub keep_disk: bool,
     pub timeout: Option<Duration>,
     pub trace_startup: Option<Instant>,
 }
@@ -87,13 +102,26 @@ impl Default for RunIo {
     fn default() -> Self {
         Self {
             stdout: Box::new(io::stdout()),
+            stderr: Box::new(io::stderr()),
             enable_stdin: true,
             stdin_fd: None,
             cancel_fds: Vec::new(),
+            signal_fd: None,
+            resize_fd: None,
+            cold_disk: None,
+            disk_tmp_dir: None,
+            keep_disk: false,
             timeout: None,
             trace_startup: None,
         }
     }
+}
+
+enum GuestEvent {
+    Stdin(Vec<u8>),
+    StdinEof,
+    Signal(i32),
+    Resize { rows: u16, cols: u16 },
 }
 
 #[derive(Default)]
@@ -216,15 +244,26 @@ impl Machine {
     fn new(
         memory: GuestMemory,
         params: cowsh_hv::GicParams,
-        stdout: Box<dyn Write + Send>,
+        uart_stdout: Box<dyn Write + Send>,
+        vsock_stdout: Box<dyn Write + Send>,
+        vsock_stderr: Box<dyn Write + Send>,
     ) -> io::Result<Self> {
-        Self::new_traced(memory, params, stdout, None)
+        Self::new_traced(
+            memory,
+            params,
+            uart_stdout,
+            vsock_stdout,
+            vsock_stderr,
+            None,
+        )
     }
 
     fn new_traced(
         memory: GuestMemory,
         params: cowsh_hv::GicParams,
-        stdout: Box<dyn Write + Send>,
+        uart_stdout: Box<dyn Write + Send>,
+        vsock_stdout: Box<dyn Write + Send>,
+        vsock_stderr: Box<dyn Write + Send>,
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<Self> {
         let t_vm = trace.as_ref().map(|_| Instant::now());
@@ -263,7 +302,7 @@ impl Machine {
         }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= crate::layout::UART1_INTID
+            || spi_end <= VIRTIO_BLK_INTID
             || params.vtimer_intid == 0
         {
             return Err(io::Error::new(
@@ -274,7 +313,7 @@ impl Machine {
         Ok(Self {
             vcpu,
             gic,
-            devices: DeviceBus::new(stdout),
+            devices: DeviceBus::new(uart_stdout, vsock_stdout, vsock_stderr),
             mailbox_ipa: None,
             _vm: vm,
             memory,
@@ -367,14 +406,62 @@ impl Machine {
         self.vcpu
             .set_vtimer_mask(state.vtimer_masked)
             .map_err(io::Error::other)?;
-        self.devices.restore_uart_state(state.uart0, state.uart1);
+        self.devices.restore_state(
+            state.uart0,
+            state.uart1,
+            state.vsock.as_ref(),
+            state.blk.as_ref(),
+        );
         self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
     }
 
+    fn drain_guest_events(&mut self, rx: Option<&Receiver<GuestEvent>>, vsock_active: bool) {
+        let Some(receiver) = rx else {
+            return;
+        };
+        if vsock_active {
+            while self.devices.vsock.outbound_len() < 256 * 1024
+                && let Ok(ev) = receiver.try_recv()
+            {
+                match ev {
+                    GuestEvent::Stdin(bytes) => {
+                        self.devices.vsock.send_frame(VS_FRAME_STDIN, &bytes);
+                    }
+                    GuestEvent::StdinEof => {
+                        self.devices.vsock.send_frame(VS_FRAME_STDIN_EOF, &[]);
+                    }
+                    GuestEvent::Signal(sig) => {
+                        self.devices
+                            .vsock
+                            .send_frame(VS_FRAME_SIGNAL, &sig.to_le_bytes());
+                    }
+                    GuestEvent::Resize { rows, cols } => {
+                        let mut buf = [0u8; 4];
+                        buf[0..2].copy_from_slice(&rows.to_le_bytes());
+                        buf[2..4].copy_from_slice(&cols.to_le_bytes());
+                        self.devices.vsock.send_frame(VS_FRAME_RESIZE, &buf);
+                    }
+                }
+            }
+        } else {
+            while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
+                && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
+                && let Ok(ev) = receiver.try_recv()
+            {
+                match ev {
+                    GuestEvent::Stdin(bytes) => self.devices.uart0.push_rx(&bytes),
+                    GuestEvent::StdinEof => self.devices.uart0.push_rx(&[0x04, 0x04]),
+                    GuestEvent::Signal(_) | GuestEvent::Resize { .. } => {}
+                }
+            }
+        }
+    }
+
     fn run(
         &mut self,
-        input: Option<&Receiver<Vec<u8>>>,
+        input: Option<&Receiver<GuestEvent>>,
+        vsock_active: bool,
         deadline: Option<Instant>,
         canceled: Option<&AtomicBool>,
         mut trace: Option<&mut StartupTrace>,
@@ -386,6 +473,7 @@ impl Machine {
                 && Instant::now() >= dl
             {
                 self.devices.uart0.flush_tx();
+                self.devices.vsock.flush_outputs();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "guest execution exceeded configured timeout",
@@ -393,19 +481,14 @@ impl Machine {
             }
             if canceled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.devices.uart0.flush_tx();
+                self.devices.vsock.flush_outputs();
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "guest execution canceled after its client or coordinator disconnected",
                 ));
             }
-            if let Some(receiver) = input {
-                while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
-                    && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
-                    && let Ok(bytes) = receiver.try_recv()
-                {
-                    self.devices.uart0.push_rx(&bytes);
-                }
-            }
+            self.drain_guest_events(input, vsock_active);
+            self.devices.process_virtio(&mut self.memory)?;
             self.devices
                 .sync_irqs(&self.gic)
                 .map_err(io::Error::other)?;
@@ -425,16 +508,17 @@ impl Machine {
                     VcpuExit::Unknown(_) => {}
                 }
             }
-            let mailbox = self.mailbox_ipa.map(|ipa| (&self.memory, ipa));
             if let Some(outcome) = handle_exit(
                 exit,
                 &self.vcpu,
                 &self.gic,
                 &mut self.devices,
-                mailbox,
+                &mut self.memory,
+                self.mailbox_ipa,
                 &mut vtimer_pending_eoi,
             )? {
                 self.devices.uart0.flush_tx();
+                self.devices.vsock.flush_outputs();
                 if let Some(ref mut tr) = trace
                     && let Some(t) = t_run
                 {
@@ -444,20 +528,14 @@ impl Machine {
             }
             if let Some(ref mut tr) = trace
                 && tr.time_to_exit_pkt_ms.is_none()
-                && self.devices.uart1.exit_signaled()
+                && (self.devices.uart1.exit_signaled() || self.devices.vsock.exit_code().is_some())
                 && let Some(t) = t_run
             {
                 tr.time_to_exit_pkt_ms = Some(elapsed_ms(t));
             }
-            if exit == VcpuExit::Canceled
-                && let Some(receiver) = input
-            {
-                while self.devices.uart0.rx_len() < MAX_UART_RX_QUEUE_BYTES
-                    && (self.devices.uart0.rx_len() == 0 || self.devices.uart0.rx_irq_enabled())
-                    && let Ok(bytes) = receiver.try_recv()
-                {
-                    self.devices.uart0.push_rx(&bytes);
-                }
+            if exit == VcpuExit::Canceled {
+                self.drain_guest_events(input, vsock_active);
+                self.devices.process_virtio(&mut self.memory)?;
             }
             self.devices
                 .sync_irqs(&self.gic)
@@ -466,10 +544,19 @@ impl Machine {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub enum FreezeDisk {
+    #[default]
+    None,
+    File(PathBuf),
+    CreateMb(u64),
+}
+
 pub struct FreezeOptions {
     pub stdout: Box<dyn Write + Send>,
     pub kernel_file: Option<PathBuf>,
     pub initrd_file: Option<PathBuf>,
+    pub disk: FreezeDisk,
     pub if_exists: IfExists,
 }
 
@@ -479,6 +566,7 @@ impl Default for FreezeOptions {
             stdout: Box::new(io::stdout()),
             kernel_file: None,
             initrd_file: None,
+            disk: FreezeDisk::None,
             if_exists: IfExists::Error,
         }
     }
@@ -529,34 +617,46 @@ pub fn boot_and_freeze_with_options(
     ram_size: usize,
     options: FreezeOptions,
 ) -> io::Result<SnapshotManifest> {
-    let _lock = SnapshotLock::acquire_for_dir(snapshot_dir)?;
     let params = Gic::parameters().map_err(io::Error::other)?;
     let gic_compat = SnapshotGicCompat::from(&params);
+    let staging = match SnapshotStaging::begin(snapshot_dir, &gic_compat, options.if_exists)? {
+        StagedFreeze::KeptExisting(manifest) => return Ok(*manifest),
+        StagedFreeze::Active(staging) => staging,
+    };
 
-    if snapshot_dir.exists() {
-        match options.if_exists {
-            IfExists::Error => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "snapshot {} already exists; remove it (`cowsh snapshot rm ...`) or pass `--force`",
-                        snapshot_dir.display()
-                    ),
-                ));
-            }
-            IfExists::KeepExisting => {
-                let opened = open_snapshot_unlocked(snapshot_dir, Some(&gic_compat))?;
-                return Ok(opened.manifest);
-            }
-            IfExists::Replace => {}
+    let staged_disk_path = staging.staging_dir().join("base.ext4");
+    let staged_disk = match &options.disk {
+        FreezeDisk::None => None,
+        FreezeDisk::File(src) => {
+            let len = clone_or_copy_to_staging(src, &staged_disk_path)?;
+            Some((staged_disk_path.clone(), len))
         }
-    }
+        FreezeDisk::CreateMb(mb) => {
+            let len = mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "--disk-size overflow")
+            })?;
+            create_ext4_image(&staged_disk_path, len)?;
+            Some((staged_disk_path.clone(), len))
+        }
+    };
 
     let kernel_sha256 = Some(sha256_hex(kernel_image));
     let initramfs_sha256 = initrd.map(sha256_hex);
 
-    let (mut machine, loaded) =
-        boot_machine_with_params(kernel_image, initrd, ram_size, params, options.stdout)?;
+    let (mut machine, loaded) = boot_machine_with_params(
+        kernel_image,
+        initrd,
+        ram_size,
+        params,
+        staged_disk.is_some(),
+        options.stdout,
+        Box::new(io::sink()),
+        Box::new(io::sink()),
+    )?;
+    if let Some((ref disk_path, disk_len)) = staged_disk {
+        let disk_file = OpenOptions::new().read(true).write(true).open(disk_path)?;
+        machine.devices.blk.attach_disk(disk_file, disk_len, false);
+    }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -566,13 +666,25 @@ pub fn boot_and_freeze_with_options(
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
-    match machine.run(None, None, None, None)? {
+    match machine.run(None, false, None, None, None)? {
         RunExit::Freeze => {
             machine.devices.uart0.set_muted(false);
+            machine.devices.blk.flush_backing()?;
             let vcpu =
                 VcpuSnapshot::capture(&machine.vcpu, &machine.gic).map_err(io::Error::other)?;
             let mailbox_ipa =
                 validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
+            let vsock = machine
+                .devices
+                .uart1
+                .vsock_ready()
+                .then(|| machine.devices.vsock.snapshot());
+            let blk = machine
+                .devices
+                .blk
+                .is_attached()
+                .then(|| machine.devices.blk.snapshot());
+            machine.devices.blk.detach_and_flush()?;
             let state = SnapshotState::capture(
                 machine.memory.size(),
                 host_ticks(),
@@ -583,16 +695,31 @@ pub fn boot_and_freeze_with_options(
                 machine.gic.save_state().map_err(io::Error::other)?,
                 machine.devices.uart0.snapshot(),
                 machine.devices.uart1.uart.snapshot(),
+                vsock,
+                blk,
             );
+            let (disk_file, disk_sha256, disk_size) =
+                if let Some((ref disk_path, disk_len)) = staged_disk {
+                    (
+                        Some("base.ext4"),
+                        Some(sha256_file_hex(disk_path)?),
+                        Some(disk_len),
+                    )
+                } else {
+                    (None, None, None)
+                };
             let meta = FreezeMetadata {
                 gic: gic_compat,
                 kernel_sha256,
                 initramfs_sha256,
                 kernel_file: options.kernel_file.as_deref(),
                 initrd_file: options.initrd_file.as_deref(),
+                disk_file,
+                disk_sha256,
+                disk_size,
                 if_exists: options.if_exists,
             };
-            write_snapshot_locked(snapshot_dir, &machine.memory, &state, &meta)
+            staging.commit(&machine.memory, &state, &meta)
         }
         RunExit::Shutdown(code) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -623,7 +750,26 @@ pub fn cold_boot_and_run_with_io(
     io_cfg: RunIo,
 ) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
-    let (mut machine, loaded) = boot_machine(kernel_image, initrd, ram_size, io_cfg.stdout)?;
+    let cold_disk = if let Some(ref disk_path) = io_cfg.cold_disk {
+        let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
+        let len = file.metadata()?.len();
+        validate_disk_size(len)?;
+        Some((file, len))
+    } else {
+        None
+    };
+    let (mut machine, loaded) = boot_machine(
+        kernel_image,
+        initrd,
+        ram_size,
+        cold_disk.is_some(),
+        io_cfg.stdout,
+        Box::new(io::sink()),
+        io_cfg.stderr,
+    )?;
+    if let Some((disk_file, disk_len)) = cold_disk {
+        machine.devices.blk.attach_disk(disk_file, disk_len, false);
+    }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
         machine.devices.uart0.set_muted(true);
@@ -635,11 +781,15 @@ pub fn cold_boot_and_run_with_io(
         .map_err(io::Error::other)?;
     {
         let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
-        match machine.run(None, deadline, None, None)? {
+        match machine.run(None, false, deadline, None, None)? {
             RunExit::Freeze => {
                 machine.devices.uart0.set_muted(false);
                 machine.mailbox_ipa =
                     validated_mailbox_ipa(&machine.memory, machine.devices.uart1.mailbox_ipa());
+                if machine.devices.uart1.vsock_ready() {
+                    let stdout_sink = machine.devices.uart0.replace_sink(Box::new(io::sink()));
+                    machine.devices.vsock.set_stdout(stdout_sink);
+                }
             }
             RunExit::Shutdown(code) => {
                 return Err(io::Error::new(
@@ -655,41 +805,83 @@ pub fn cold_boot_and_run_with_io(
             }
         }
     }
-    inject_wake_packet(&mut machine, &wake)?;
+    let vsock_active = machine.devices.uart1.vsock_ready();
+    inject_wake_packet(&mut machine, &wake, vsock_active)?;
+    if vsock_active {
+        machine.devices.process_virtio(&mut machine.memory)?;
+    }
     machine
         .devices
         .force_sync_irqs(&machine.gic)
         .map_err(io::Error::other)?;
 
-    run_machine_session(
+    let code = run_machine_session(
         &mut machine,
+        vsock_active,
         io_cfg.enable_stdin,
         io_cfg.stdin_fd,
         io_cfg.cancel_fds,
+        io_cfg.signal_fd,
+        io_cfg.resize_fd,
         deadline,
         None,
-    )
+    )?;
+    machine.devices.blk.detach_and_flush()?;
+    Ok(code)
 }
 
 fn boot_machine(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
-    stdout: Box<dyn Write + Send>,
+    attach_blk: bool,
+    uart_stdout: Box<dyn Write + Send>,
+    vsock_stdout: Box<dyn Write + Send>,
+    vsock_stderr: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
     let params = Gic::parameters().map_err(io::Error::other)?;
-    boot_machine_with_params(kernel_image, initrd, ram_size, params, stdout)
+    boot_machine_with_params(
+        kernel_image,
+        initrd,
+        ram_size,
+        params,
+        attach_blk,
+        uart_stdout,
+        vsock_stdout,
+        vsock_stderr,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn boot_machine_with_params(
     kernel_image: &[u8],
     initrd: Option<&[u8]>,
     ram_size: usize,
     params: cowsh_hv::GicParams,
-    stdout: Box<dyn Write + Send>,
+    attach_blk: bool,
+    uart_stdout: Box<dyn Write + Send>,
+    vsock_stdout: Box<dyn Write + Send>,
+    vsock_stderr: Box<dyn Write + Send>,
 ) -> io::Result<(Machine, LoadedImage)> {
     let mut memory = GuestMemory::allocate_anonymous(RAM_BASE, ram_size)?;
     let bootargs = std::env::var("COWSH_BOOTARGS").unwrap_or_else(|_| DEFAULT_BOOTARGS.to_owned());
+    let virtio_slots = [
+        VirtioMmioSlot {
+            base: VIRTIO_VSOCK_BASE,
+            size: VIRTIO_VSOCK_SIZE,
+            spi: VIRTIO_VSOCK_SPI,
+        },
+        VirtioMmioSlot {
+            base: VIRTIO_BLK_BASE,
+            size: VIRTIO_BLK_SIZE,
+            spi: VIRTIO_BLK_SPI,
+        },
+    ];
+    let active_slots = if attach_blk {
+        &virtio_slots[..]
+    } else {
+        &virtio_slots[..1]
+    };
     let loaded = load_linux_and_fdt(
         &mut memory,
         kernel_image,
@@ -708,14 +900,27 @@ fn boot_machine_with_params(
                 uart0_spi: crate::layout::UART0_SPI,
                 uart1_base: crate::layout::UART1_BASE,
                 uart1_spi: crate::layout::UART1_SPI,
+                virtio_mmio: active_slots,
                 initrd_start,
                 initrd_end,
                 bootargs: &bootargs,
             })
         },
     )?;
-    let machine = Machine::new(memory, params, stdout)?;
+    let machine = Machine::new(memory, params, uart_stdout, vsock_stdout, vsock_stderr)?;
     Ok((machine, loaded))
+}
+
+fn default_disk_tmp_dir(snapshot_dir: &Path) -> PathBuf {
+    if snapshot_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|name| name == std::ffi::OsStr::new("snapshots"))
+        && let Some(home) = snapshot_dir.parent().and_then(Path::parent)
+    {
+        return home.join("tmp");
+    }
+    std::env::temp_dir()
 }
 
 /// A restored Hypervisor.framework VM parked cleanly at the snapshot point, waiting for
@@ -728,6 +933,8 @@ pub struct PrewarmedVm {
     manifest: SnapshotManifest,
     saved_vtimer_offset: u64,
     host_freeze_tick: u64,
+    vsock_active: bool,
+    preserved_disk_path: Option<PathBuf>,
     trace: Option<StartupTrace>,
 }
 
@@ -735,6 +942,17 @@ impl PrewarmedVm {
     /// Opens `snapshot_dir`, creates the CoW memory mapping and Hypervisor VM/GIC/vCPU,
     /// and restores architectural state without entering `hv_vcpu_run`.
     pub fn prepare(snapshot_dir: &Path, trace_startup: Option<Instant>) -> io::Result<Self> {
+        Self::prepare_with_disk(snapshot_dir, trace_startup, None, false)
+    }
+
+    /// Opens `snapshot_dir`, creates private CoW memory and optional APFS `clonefile(2)` disk
+    /// mappings, creates the Hypervisor VM/GIC/vCPU, and restores architectural state.
+    pub fn prepare_with_disk(
+        snapshot_dir: &Path,
+        trace_startup: Option<Instant>,
+        disk_tmp_dir: Option<&Path>,
+        keep_disk: bool,
+    ) -> io::Result<Self> {
         let mut trace = trace_startup.map(|t0| StartupTrace {
             cli_ms: elapsed_ms(t0),
             ..StartupTrace::default()
@@ -749,7 +967,7 @@ impl PrewarmedVm {
         }
 
         let gic_compat = SnapshotGicCompat::from(&params);
-        let (manifest, state, memory) = {
+        let (manifest, state, memory, cloned_disk) = {
             let t_open = trace.as_ref().map(|_| Instant::now());
             let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
             if let Some(ref mut tr) = trace
@@ -765,17 +983,37 @@ impl PrewarmedVm {
                 &opened.memory_file,
                 opened.manifest.ram_size as usize,
             )?;
+            let cloned_disk = if let Some(ref src_disk) = opened.disk_file {
+                let tmp_dir = disk_tmp_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| default_disk_tmp_dir(snapshot_dir));
+                Some(clone_disk_for_run(src_disk, &tmp_dir, keep_disk)?)
+            } else {
+                None
+            };
             if let Some(ref mut tr) = trace
                 && let Some(t) = t_mmap
             {
                 tr.mmap_cow_ms = elapsed_ms(t);
             }
-            // Release LOCK_SH once base.mem is mmap'd MAP_PRIVATE onto the validated file descriptor.
-            (opened.manifest, opened.state, memory)
+            // Release LOCK_SH once base.mem is mmap'd and base.ext4 is cloned via fclonefileat.
+            (opened.manifest, opened.state, memory, cloned_disk)
         };
 
-        let mut machine =
-            Machine::new_traced(memory, params, Box::new(io::sink()), trace.as_mut())?;
+        let mut machine = Machine::new_traced(
+            memory,
+            params,
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+            Box::new(io::sink()),
+            trace.as_mut(),
+        )?;
+        let preserved_disk_path = if let Some(disk) = cloned_disk {
+            machine.devices.blk.attach_disk(disk.file, disk.len, false);
+            disk.preserved_path
+        } else {
+            None
+        };
         machine.restore_state(&state, trace.as_mut())?;
 
         Ok(Self {
@@ -783,12 +1021,22 @@ impl PrewarmedVm {
             manifest,
             saved_vtimer_offset: state.vtimer_offset,
             host_freeze_tick: state.host_freeze_tick,
+            vsock_active: state.vsock.is_some(),
+            preserved_disk_path,
             trace,
         })
     }
 
     pub fn manifest(&self) -> &SnapshotManifest {
         &self.manifest
+    }
+
+    pub fn vsock_active(&self) -> bool {
+        self.vsock_active
+    }
+
+    pub fn preserved_disk_path(&self) -> Option<&Path> {
+        self.preserved_disk_path.as_deref()
     }
 
     /// Re-synchronizes virtual timer drift relative to dispatch time, injects `wake`,
@@ -808,7 +1056,14 @@ impl PrewarmedVm {
                 ..StartupTrace::default()
             });
         }
-        self.machine.devices.uart0.set_sink(io_cfg.stdout);
+        if self.vsock_active {
+            self.machine
+                .devices
+                .vsock
+                .set_sinks(io_cfg.stdout, io_cfg.stderr);
+        } else {
+            self.machine.devices.uart0.set_sink(io_cfg.stdout);
+        }
 
         let t_wake = self.trace.as_ref().map(|_| Instant::now());
         // Always recompute vtimer offset at dispatch time rather than prepare time so an idle
@@ -818,7 +1073,12 @@ impl PrewarmedVm {
             .vcpu
             .set_vtimer_offset(self.saved_vtimer_offset.saturating_add(delta))
             .map_err(io::Error::other)?;
-        inject_wake_packet(&mut self.machine, &wake)?;
+        inject_wake_packet(&mut self.machine, &wake, self.vsock_active)?;
+        if self.vsock_active {
+            self.machine
+                .devices
+                .process_virtio(&mut self.machine.memory)?;
+        }
         self.machine
             .devices
             .force_sync_irqs(&self.machine.gic)
@@ -831,13 +1091,19 @@ impl PrewarmedVm {
 
         let code = run_machine_session(
             &mut self.machine,
+            self.vsock_active,
             io_cfg.enable_stdin,
             io_cfg.stdin_fd,
             io_cfg.cancel_fds,
+            io_cfg.signal_fd,
+            io_cfg.resize_fd,
             deadline,
             self.trace.as_mut(),
         )?;
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
+        if self.preserved_disk_path.is_some() {
+            let _ = self.machine.devices.blk.detach_and_flush();
+        }
         drop(self.machine);
         let report = self.trace.take().map(|mut tr| {
             if let Some(t) = t_drop {
@@ -863,12 +1129,26 @@ pub fn thaw_and_run_with_io(
     wake: WakePacket,
     io_cfg: RunIo,
 ) -> io::Result<i32> {
-    let vm = PrewarmedVm::prepare(snapshot_dir, io_cfg.trace_startup)?;
+    thaw_and_run_with_disk_outcome(snapshot_dir, wake, io_cfg).map(|(code, _)| code)
+}
+
+pub fn thaw_and_run_with_disk_outcome(
+    snapshot_dir: &Path,
+    wake: WakePacket,
+    io_cfg: RunIo,
+) -> io::Result<(i32, Option<PathBuf>)> {
+    let vm = PrewarmedVm::prepare_with_disk(
+        snapshot_dir,
+        io_cfg.trace_startup,
+        io_cfg.disk_tmp_dir.as_deref(),
+        io_cfg.keep_disk,
+    )?;
+    let preserved = vm.preserved_disk_path().map(Path::to_path_buf);
     let (code, trace_report) = vm.run_traced(wake, io_cfg, "thaw")?;
     if let Some(report) = trace_report {
         eprint!("{report}");
     }
-    Ok(code)
+    Ok((code, preserved))
 }
 
 fn validated_mailbox_ipa(memory: &GuestMemory, raw_ipa: Option<u64>) -> Option<u64> {
@@ -888,8 +1168,20 @@ fn validated_mailbox_ipa(memory: &GuestMemory, raw_ipa: Option<u64>) -> Option<u
     }
 }
 
-fn inject_wake_packet(machine: &mut Machine, wake: &WakePacket) -> io::Result<()> {
+fn inject_wake_packet(
+    machine: &mut Machine,
+    wake: &WakePacket,
+    vsock_active: bool,
+) -> io::Result<()> {
     let encoded = wake.encode();
+    if vsock_active {
+        machine
+            .devices
+            .vsock
+            .start_session(50_000, VSOCK_CONTROL_PORT);
+        machine.devices.vsock.send_frame(VS_FRAME_WAKE, &encoded);
+        return Ok(());
+    }
     if let Some(ipa) = machine.mailbox_ipa
         && encoded.len() <= MAILBOX_MAX_WAKE_BYTES
     {
@@ -906,22 +1198,28 @@ fn inject_wake_packet(machine: &mut Machine, wake: &WakePacket) -> io::Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_machine_session(
     machine: &mut Machine,
+    vsock_active: bool,
     enable_stdin: bool,
     stdin_fd: Option<RawFd>,
     cancel_fds: Vec<RawFd>,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
     let _watchdog = RunWatchdog::start(&machine.vcpu, deadline)?;
     let canceled = Arc::new(AtomicBool::new(false));
     let has_cancel_fds = !cancel_fds.is_empty();
-    let mut pump = if enable_stdin || has_cancel_fds {
+    let mut pump = if enable_stdin || has_cancel_fds || signal_fd.is_some() || resize_fd.is_some() {
         Some(StdinPump::start(
             &machine.vcpu,
             enable_stdin.then(|| stdin_fd.unwrap_or(libc::STDIN_FILENO)),
             cancel_fds,
+            signal_fd,
+            resize_fd,
             Arc::clone(&canceled),
         )?)
     } else {
@@ -930,6 +1228,7 @@ fn run_machine_session(
     let rx = pump.as_ref().and_then(|p| p.receiver.as_ref());
     let outcome = machine.run(
         rx,
+        vsock_active,
         deadline,
         has_cancel_fds.then_some(canceled.as_ref()),
         trace,
@@ -1001,7 +1300,7 @@ impl Drop for RunWatchdog {
 }
 
 struct StdinPump {
-    receiver: Option<Receiver<Vec<u8>>>,
+    receiver: Option<Receiver<GuestEvent>>,
     shutdown_wr: RawFd,
     handle: Option<JoinHandle<()>>,
 }
@@ -1011,6 +1310,8 @@ impl StdinPump {
         vcpu: &Vcpu,
         stdin_fd: Option<RawFd>,
         cancel_fds: Vec<RawFd>,
+        signal_fd: Option<RawFd>,
+        resize_fd: Option<RawFd>,
         canceled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let mut fds = [-1 as libc::c_int; 2];
@@ -1019,7 +1320,8 @@ impl StdinPump {
         }
         let shutdown_rd = fds[0];
         let shutdown_wr = fds[1];
-        let (sender, receiver) = if stdin_fd.is_some() {
+        let (sender, receiver) = if stdin_fd.is_some() || signal_fd.is_some() || resize_fd.is_some()
+        {
             let (s, r) = mpsc::sync_channel(STDIN_CHANNEL_SLOTS);
             (Some(s), Some(r))
         } else {
@@ -1031,6 +1333,8 @@ impl StdinPump {
             .spawn(move || {
                 stdin_and_cancel_loop(
                     stdin_fd,
+                    signal_fd,
+                    resize_fd,
                     cancel_fds,
                     canceled,
                     sender,
@@ -1080,26 +1384,37 @@ impl Drop for StdinPump {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stdin_and_cancel_loop(
     stdin_fd: Option<RawFd>,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     cancel_fds: Vec<RawFd>,
     canceled: Arc<AtomicBool>,
-    sender: Option<SyncSender<Vec<u8>>>,
+    sender: Option<SyncSender<GuestEvent>>,
     vcpu: cowsh_hv::VcpuHandle,
     shutdown_rd: RawFd,
 ) {
     let mut buffer = [0u8; 4096];
-    let mut pollfds = Vec::with_capacity(2 + cancel_fds.len());
+    let mut sig_acc = [0u8; 4];
+    let mut sig_acc_len = 0usize;
+    let mut win_acc = [0u8; 4];
+    let mut win_acc_len = 0usize;
+
+    let mut pollfds = Vec::with_capacity(4 + cancel_fds.len());
     pollfds.push(libc::pollfd {
         fd: shutdown_rd,
         events: libc::POLLIN,
         revents: 0,
     });
-    pollfds.push(libc::pollfd {
-        fd: stdin_fd.unwrap_or(-1),
-        events: if stdin_fd.is_some() { libc::POLLIN } else { 0 },
-        revents: 0,
-    });
+    for fd_opt in [stdin_fd, signal_fd, resize_fd] {
+        pollfds.push(libc::pollfd {
+            fd: fd_opt.unwrap_or(-1),
+            events: if fd_opt.is_some() { libc::POLLIN } else { 0 },
+            revents: 0,
+        });
+    }
+    let cancel_start = 4;
     for fd in cancel_fds {
         pollfds.push(libc::pollfd {
             fd,
@@ -1121,7 +1436,6 @@ fn stdin_and_cancel_loop(
         if pollfds[0].revents != 0 {
             break;
         }
-        let cancel_start = 2;
         if pollfds[cancel_start..].iter().any(|p| {
             p.fd >= 0
                 && p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
@@ -1141,36 +1455,80 @@ fn stdin_and_cancel_loop(
             }
             break;
         }
+        if pollfds[2].fd >= 0 && pollfds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let mut tmp = [0u8; 64];
+            let n = unsafe { libc::read(pollfds[2].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n > 0 {
+                for &b in &tmp[..n as usize] {
+                    sig_acc[sig_acc_len] = b;
+                    sig_acc_len += 1;
+                    if sig_acc_len == 4 {
+                        sig_acc_len = 0;
+                        let sig = i32::from_le_bytes(sig_acc);
+                        if let Some(ref tx) = sender
+                            && tx.send(GuestEvent::Signal(sig)).is_err()
+                        {
+                            return;
+                        }
+                        let _ = vcpu.request_exit();
+                    }
+                }
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                pollfds[2].fd = -1;
+                pollfds[2].events = 0;
+            }
+        }
+        if pollfds[3].fd >= 0 && pollfds[3].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let mut tmp = [0u8; 64];
+            let n = unsafe { libc::read(pollfds[3].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n > 0 {
+                for &b in &tmp[..n as usize] {
+                    win_acc[win_acc_len] = b;
+                    win_acc_len += 1;
+                    if win_acc_len == 4 {
+                        win_acc_len = 0;
+                        let rows = u16::from_le_bytes([win_acc[0], win_acc[1]]);
+                        let cols = u16::from_le_bytes([win_acc[2], win_acc[3]]);
+                        if let Some(ref tx) = sender
+                            && tx.send(GuestEvent::Resize { rows, cols }).is_err()
+                        {
+                            return;
+                        }
+                        let _ = vcpu.request_exit();
+                    }
+                }
+            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                pollfds[3].fd = -1;
+                pollfds[3].events = 0;
+            }
+        }
         if pollfds[1].fd >= 0 && pollfds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             let sfd = pollfds[1].fd;
             let read = unsafe { libc::read(sfd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if read > 0 {
                 if let Some(ref tx) = sender
-                    && tx.send(buffer[..read as usize].to_vec()).is_err()
+                    && tx
+                        .send(GuestEvent::Stdin(buffer[..read as usize].to_vec()))
+                        .is_err()
                 {
                     break;
                 }
                 let _ = vcpu.request_exit();
             } else if read == 0 {
-                // Send two VEOF (0x04) bytes so both empty and non-newline-terminated
-                // canonical serial inputs flush cleanly to EOF.
                 if let Some(ref tx) = sender
-                    && tx.send(vec![0x04, 0x04]).is_ok()
+                    && tx.send(GuestEvent::StdinEof).is_ok()
                 {
                     let _ = vcpu.request_exit();
                 }
                 pollfds[1].fd = -1;
                 pollfds[1].events = 0;
-                if pollfds[cancel_start..].iter().all(|p| p.events == 0) {
-                    break;
-                }
             } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 pollfds[1].fd = -1;
                 pollfds[1].events = 0;
-                if pollfds[cancel_start..].iter().all(|p| p.events == 0) {
-                    break;
-                }
             }
+        }
+        if pollfds[1..].iter().all(|p| p.events == 0) {
+            break;
         }
     }
 }

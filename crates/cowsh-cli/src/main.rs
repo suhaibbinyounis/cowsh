@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use args::Action;
 use cowsh_vmm::{
-    FreezeOptions, RunIo, boot_and_freeze_with_options, make_wake_packet,
+    FreezeDisk, FreezeOptions, RunIo, boot_and_freeze_with_options,
+    ext4::create_ext4_image,
+    make_wake_packet,
     protocol::WakeMode,
     snapshot::{self, IfExists, SnapshotGicCompat},
 };
@@ -97,10 +99,23 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             name,
             kernel,
             initrd,
+            disk,
+            disk_size_mb,
             memory_mb,
             force,
         } => {
-            freeze(&name, kernel, initrd, memory_mb, force)?;
+            freeze(&name, kernel, initrd, disk, disk_size_mb, memory_mb, force)?;
+            Ok(0)
+        }
+        Action::DiskCreate { path, size_mb } => {
+            let bytes = size_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| invalid_input("disk size overflow"))?;
+            create_ext4_image(&path, bytes)?;
+            println!(
+                "Created sparse ext4 disk {} ({size_mb} MiB)",
+                path.display()
+            );
             Ok(0)
         }
         Action::SnapshotList => {
@@ -123,6 +138,8 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             snapshot: name,
             command,
             cold,
+            disk,
+            keep_disk,
             memory_mb,
             timeout_secs,
             trace_startup,
@@ -130,6 +147,8 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             &name,
             command,
             cold,
+            disk,
+            keep_disk,
             memory_mb,
             timeout_secs,
             trace_startup,
@@ -171,15 +190,26 @@ fn resolve_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn freeze(
     name: &str,
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
+    disk: Option<PathBuf>,
+    disk_size_mb: Option<u64>,
     memory_mb: usize,
     force: bool,
 ) -> io::Result<()> {
     let store = Store::open()?;
     store.ensure()?;
+    let freeze_disk = match (disk, disk_size_mb) {
+        (Some(path), None) => FreezeDisk::File(path),
+        (None, Some(mb)) => FreezeDisk::CreateMb(mb),
+        (None, None) => FreezeDisk::None,
+        (Some(_), Some(_)) => {
+            return Err(invalid_input("cannot specify both --disk and --disk-size"));
+        }
+    };
     let (kernel, initrd) = match (kernel, initrd) {
         (Some(k), Some(i)) => (k, i),
         (k, i) => {
@@ -236,6 +266,7 @@ fn freeze(
             stdout: Box::new(io::stdout()),
             kernel_file: Some(kernel),
             initrd_file: Some(initrd),
+            disk: freeze_disk,
             if_exists,
         },
     )?;
@@ -251,10 +282,13 @@ fn freeze(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_guest(
     name: &str,
     command: Option<String>,
     cold: bool,
+    disk: Option<PathBuf>,
+    keep_disk: bool,
     memory_mb: usize,
     timeout_secs: Option<f64>,
     trace_startup: bool,
@@ -272,6 +306,15 @@ fn run_guest(
     } else {
         None
     };
+    let tty_fd = if io::stdin().is_terminal() {
+        libc::STDIN_FILENO
+    } else {
+        libc::STDOUT_FILENO
+    };
+    let sig_forwarder = tty::GuestSignalForwarder::new(
+        interactive && (io::stdin().is_terminal() || io::stdout().is_terminal()),
+        tty_fd,
+    )?;
     let (rows, cols) = {
         let (r, c) = tty::terminal_size(libc::STDIN_FILENO);
         if (r, c) != (24, 80) || io::stdin().is_terminal() {
@@ -295,9 +338,15 @@ fn run_guest(
         let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
         let io_cfg = RunIo {
             stdout: Box::new(io::stdout()),
+            stderr: Box::new(io::stderr()),
             enable_stdin: true,
             stdin_fd: None,
             cancel_fds: Vec::new(),
+            signal_fd: Some(sig_forwarder.signal_fd()),
+            resize_fd: sig_forwarder.resize_fd(),
+            cold_disk: disk,
+            disk_tmp_dir: None,
+            keep_disk: false,
             timeout,
             trace_startup: trace_start,
         };
@@ -309,7 +358,7 @@ fn run_guest(
             io_cfg,
         )
     } else {
-        let use_pool = std::env::var_os("COWSH_NO_POOL").is_none();
+        let use_pool = !keep_disk && std::env::var_os("COWSH_NO_POOL").is_none();
         let pooled = if use_pool {
             let env = cowsh_vmm::collect_safe_env();
             match pool::try_exec(
@@ -322,7 +371,10 @@ fn run_guest(
                 &env,
                 libc::STDIN_FILENO,
                 libc::STDOUT_FILENO,
+                libc::STDERR_FILENO,
                 true,
+                Some(sig_forwarder.signal_fd()),
+                sig_forwarder.resize_fd(),
                 timeout,
                 trace_start.is_some(),
             ) {
@@ -353,15 +405,36 @@ fn run_guest(
             let wake = make_wake_packet(mode, cmd_str, rows, cols)?;
             let io_cfg = RunIo {
                 stdout: Box::new(io::stdout()),
+                stderr: Box::new(io::stderr()),
                 enable_stdin: true,
                 stdin_fd: None,
                 cancel_fds: Vec::new(),
+                signal_fd: Some(sig_forwarder.signal_fd()),
+                resize_fd: sig_forwarder.resize_fd(),
+                cold_disk: None,
+                disk_tmp_dir: Some(store.root().join("tmp")),
+                keep_disk,
                 timeout,
                 trace_startup: trace_start,
             };
-            cowsh_vmm::thaw_and_run_with_io(&dir, wake, io_cfg)
+            cowsh_vmm::thaw_and_run_with_disk_outcome(&dir, wake, io_cfg).and_then(
+                |(code, preserved)| {
+                    if keep_disk {
+                        if let Some(path) = preserved {
+                            eprintln!("Preserved CoW disk clone at {}", path.display());
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("snapshot `{name}` does not contain a base.ext4 disk"),
+                            ));
+                        }
+                    }
+                    Ok(code)
+                },
+            )
         }
     };
+    drop(sig_forwarder);
     if let Some(guard) = &mut raw_guard {
         guard.restore()?;
     }
@@ -529,6 +602,7 @@ fn pool_exec(
         let timeout = timeout_secs.map(Duration::from_secs_f64);
         let env = cowsh_vmm::collect_safe_env();
         let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
+        let sig_forwarder = tty::GuestSignalForwarder::new(false, libc::STDIN_FILENO)?;
         if let Some(outcome) = pool::try_exec(
             &store,
             snapshot,
@@ -539,7 +613,10 @@ fn pool_exec(
             &env,
             libc::STDIN_FILENO,
             libc::STDOUT_FILENO,
+            libc::STDERR_FILENO,
             true,
+            Some(sig_forwarder.signal_fd()),
+            None,
             timeout,
             trace_enabled,
         )? {
@@ -564,6 +641,8 @@ fn pool_exec(
         return run_guest(
             snapshot,
             Some(cmd_str),
+            false,
+            None,
             false,
             128,
             timeout_secs,
@@ -597,6 +676,7 @@ fn pool_exec(
                 &env,
                 None,
                 libc::STDOUT_FILENO,
+                libc::STDERR_FILENO,
                 false,
                 timeout,
                 trace_enabled,
@@ -627,11 +707,11 @@ fn pool_exec(
                         wake,
                         RunIo {
                             stdout: Box::new(io::stdout()),
+                            stderr: Box::new(io::stderr()),
                             enable_stdin: false,
-                            stdin_fd: None,
-                            cancel_fds: Vec::new(),
                             timeout,
                             trace_startup: trace_enabled.then_some(cmd_start),
+                            ..RunIo::default()
                         },
                     )?
                 }
@@ -643,11 +723,11 @@ fn pool_exec(
                 wake,
                 RunIo {
                     stdout: Box::new(io::stdout()),
+                    stderr: Box::new(io::stderr()),
                     enable_stdin: false,
-                    stdin_fd: None,
-                    cancel_fds: Vec::new(),
                     timeout,
                     trace_startup: trace_enabled.then_some(cmd_start),
+                    ..RunIo::default()
                 },
             )?
         };
@@ -726,7 +806,15 @@ fn bench(
     let (kernel, initrd) = resolve_base_images(&store)?;
     let default_snapshot = store.snapshot("default")?;
     if !default_snapshot.join("manifest.json").is_file() {
-        freeze("default", Some(kernel), Some(initrd), 128, false)?;
+        freeze(
+            "default",
+            Some(kernel),
+            Some(initrd),
+            None,
+            None,
+            128,
+            false,
+        )?;
     }
     let executable = std::env::current_exe()?;
     let mut cold_ms = Vec::with_capacity(iterations);
@@ -862,11 +950,9 @@ fn bench(
                     let wake = make_wake_packet(WakeMode::Exec, "true".to_owned(), 24, 80)?;
                     let io_cfg = RunIo {
                         stdout: Box::new(io::sink()),
+                        stderr: Box::new(io::sink()),
                         enable_stdin: false,
-                        stdin_fd: None,
-                        cancel_fds: Vec::new(),
-                        timeout: None,
-                        trace_startup: None,
+                        ..RunIo::default()
                     };
                     (
                         cowsh_vmm::thaw_and_run_with_io(&default_snapshot, wake, io_cfg)?,
@@ -976,7 +1062,15 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
     let (kernel, initrd) = resolve_base_images(&store)?;
     let default_snapshot = store.snapshot("default")?;
     if !default_snapshot.join("manifest.json").is_file() {
-        freeze("default", Some(kernel), Some(initrd), 128, false)?;
+        freeze(
+            "default",
+            Some(kernel),
+            Some(initrd),
+            None,
+            None,
+            128,
+            false,
+        )?;
     }
     let executable = std::env::current_exe()?;
 
@@ -1252,10 +1346,13 @@ fn snapshot_list() -> io::Result<()> {
         println!("No snapshots found under {}", store.snapshots().display());
         return Ok(());
     }
-    println!("NAME\tRAM\tVMM\tCREATED (UNIX)");
+    println!("NAME\tRAM\tDISK\tVMM\tCREATED (UNIX)");
     for (name, manifest) in snapshots {
+        let disk_str = manifest
+            .disk_size
+            .map_or_else(|| "-".to_owned(), |b| format!("{} MiB", b / (1024 * 1024)));
         println!(
-            "{name}\t{} MiB\t{}\t{}",
+            "{name}\t{} MiB\t{disk_str}\t{}\t{}",
             manifest.ram_size / (1024 * 1024),
             manifest.vmm_version,
             manifest.created_at_unix
@@ -1303,6 +1400,12 @@ fn snapshot_verify(name: &str) -> io::Result<()> {
     );
     println!("  base.mem SHA-256:   {}", manifest.memory_sha256);
     println!("  base.state SHA-256: {}", manifest.state_sha256);
+    if let (Some(disk_sha), Some(disk_size)) = (&manifest.disk_sha256, manifest.disk_size) {
+        println!(
+            "  base.ext4 SHA-256:  {disk_sha} ({} MiB)",
+            disk_size / (1024 * 1024)
+        );
+    }
     if let Some(ref k) = manifest.kernel_sha256 {
         println!("  kernel SHA-256:     {k}");
     }

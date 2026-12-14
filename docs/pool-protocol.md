@@ -1,11 +1,11 @@
-# `cowsh` Pre-Warmed Pool Socket Protocol (`CWPL` v3)
+# `cowsh` Pre-Warmed Pool Socket Protocol (`CWPL` v4)
 
 This document specifies the local Unix domain socket protocol exposed by `cowsh pool start` for external agent runtimes, test harnesses, and direct `PoolClient` integrations.
 
 ## Overview
 
 - **Transport:** `AF_UNIX`, `SOCK_STREAM` socket at `$COWSH_HOME/run/pool-<snapshot>.sock` (mode `0600` inside `0700` directory).
-- **Execution model:** Single-use disposable VMs. Every `OP_EXEC` request is dispatched to one pre-warmed `__pool-worker` process that runs exactly one command in a fresh `Hypervisor.framework` VM restored from the immutable snapshot and exits afterward.
+- **Execution model:** Single-use disposable VMs. Every `OP_EXEC` request is dispatched to one pre-warmed `__pool-worker` process that runs exactly one command in a fresh `Hypervisor.framework` VM restored from the immutable snapshot (with its own unlinked APFS clone of `base.ext4`, if present) and exits afterward.
 - **Framing:** Every request and response frame is length-prefixed in little-endian order:
   ```text
   [payload_len: u32 LE][payload: [u8; payload_len]]
@@ -19,7 +19,7 @@ All client requests start with a 6-byte header:
 ```text
 Offset  Size  Field
 0       4     magic   = b"CWPL"
-4       1     version = 3
+4       1     version = 4
 5       1     op      = 1 (OP_EXEC) | 2 (OP_STATUS) | 3 (OP_RELOAD) | 4 (OP_STOP)
 ```
 
@@ -32,10 +32,13 @@ Control operations carry no `SCM_RIGHTS` descriptors. `OP_STATUS` has one body b
 
 ### `OP_EXEC` (`op = 1`)
 
-Requires **exactly 3 passed file descriptors** via `SCM_RIGHTS`:
+Requires **4 base file descriptors plus up to 2 optional descriptors** (`4..=6` from client; `5..=7` forwarded to worker with appended client stream socket) via `SCM_RIGHTS`:
 1. `fds[0]`: Guest `stdin` readable file descriptor (e.g. TTY, pipe read end, or `/dev/null`).
 2. `fds[1]`: Guest `stdout` writable file descriptor.
-3. `fds[2]`: Read end of a client-liveness pipe. The client keeps the write end open for the command lifetime; EOF cancels the guest if the client process exits.
+3. `fds[2]`: Guest `stderr` writable file descriptor.
+4. `fds[3]`: Read end of a client-liveness pipe. The client keeps the write end open for the command lifetime; EOF cancels the guest if the client process exits.
+5. Optional `signal_fd` (present when `flags & 0x02 != 0`): Pipe read end delivering single-byte host signal numbers (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) for forwarding over `virtio-vsock`.
+6. Optional `resize_fd` (present when `flags & 0x04 != 0`): Pipe read end delivering `[rows: u16 LE, cols: u16 LE]` terminal-resize events (`SIGWINCH`) for forwarding over `virtio-vsock`.
 
 Payload bytes starting at offset `6` (all integers little-endian):
 
@@ -44,7 +47,7 @@ Offset  Size  Field
 6       1     mode                      (0 = Interactive, 1 = Exec)
 7       2     rows                      (PTY rows)
 9       2     cols                      (PTY cols)
-11      1     enable_stdin              (0 = disabled, 1 = pump fds[0] -> UART0)
+11      1     flags                     (bit 0: enable_stdin, bit 1: has_signal_fd, bit 2: has_resize_fd)
 12      8     timeout_ms                (0 = none, >0 = guest deadline in ms)
 20      1     trace_startup             (0 = disabled, 1 = collect cross-process timings)
 21      8     trace_client_ticks        (`mach_absolute_time()` captured by client before sendmsg)

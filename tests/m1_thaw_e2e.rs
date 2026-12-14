@@ -57,10 +57,7 @@ fn run_captured_thaw(snap_dir: &Path, cmd: &str) -> (i32, String) {
         RunIo {
             stdout: Box::new(SharedBuffer(Arc::clone(&out))),
             enable_stdin: false,
-            stdin_fd: None,
-            cancel_fds: Vec::new(),
-            timeout: None,
-            trace_startup: None,
+            ..RunIo::default()
         },
     )
     .expect("thaw_and_run_with_io failed");
@@ -120,6 +117,7 @@ fn m1_freeze_and_cow_thaw_end_to_end() {
             kernel_file: Some(kernel_path),
             initrd_file: Some(initrd_path),
             if_exists: IfExists::Error,
+            ..Default::default()
         },
     )
     .unwrap_or_else(|err| {
@@ -278,11 +276,10 @@ fn m1_freeze_and_cow_thaw_end_to_end() {
         timeout_wake,
         RunIo {
             stdout: Box::new(io::sink()),
+            stderr: Box::new(io::sink()),
             enable_stdin: false,
-            stdin_fd: None,
-            cancel_fds: Vec::new(),
             timeout: Some(Duration::from_millis(200)),
-            trace_startup: None,
+            ..RunIo::default()
         },
     )
     .unwrap_err();

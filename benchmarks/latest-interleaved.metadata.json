@@ -1,0 +1,25 @@
+{
+  "cowsh_version": "0.2.0-dev",
+  "generated_at_utc": "2026-12-14T04:47:03Z",
+  "guest": {
+    "kernel_version": "6.12.11",
+    "ram_bytes": 134217728,
+    "ram_mib": 128
+  },
+  "host": {
+    "kernel_version": "27.2.0",
+    "machine_model": "Apple M4",
+    "os_build": "26B131",
+    "os_version": "27.2.1"
+  },
+  "iterations_per_mode": 100,
+  "pool_size": 4,
+  "raw_samples": "latest-interleaved.csv",
+  "sample_count": 400,
+  "sample_count_by_mode": {
+    "cold": 100,
+    "pool_cli": 100,
+    "pool_direct": 100,
+    "thaw": 100
+  }
+}

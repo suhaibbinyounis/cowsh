@@ -1,6 +1,7 @@
 use std::io;
 
 pub const FREEZE_MAGIC: &[u8; 8] = b"COWSHFRZ";
+pub const VSOCK_MAGIC: &[u8; 8] = b"COWSHVS1";
 pub const MAILBOX_MAGIC: &[u8; 8] = b"COWSHMB1";
 pub const MAILBOX_DOORBELL: u8 = b'M';
 pub const MAILBOX_EXIT_DOORBELL: u8 = b'E';
@@ -9,6 +10,167 @@ pub const MAILBOX_PAGE_SIZE: usize = 4096;
 pub const MAILBOX_MAX_WAKE_BYTES: usize = MAILBOX_PAGE_SIZE - MAILBOX_WAKE_OFFSET;
 pub const WAKE_MAGIC: &[u8; 8] = b"COWSHWK1";
 pub const EXIT_MAGIC: &[u8; 8] = b"COWSHEX1";
+
+pub const VS_FRAME_HDR_SIZE: usize = 5;
+pub const VS_FRAME_MAX_PAYLOAD: usize = 4 * 1024 * 1024;
+pub const VS_FRAME_WAKE: u8 = 1;
+pub const VS_FRAME_STDIN: u8 = 2;
+pub const VS_FRAME_STDIN_EOF: u8 = 3;
+pub const VS_FRAME_SIGNAL: u8 = 4;
+pub const VS_FRAME_RESIZE: u8 = 5;
+pub const VS_FRAME_STDOUT: u8 = 6;
+pub const VS_FRAME_STDERR: u8 = 7;
+pub const VS_FRAME_EXIT: u8 = 8;
+
+pub fn encode_vsock_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VS_FRAME_HDR_SIZE + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn parse_vsock_header(bytes: &[u8]) -> io::Result<(u8, usize)> {
+    debug_assert!(bytes.len() >= VS_FRAME_HDR_SIZE);
+    let kind = bytes[0];
+    let payload_len = u32::from_le_bytes(bytes[1..VS_FRAME_HDR_SIZE].try_into().unwrap()) as usize;
+    if payload_len > VS_FRAME_MAX_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vsock frame length {payload_len} exceeds limit"),
+        ));
+    }
+    Ok((kind, payload_len))
+}
+
+#[derive(Default)]
+pub struct VsockStreamDecoder {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl VsockStreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        }
+    }
+
+    fn append_checked(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.reset_if_empty();
+        if self.offset >= 4096 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        self.buf.try_reserve(data.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "vsock stream buffer allocation failed",
+            )
+        })?;
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.reset_if_empty();
+            self.buf.extend_from_slice(data);
+        }
+    }
+
+    /// Incrementally feeds incoming bytes into the frame stream and invokes `on_frame`
+    /// as soon as each frame completes, so buffered bytes never exceed a single max frame.
+    pub fn feed<F>(&mut self, mut data: &[u8], mut on_frame: F) -> io::Result<()>
+    where
+        F: FnMut(u8, Vec<u8>) -> io::Result<()>,
+    {
+        while !data.is_empty() {
+            self.reset_if_empty();
+            let avail = self.buf.len() - self.offset;
+            if avail == 0 && data.len() >= VS_FRAME_HDR_SIZE {
+                let (kind, payload_len) = parse_vsock_header(data)?;
+                let total = VS_FRAME_HDR_SIZE + payload_len;
+                if data.len() >= total {
+                    let mut payload = Vec::new();
+                    payload.try_reserve(payload_len).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "vsock frame payload allocation failed",
+                        )
+                    })?;
+                    payload.extend_from_slice(&data[VS_FRAME_HDR_SIZE..total]);
+                    on_frame(kind, payload)?;
+                    data = &data[total..];
+                    continue;
+                }
+            }
+
+            if avail < VS_FRAME_HDR_SIZE {
+                let take = (VS_FRAME_HDR_SIZE - avail).min(data.len());
+                self.append_checked(&data[..take])?;
+                data = &data[take..];
+                if self.buf.len() - self.offset < VS_FRAME_HDR_SIZE {
+                    break;
+                }
+            }
+
+            let (_kind, payload_len) = parse_vsock_header(&self.buf[self.offset..])?;
+            let total = VS_FRAME_HDR_SIZE + payload_len;
+            let avail = self.buf.len() - self.offset;
+            if avail < total && !data.is_empty() {
+                let take = (total - avail).min(data.len());
+                self.append_checked(&data[..take])?;
+                data = &data[take..];
+            }
+            if self.buf.len() - self.offset >= total {
+                if let Some((kind, payload)) = self.next_frame()? {
+                    on_frame(kind, payload)?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let avail = self.buf.len().saturating_sub(self.offset);
+        if avail < VS_FRAME_HDR_SIZE {
+            return Ok(None);
+        }
+        let (kind, payload_len) = parse_vsock_header(&self.buf[self.offset..])?;
+        let total = VS_FRAME_HDR_SIZE + payload_len;
+        if avail < total {
+            return Ok(None);
+        }
+        let mut payload = Vec::new();
+        payload.try_reserve(payload_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "vsock frame payload allocation failed",
+            )
+        })?;
+        payload.extend_from_slice(&self.buf[self.offset + VS_FRAME_HDR_SIZE..self.offset + total]);
+        self.offset += total;
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        Ok(Some((kind, payload)))
+    }
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,5 +455,130 @@ mod tests {
         let pkt = ExitPacket { exit_code: 42 };
         let bytes = pkt.encode();
         assert_eq!(ExitPacket::decode(&bytes).unwrap(), pkt);
+    }
+
+    #[test]
+    fn vsock_stream_decoder_handles_coalesced_and_split_frames() {
+        let mut enc = encode_vsock_frame(VS_FRAME_STDOUT, b"hello ");
+        enc.extend_from_slice(&encode_vsock_frame(VS_FRAME_STDERR, b"warn\n"));
+        enc.extend_from_slice(&encode_vsock_frame(VS_FRAME_EXIT, &7i32.to_le_bytes()));
+
+        let mut dec = VsockStreamDecoder::new();
+        for chunk in enc.chunks(3) {
+            dec.push(chunk);
+        }
+        assert_eq!(
+            dec.next_frame().unwrap(),
+            Some((VS_FRAME_STDOUT, b"hello ".to_vec()))
+        );
+        assert_eq!(
+            dec.next_frame().unwrap(),
+            Some((VS_FRAME_STDERR, b"warn\n".to_vec()))
+        );
+        assert_eq!(
+            dec.next_frame().unwrap(),
+            Some((VS_FRAME_EXIT, 7i32.to_le_bytes().to_vec()))
+        );
+        assert_eq!(dec.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn vsock_stream_decoder_feed_handles_max_frame_boundary_and_arbitrary_splits() {
+        // 1. Nearly full max frame (~4 MiB) + completing byte coalesced with a 64 KiB next frame
+        //    must decode cleanly even though chunk1 + chunk2 exceeds VS_FRAME_HDR_SIZE + VS_FRAME_MAX_PAYLOAD.
+        let p1 = vec![0xA5u8; VS_FRAME_MAX_PAYLOAD];
+        let p2 = vec![0x5Au8; 64 * 1024];
+        let mut stream = encode_vsock_frame(VS_FRAME_STDOUT, &p1);
+        stream.extend_from_slice(&encode_vsock_frame(VS_FRAME_STDERR, &p2));
+        stream.extend_from_slice(&encode_vsock_frame(VS_FRAME_EXIT, &0i32.to_le_bytes()));
+
+        let frame1_total = VS_FRAME_HDR_SIZE + VS_FRAME_MAX_PAYLOAD;
+        let split1 = frame1_total - 1;
+        let split2 = split1 + 64 * 1024;
+        let mut dec = VsockStreamDecoder::new();
+        let mut got = Vec::new();
+
+        dec.feed(&stream[..split1], |k, v| {
+            got.push((k, v));
+            Ok(())
+        })
+        .unwrap();
+        assert!(got.is_empty());
+        assert!(dec.buf.len() <= frame1_total);
+
+        dec.feed(&stream[split1..split2], |k, v| {
+            got.push((k, v));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, VS_FRAME_STDOUT);
+        assert_eq!(got[0].1.len(), VS_FRAME_MAX_PAYLOAD);
+        assert!(dec.buf.len() <= frame1_total);
+
+        dec.feed(&stream[split2..], |k, v| {
+            got.push((k, v));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1], (VS_FRAME_STDERR, p2));
+        assert_eq!(got[2], (VS_FRAME_EXIT, 0i32.to_le_bytes().to_vec()));
+        assert_eq!(dec.buf.len(), 0);
+
+        // 2. Two 3 MiB frames coalesced in a single feed() call (> 4 MiB total) must also decode.
+        let half_big = vec![0x3Cu8; 3 * 1024 * 1024];
+        let mut multi_big = encode_vsock_frame(VS_FRAME_STDOUT, &half_big);
+        multi_big.extend_from_slice(&encode_vsock_frame(VS_FRAME_STDERR, &half_big));
+        let mut dec2 = VsockStreamDecoder::new();
+        let mut got2 = Vec::new();
+        dec2.feed(&multi_big, |k, v| {
+            got2.push((k, v.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            got2,
+            vec![
+                (VS_FRAME_STDOUT, 3 * 1024 * 1024),
+                (VS_FRAME_STDERR, 3 * 1024 * 1024)
+            ]
+        );
+        assert_eq!(dec2.buf.len(), 0);
+
+        // 3. Arbitrary small/unaligned chunk boundaries (1..61 byte steps) preserve every frame.
+        let mixed = [
+            encode_vsock_frame(VS_FRAME_STDOUT, b"alpha"),
+            encode_vsock_frame(VS_FRAME_STDERR, b""),
+            encode_vsock_frame(VS_FRAME_STDOUT, b"beta-gamma-delta"),
+            encode_vsock_frame(VS_FRAME_EXIT, &9i32.to_le_bytes()),
+        ]
+        .concat();
+        for step in [1usize, 2, 3, 5, 7, 13, 61] {
+            let mut dec_s = VsockStreamDecoder::new();
+            let mut out_s = Vec::new();
+            for chunk in mixed.chunks(step) {
+                dec_s
+                    .feed(chunk, |k, v| {
+                        out_s.push((k, v));
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(out_s.len(), 4);
+            assert_eq!(out_s[0], (VS_FRAME_STDOUT, b"alpha".to_vec()));
+            assert_eq!(out_s[1], (VS_FRAME_STDERR, Vec::new()));
+            assert_eq!(out_s[2], (VS_FRAME_STDOUT, b"beta-gamma-delta".to_vec()));
+            assert_eq!(out_s[3], (VS_FRAME_EXIT, 9i32.to_le_bytes().to_vec()));
+        }
+
+        // 4. Header advertising > VS_FRAME_MAX_PAYLOAD is rejected immediately at byte 5.
+        let mut bogus_hdr = [0u8; VS_FRAME_HDR_SIZE + 8];
+        bogus_hdr[0] = VS_FRAME_STDOUT;
+        bogus_hdr[1..5].copy_from_slice(&((VS_FRAME_MAX_PAYLOAD + 1) as u32).to_le_bytes());
+        let mut dec_bad = VsockStreamDecoder::new();
+        let err = dec_bad.feed(&bogus_hdr, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(dec_bad.buf.len() <= VS_FRAME_HDR_SIZE);
     }
 }

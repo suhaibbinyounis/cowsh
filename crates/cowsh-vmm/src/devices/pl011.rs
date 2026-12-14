@@ -86,6 +86,11 @@ impl Pl011 {
         self.sink = sink;
     }
 
+    pub fn replace_sink(&mut self, sink: Box<dyn Write + Send>) -> Box<dyn Write + Send> {
+        let _ = self.sink.flush();
+        std::mem::replace(&mut self.sink, sink)
+    }
+
     pub fn push_rx(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

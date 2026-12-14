@@ -22,13 +22,17 @@ pub const DEFAULT_POOL_SIZE: usize = 4;
 pub const MAX_POOL_SIZE: usize = 64;
 
 const POOL_MAGIC: &[u8; 4] = b"CWPL";
-const PROTOCOL_VERSION: u8 = 3;
+const PROTOCOL_VERSION: u8 = 4;
 const WORKER_CHANNEL_FD: RawFd = 3;
 const READY_PIPE_FD: RawFd = 4;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
-const MAX_SCM_FDS: usize = 4;
+const MAX_SCM_FDS: usize = 8;
 const MAX_PENDING_CLIENTS: usize = 128;
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(250);
+
+const EXEC_FLAG_STDIN: u8 = 1 << 0;
+const EXEC_FLAG_SIGNAL_FD: u8 = 1 << 1;
+const EXEC_FLAG_RESIZE_FD: u8 = 1 << 2;
 
 const TRACE_CLIENT_TICKS_OFFSET: usize = 21;
 const TRACE_COORD_RECV_TICKS_OFFSET: usize = 29;
@@ -153,6 +157,8 @@ struct ExecRequest {
     rows: u16,
     cols: u16,
     enable_stdin: bool,
+    has_signal_fd: bool,
+    has_resize_fd: bool,
     timeout: Option<Duration>,
     trace_startup: bool,
     trace_client_ticks: u64,
@@ -173,6 +179,13 @@ impl ExecRequest {
             None => 0,
             Some(d) => d.as_millis().clamp(1, u64::MAX as u128) as u64,
         };
+        let mut flags = u8::from(self.enable_stdin);
+        if self.has_signal_fd {
+            flags |= EXEC_FLAG_SIGNAL_FD;
+        }
+        if self.has_resize_fd {
+            flags |= EXEC_FLAG_RESIZE_FD;
+        }
         let mut out = Vec::with_capacity(64 + cmd_bytes.len());
         out.extend_from_slice(POOL_MAGIC);
         out.push(PROTOCOL_VERSION);
@@ -180,7 +193,7 @@ impl ExecRequest {
         out.push(self.mode as u8);
         out.extend_from_slice(&self.rows.to_le_bytes());
         out.extend_from_slice(&self.cols.to_le_bytes());
-        out.push(u8::from(self.enable_stdin));
+        out.push(flags);
         out.extend_from_slice(&timeout_ms.to_le_bytes());
         out.push(u8::from(self.trace_startup));
         debug_assert_eq!(out.len(), TRACE_CLIENT_TICKS_OFFSET);
@@ -208,8 +221,9 @@ impl ExecRequest {
         Ok(out)
     }
 
-    /// Validates frame framing, sizes, and UTF-8 strings without heap allocations.
-    fn validate_payload(mut buf: &[u8]) -> io::Result<()> {
+    /// Validates frame framing, sizes, and UTF-8 strings without heap allocations, returning
+    /// the exact number of file descriptors the client must attach.
+    fn validate_payload(mut buf: &[u8]) -> io::Result<usize> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
             if b.len() < n {
                 return Err(io::Error::new(
@@ -224,7 +238,13 @@ impl ExecRequest {
         let _ = WakeMode::from_u8(take(&mut buf, 1)?[0])?;
         let _rows = take(&mut buf, 2)?;
         let _cols = take(&mut buf, 2)?;
-        let _enable_stdin = take(&mut buf, 1)?;
+        let flags = take(&mut buf, 1)?[0];
+        if (flags & !(EXEC_FLAG_STDIN | EXEC_FLAG_SIGNAL_FD | EXEC_FLAG_RESIZE_FD)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid pool exec flags",
+            ));
+        }
         let _timeout_ms = take(&mut buf, 8)?;
         let _trace_startup = take(&mut buf, 1)?;
         let _trace_client_ticks = take(&mut buf, 8)?;
@@ -247,7 +267,10 @@ impl ExecRequest {
                 "trailing bytes in pool exec request",
             ));
         }
-        Ok(())
+        let expected_fds = 4
+            + usize::from((flags & EXEC_FLAG_SIGNAL_FD) != 0)
+            + usize::from((flags & EXEC_FLAG_RESIZE_FD) != 0);
+        Ok(expected_fds)
     }
 
     fn decode_payload(mut buf: &[u8]) -> io::Result<Self> {
@@ -265,7 +288,10 @@ impl ExecRequest {
         let mode = WakeMode::from_u8(take(&mut buf, 1)?[0])?;
         let rows = u16::from_le_bytes(take(&mut buf, 2)?.try_into().unwrap());
         let cols = u16::from_le_bytes(take(&mut buf, 2)?.try_into().unwrap());
-        let enable_stdin = take(&mut buf, 1)?[0] != 0;
+        let flags = take(&mut buf, 1)?[0];
+        let enable_stdin = (flags & EXEC_FLAG_STDIN) != 0;
+        let has_signal_fd = (flags & EXEC_FLAG_SIGNAL_FD) != 0;
+        let has_resize_fd = (flags & EXEC_FLAG_RESIZE_FD) != 0;
         let timeout_ms = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
         let timeout = (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms));
         let trace_startup = take(&mut buf, 1)?[0] != 0;
@@ -296,6 +322,8 @@ impl ExecRequest {
             rows,
             cols,
             enable_stdin,
+            has_signal_fd,
+            has_resize_fd,
             timeout,
             trace_startup,
             trace_client_ticks,
@@ -1302,7 +1330,11 @@ impl Coordinator {
                 }
             }
             OP_EXEC => {
-                if fds.len() != 3 || ExecRequest::validate_payload(body).is_err() {
+                let Ok(expected_fds) = ExecRequest::validate_payload(body) else {
+                    let _ = send_frame(&client, &[RESP_ERROR]);
+                    return;
+                };
+                if fds.len() != expected_fds {
                     let _ = send_frame(&client, &[RESP_ERROR]);
                     return;
                 }
@@ -1334,12 +1366,17 @@ impl Coordinator {
                         .copy_from_slice(&coord_recv_ticks.to_le_bytes());
                 }
 
-                let pass_fds = [
-                    fds[0].as_raw_fd(),
-                    fds[1].as_raw_fd(),
-                    client.as_raw_fd(),
-                    fds[2].as_raw_fd(),
-                ];
+                let mut pass_fds = [-1 as RawFd; 7];
+                pass_fds[0] = fds[0].as_raw_fd();
+                pass_fds[1] = fds[1].as_raw_fd();
+                pass_fds[2] = fds[2].as_raw_fd();
+                pass_fds[3] = client.as_raw_fd();
+                pass_fds[4] = fds[3].as_raw_fd();
+                let mut pass_len = 5;
+                for extra in &fds[4..] {
+                    pass_fds[pass_len] = extra.as_raw_fd();
+                    pass_len += 1;
+                }
                 let mut dispatched = false;
                 while let Some(mut worker) = self.ready.pop_front() {
                     if worker.generation != self.generation {
@@ -1358,7 +1395,7 @@ impl Coordinator {
                             ..TRACE_COORD_DISPATCH_TICKS_OFFSET + 8]
                             .copy_from_slice(&dispatch_ticks.to_le_bytes());
                     }
-                    if send_frame_with_fds(&worker.sock, &frame, &pass_fds).is_ok() {
+                    if send_frame_with_fds(&worker.sock, &frame, &pass_fds[..pass_len]).is_ok() {
                         self.busy.push(BusyWorker {
                             child: worker.child,
                             supervisor: Some(worker.sock),
@@ -1773,16 +1810,17 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 
     let store = Store::open()?;
     let snapshot_dir = store.snapshot(snapshot_name)?;
-    let vm = match PrewarmedVm::prepare(&snapshot_dir, None) {
-        Ok(vm) => vm,
-        Err(err) => {
-            let mut msg = Vec::new();
-            msg.push(WORKER_ERR);
-            msg.extend_from_slice(err.to_string().as_bytes());
-            let _ = send_frame(&channel, &msg);
-            return Err(err);
-        }
-    };
+    let vm =
+        match PrewarmedVm::prepare_with_disk(&snapshot_dir, None, Some(&store.tmp_dir()), false) {
+            Ok(vm) => vm,
+            Err(err) => {
+                let mut msg = Vec::new();
+                msg.push(WORKER_ERR);
+                msg.extend_from_slice(err.to_string().as_bytes());
+                let _ = send_frame(&channel, &msg);
+                return Err(err);
+            }
+        };
 
     if send_frame(&channel, &[WORKER_READY]).is_err() {
         return Ok(());
@@ -1798,12 +1836,13 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
     let Ok((op, body)) = decode_header(&frame) else {
         return Ok(());
     };
-    if op != OP_EXEC || fds.len() != 4 {
+    if op != OP_EXEC || fds.len() < 5 {
         return Ok(());
     }
     let mut fds = fds.into_iter();
     let stdin_owned = fds.next().unwrap();
     let stdout_owned = fds.next().unwrap();
+    let stderr_owned = fds.next().unwrap();
     let client_owned = fds.next().unwrap();
     let cancel_owned = fds.next().unwrap();
     let client_sock = UnixStream::from(client_owned);
@@ -1815,6 +1854,14 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
             return Err(err);
         }
     };
+    let expected_extra = usize::from(req.has_signal_fd) + usize::from(req.has_resize_fd);
+    if fds.len() != expected_extra {
+        let err = io::Error::new(io::ErrorKind::InvalidData, "mismatched pool fd count");
+        send_error_reply(&client_sock, &err);
+        return Err(err);
+    }
+    let signal_owned = req.has_signal_fd.then(|| fds.next().unwrap());
+    let resize_owned = req.has_resize_fd.then(|| fds.next().unwrap());
 
     let mut entropy = [0u8; 64];
     if unsafe { libc::getentropy(entropy.as_mut_ptr().cast(), entropy.len()) } != 0 {
@@ -1842,15 +1889,22 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
 
     let trace_start = req.trace_startup.then(Instant::now);
     let stdout_file = File::from(stdout_owned);
+    let stderr_file = File::from(stderr_owned);
     if send_frame(&client_sock, &[RESP_DISPATCHED]).is_err() {
         // Client already disconnected before execution began; exit cleanly without starting guest.
         return Ok(());
     }
     let io_cfg = RunIo {
         stdout: Box::new(stdout_file),
+        stderr: Box::new(stderr_file),
         enable_stdin: req.enable_stdin,
         stdin_fd: Some(stdin_owned.as_raw_fd()),
         cancel_fds: vec![cancel_owned.as_raw_fd(), channel.as_raw_fd()],
+        signal_fd: signal_owned.as_ref().map(AsRawFd::as_raw_fd),
+        resize_fd: resize_owned.as_ref().map(AsRawFd::as_raw_fd),
+        cold_disk: None,
+        disk_tmp_dir: None,
+        keep_disk: false,
         timeout: req.timeout,
         trace_startup: trace_start,
     };
@@ -1888,6 +1942,8 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         }
     }
     drop(stdin_owned);
+    drop(signal_owned);
+    drop(resize_owned);
     Ok(())
 }
 
@@ -2325,12 +2381,16 @@ pub fn try_exec(
     env: &[String],
     stdin_fd: RawFd,
     stdout_fd: RawFd,
+    stderr_fd: RawFd,
     enable_stdin: bool,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     timeout: Option<Duration>,
     trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
     if unsafe { libc::fcntl(stdin_fd, libc::F_GETFD) } < 0
         || unsafe { libc::fcntl(stdout_fd, libc::F_GETFD) } < 0
+        || unsafe { libc::fcntl(stderr_fd, libc::F_GETFD) } < 0
     {
         return Ok(None);
     }
@@ -2344,7 +2404,10 @@ pub fn try_exec(
         env,
         stdin_fd,
         stdout_fd,
+        stderr_fd,
         enable_stdin,
+        signal_fd,
+        resize_fd,
         timeout,
         trace_startup,
     )
@@ -2375,6 +2438,8 @@ impl PoolClient {
             rows: 24,
             cols: 80,
             enable_stdin: false,
+            has_signal_fd: false,
+            has_resize_fd: false,
             timeout: None,
             trace_startup: false,
             trace_client_ticks: 0,
@@ -2395,8 +2460,17 @@ impl PoolClient {
     /// on a pool hit or `None` if the pool returned BUSY/STALE before executing.
     pub fn exec_once(&self) -> io::Result<Option<i32>> {
         let null_raw = self.null_fd.as_raw_fd();
-        exec_encoded_via_socket(&self.sock_path, &self.frame, null_raw, null_raw, false)
-            .map(|opt| opt.map(|o| o.exit_code))
+        exec_encoded_via_socket(
+            &self.sock_path,
+            &self.frame,
+            null_raw,
+            null_raw,
+            null_raw,
+            None,
+            None,
+            false,
+        )
+        .map(|opt| opt.map(|o| o.exit_code))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2406,6 +2480,7 @@ impl PoolClient {
         env: &[String],
         stdin_fd: Option<RawFd>,
         stdout_fd: RawFd,
+        stderr_fd: RawFd,
         enable_stdin: bool,
         timeout: Option<Duration>,
         trace_startup: bool,
@@ -2420,7 +2495,10 @@ impl PoolClient {
             env,
             stdin_raw,
             stdout_fd,
+            stderr_fd,
             enable_stdin,
+            None,
+            None,
             timeout,
             trace_startup,
         )
@@ -2437,7 +2515,10 @@ fn exec_via_socket(
     env: &[String],
     stdin_fd: RawFd,
     stdout_fd: RawFd,
+    stderr_fd: RawFd,
     enable_stdin: bool,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     timeout: Option<Duration>,
     trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
@@ -2448,6 +2529,8 @@ fn exec_via_socket(
         rows,
         cols,
         enable_stdin,
+        has_signal_fd: signal_fd.is_some(),
+        has_resize_fd: resize_fd.is_some(),
         timeout,
         trace_startup,
         trace_client_ticks,
@@ -2457,7 +2540,16 @@ fn exec_via_socket(
         env: env.to_vec(),
     }
     .encode_frame()?;
-    exec_encoded_via_socket(sock_path, &frame, stdin_fd, stdout_fd, trace_startup)
+    exec_encoded_via_socket(
+        sock_path,
+        &frame,
+        stdin_fd,
+        stdout_fd,
+        stderr_fd,
+        signal_fd,
+        resize_fd,
+        trace_startup,
+    )
 }
 
 fn format_hop_breakdown(
@@ -2498,11 +2590,15 @@ fn format_hop_breakdown(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_encoded_via_socket(
     sock_path: &Path,
     frame: &[u8],
     stdin_fd: RawFd,
     stdout_fd: RawFd,
+    stderr_fd: RawFd,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
     trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
     let stream = match UnixStream::connect(sock_path) {
@@ -2521,11 +2617,21 @@ fn exec_encoded_via_socket(
     };
 
     let (cancel_read, _cancel_write) = create_cancel_pipe()?;
-    if let Err(err) = send_frame_with_fds(
-        &stream,
-        frame,
-        &[stdin_fd, stdout_fd, cancel_read.as_raw_fd()],
-    ) {
+    let mut fds = [-1 as RawFd; 6];
+    fds[0] = stdin_fd;
+    fds[1] = stdout_fd;
+    fds[2] = stderr_fd;
+    fds[3] = cancel_read.as_raw_fd();
+    let mut fd_len = 4;
+    if let Some(sfd) = signal_fd {
+        fds[fd_len] = sfd;
+        fd_len += 1;
+    }
+    if let Some(rfd) = resize_fd {
+        fds[fd_len] = rfd;
+        fd_len += 1;
+    }
+    if let Err(err) = send_frame_with_fds(&stream, frame, &fds[..fd_len]) {
         if matches!(
             err.kind(),
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
@@ -2631,6 +2737,8 @@ mod tests {
             rows: 40,
             cols: 120,
             enable_stdin: true,
+            has_signal_fd: true,
+            has_resize_fd: false,
             timeout: Some(Duration::from_millis(2500)),
             trace_startup: true,
             trace_client_ticks: 111,
@@ -2658,6 +2766,8 @@ mod tests {
             rows: 24,
             cols: 80,
             enable_stdin: false,
+            has_signal_fd: false,
+            has_resize_fd: false,
             timeout: None,
             trace_startup: false,
             trace_client_ticks: 0,
@@ -2702,6 +2812,8 @@ mod tests {
             rows: 24,
             cols: 80,
             enable_stdin: false,
+            has_signal_fd: false,
+            has_resize_fd: false,
             timeout: None,
             trace_startup: false,
             trace_client_ticks: 0,

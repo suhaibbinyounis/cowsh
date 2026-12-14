@@ -1,6 +1,8 @@
 use std::io::{self, Read, Write};
 
 pub const FREEZE_MAGIC: &[u8; 8] = b"COWSHFRZ";
+pub const VSOCK_MAGIC: &[u8; 8] = b"COWSHVS1";
+pub const VSOCK_CONTROL_PORT: u32 = 1024;
 pub const MAILBOX_MAGIC: &[u8; 8] = b"COWSHMB1";
 pub const MAILBOX_DOORBELL: u8 = b'M';
 pub const MAILBOX_EXIT_DOORBELL: u8 = b'E';
@@ -8,6 +10,16 @@ pub const MAILBOX_WAKE_OFFSET: usize = 64;
 const WAKE_MAGIC: &[u8; 8] = b"COWSHWK1";
 const EXIT_MAGIC: &[u8; 8] = b"COWSHEX1";
 const MAX_PACKET_SIZE: usize = 4 * 1024 * 1024;
+
+pub const VS_FRAME_HDR_SIZE: usize = 5;
+pub const VS_FRAME_WAKE: u8 = 1;
+pub const VS_FRAME_STDIN: u8 = 2;
+pub const VS_FRAME_STDIN_EOF: u8 = 3;
+pub const VS_FRAME_SIGNAL: u8 = 4;
+pub const VS_FRAME_RESIZE: u8 = 5;
+pub const VS_FRAME_STDOUT: u8 = 6;
+pub const VS_FRAME_STDERR: u8 = 7;
+pub const VS_FRAME_EXIT: u8 = 8;
 
 #[derive(Debug)]
 pub struct WakePacket {
@@ -119,6 +131,229 @@ pub fn write_exit(writer: &mut impl Write, code: i32) -> io::Result<()> {
     writer.flush()
 }
 
+pub fn write_vsock_frame_fd(fd: libc::c_int, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let mut hdr = [0u8; VS_FRAME_HDR_SIZE];
+    hdr[0] = kind;
+    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    let mut hdr_off = 0usize;
+    let mut pay_off = 0usize;
+    while hdr_off < hdr.len() || pay_off < payload.len() {
+        let mut iov = [
+            libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            },
+            libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            },
+        ];
+        let mut iovcnt = 0;
+        if hdr_off < hdr.len() {
+            iov[iovcnt] = libc::iovec {
+                iov_base: hdr[hdr_off..].as_ptr() as *mut libc::c_void,
+                iov_len: hdr.len() - hdr_off,
+            };
+            iovcnt += 1;
+        }
+        if pay_off < payload.len() {
+            iov[iovcnt] = libc::iovec {
+                iov_base: payload[pay_off..].as_ptr() as *mut libc::c_void,
+                iov_len: payload.len() - pay_off,
+            };
+            iovcnt += 1;
+        }
+        let rc = unsafe { libc::writev(fd, iov.as_ptr(), iovcnt as libc::c_int) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "vsock writev returned 0",
+            ));
+        }
+        let mut written = rc as usize;
+        if hdr_off < hdr.len() {
+            let take = written.min(hdr.len() - hdr_off);
+            hdr_off += take;
+            written -= take;
+        }
+        if written > 0 && pay_off < payload.len() {
+            let take = written.min(payload.len() - pay_off);
+            pay_off += take;
+        }
+    }
+    Ok(())
+}
+
+pub fn read_vsock_frame_blocking(fd: libc::c_int) -> io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; VS_FRAME_HDR_SIZE];
+    read_exact_fd(fd, &mut hdr)?;
+    let kind = hdr[0];
+    let len = u32::from_le_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    if len > MAX_PACKET_SIZE {
+        return Err(invalid("vsock frame exceeds maximum payload size"));
+    }
+    let mut payload = Vec::new();
+    payload
+        .try_reserve(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "vsock OOM"))?;
+    payload.resize(len, 0);
+    read_exact_fd(fd, &mut payload)?;
+    Ok((kind, payload))
+}
+
+fn read_exact_fd(fd: libc::c_int, mut dst: &mut [u8]) -> io::Result<()> {
+    while !dst.is_empty() {
+        let rc = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF on vsock control stream",
+            ));
+        }
+        dst = &mut dst[rc as usize..];
+    }
+    Ok(())
+}
+
+fn parse_vsock_header(bytes: &[u8]) -> io::Result<(u8, usize)> {
+    debug_assert!(bytes.len() >= VS_FRAME_HDR_SIZE);
+    let kind = bytes[0];
+    let payload_len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    if payload_len > MAX_PACKET_SIZE {
+        return Err(invalid("vsock frame exceeds maximum payload size"));
+    }
+    Ok((kind, payload_len))
+}
+
+#[derive(Default)]
+pub struct VsockStreamDecoder {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl VsockStreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset_if_empty(&mut self) {
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        }
+    }
+
+    fn append_checked(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.reset_if_empty();
+        if self.offset >= 4096 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        self.buf
+            .try_reserve(data.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "vsock buffer OOM"))?;
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Incrementally feeds incoming bytes into the frame stream and invokes `on_frame`
+    /// as each frame completes, keeping buffered bytes bounded to a single max frame.
+    pub fn feed<F>(&mut self, mut data: &[u8], mut on_frame: F) -> io::Result<()>
+    where
+        F: FnMut(u8, Vec<u8>) -> io::Result<()>,
+    {
+        while !data.is_empty() {
+            self.reset_if_empty();
+            let avail = self.buf.len() - self.offset;
+            if avail == 0 && data.len() >= VS_FRAME_HDR_SIZE {
+                let (kind, payload_len) = parse_vsock_header(data)?;
+                let total = VS_FRAME_HDR_SIZE + payload_len;
+                if data.len() >= total {
+                    let mut payload = Vec::new();
+                    payload
+                        .try_reserve(payload_len)
+                        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "vsock OOM"))?;
+                    payload.extend_from_slice(&data[VS_FRAME_HDR_SIZE..total]);
+                    on_frame(kind, payload)?;
+                    data = &data[total..];
+                    continue;
+                }
+            }
+
+            if avail < VS_FRAME_HDR_SIZE {
+                let take = (VS_FRAME_HDR_SIZE - avail).min(data.len());
+                self.append_checked(&data[..take])?;
+                data = &data[take..];
+                if self.buf.len() - self.offset < VS_FRAME_HDR_SIZE {
+                    break;
+                }
+            }
+
+            let (_kind, payload_len) = parse_vsock_header(&self.buf[self.offset..])?;
+            let total = VS_FRAME_HDR_SIZE + payload_len;
+            let avail = self.buf.len() - self.offset;
+            if avail < total && !data.is_empty() {
+                let take = (total - avail).min(data.len());
+                self.append_checked(&data[..take])?;
+                data = &data[take..];
+            }
+            if self.buf.len() - self.offset >= total {
+                if let Some((kind, payload)) = self.next_frame()? {
+                    on_frame(kind, payload)?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn next_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let avail = self.buf.len().saturating_sub(self.offset);
+        if avail < VS_FRAME_HDR_SIZE {
+            return Ok(None);
+        }
+        let (kind, payload_len) = parse_vsock_header(&self.buf[self.offset..])?;
+        let frame_len = VS_FRAME_HDR_SIZE + payload_len;
+        if avail < frame_len {
+            return Ok(None);
+        }
+        let start = self.offset + VS_FRAME_HDR_SIZE;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve(payload_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "vsock OOM"))?;
+        payload.extend_from_slice(&self.buf[start..start + payload_len]);
+        self.offset += frame_len;
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        Ok(Some((kind, payload)))
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
@@ -177,5 +412,48 @@ impl<'a> Cursor<'a> {
     }
     fn is_empty(&self) -> bool {
         self.offset == self.bytes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VS_FRAME_HDR_SIZE + payload.len());
+        out.push(kind);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn guest_vsock_decoder_feed_bounds_buffer_at_max_frame() {
+        let max_payload = vec![0x7au8; MAX_PACKET_SIZE];
+        let mut stream = encode_frame(VS_FRAME_STDIN, &max_payload);
+        stream.extend_from_slice(&encode_frame(VS_FRAME_STDIN_EOF, &[]));
+        let split1 = VS_FRAME_HDR_SIZE + MAX_PACKET_SIZE - 2;
+        let frame1_total = VS_FRAME_HDR_SIZE + MAX_PACKET_SIZE;
+
+        let mut dec = VsockStreamDecoder::new();
+        let mut got = Vec::new();
+        dec.feed(&stream[..split1], |k, p| {
+            got.push((k, p.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(got.is_empty());
+        assert!(dec.buf.len() <= frame1_total);
+
+        dec.feed(&stream[split1..], |k, p| {
+            got.push((k, p.len()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![(VS_FRAME_STDIN, MAX_PACKET_SIZE), (VS_FRAME_STDIN_EOF, 0)]
+        );
+        assert_eq!(dec.buf.len(), 0);
     }
 }

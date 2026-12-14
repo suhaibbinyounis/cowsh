@@ -154,6 +154,10 @@ impl GuestMemory {
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.size) }
     }
 
+    pub fn validate_ipa_range(&self, ipa: u64, len: usize) -> io::Result<()> {
+        self.checked_offset(ipa, len).map(|_| ())
+    }
+
     pub fn write_at_ipa(&mut self, ipa: u64, data: &[u8]) -> io::Result<()> {
         let off = self.checked_offset(ipa, data.len())?;
         self.as_mut_slice()[off..off + data.len()].copy_from_slice(data);

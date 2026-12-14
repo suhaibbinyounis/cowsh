@@ -32,6 +32,8 @@ test-smoke:
 
 test-e2e:
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_vsock_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_blk_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
 
 test-release-pool: build
