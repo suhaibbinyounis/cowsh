@@ -31,6 +31,7 @@ const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 const SECTOR_SIZE: u64 = 512;
 const DEFAULT_BLK_SIZE: u32 = 4096;
 const DEFAULT_SEG_MAX: u32 = 126;
+const MAX_BLK_IO_BYTES: usize = 8 * 1024 * 1024;
 const BLK_REQ_HDR_LEN: usize = 16;
 const BLK_CONFIG_LEN: usize = 32;
 const BLK_DEVICE_ID: &[u8; 20] = b"cowsh-virtio-blk\0\0\0\0";
@@ -188,13 +189,15 @@ impl VirtioBlk {
         mem: &mut GuestMemory,
         chain: &crate::devices::virtio_queue::VirtqChain,
     ) -> io::Result<u32> {
-        let total_w = chain.total_writable();
+        let total_w = chain.checked_total_writable()?;
         if total_w == 0 {
             return Ok(0);
         }
         let mut scratch = std::mem::take(&mut self.scratch_req);
         scratch.clear();
-        if let Err(err) = chain.read_all(mem, &mut scratch) {
+        if let Err(err) =
+            chain.read_all_bounded(mem, &mut scratch, BLK_REQ_HDR_LEN + MAX_BLK_IO_BYTES)
+        {
             self.scratch_req = scratch;
             return Err(err);
         }
@@ -210,12 +213,20 @@ impl VirtioBlk {
             VIRTIO_BLK_T_IN => {
                 let data_len = total_w - 1;
                 if scratch.len() != BLK_REQ_HDR_LEN
+                    || data_len > MAX_BLK_IO_BYTES
                     || !data_len.is_multiple_of(SECTOR_SIZE as usize)
                 {
                     chain.write_last_byte(mem, VIRTIO_BLK_S_IOERR)?;
                     Ok(1)
                 } else if let Some(byte_off) = checked_disk_range(sector, data_len, self.disk_len) {
                     let mut data_buf = std::mem::take(&mut self.scratch_data);
+                    data_buf.clear();
+                    data_buf.try_reserve(data_len).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "virtio-blk read buffer allocation failed",
+                        )
+                    })?;
                     data_buf.resize(data_len, 0);
                     let io_ok = self
                         .backing
@@ -578,6 +589,19 @@ mod tests {
         post_avail(&mut mem, q_base, 3, 8);
         blk.write(0x050, 4, 0);
         blk.process(&mut mem).unwrap();
+        mem.read_at_ipa(status_ipa, &mut st).unwrap();
+        assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
+
+        // Oversized IN request exceeding MAX_BLK_IO_BYTES returns IOERR without panicking/OOM.
+        in_hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+        mem.write_at_ipa(hdr_ipa, &in_hdr).unwrap();
+        mem.write_at_ipa(status_ipa, &[0xff]).unwrap();
+        let big_chain = crate::devices::virtio_queue::VirtqChain {
+            head_index: 0,
+            readable: vec![(hdr_ipa, 16)],
+            writable: vec![(read_ipa, (MAX_BLK_IO_BYTES + 512) as u32), (status_ipa, 1)],
+        };
+        assert_eq!(blk.handle_chain(&mut mem, &big_chain).unwrap(), 1);
         mem.read_at_ipa(status_ipa, &mut st).unwrap();
         assert_eq!(st[0], VIRTIO_BLK_S_IOERR);
 

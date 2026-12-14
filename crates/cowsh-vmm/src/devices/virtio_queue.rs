@@ -8,6 +8,8 @@ pub const VRING_DESC_F_WRITE: u16 = 2;
 pub const VRING_DESC_F_INDIRECT: u16 = 4;
 const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
 const DESC_SIZE: u64 = 16;
+pub const MAX_VIRTQ_INDIRECT_DESCS: u16 = 1024;
+pub const MAX_VIRTQ_CHAIN_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VirtqueueState {
@@ -52,17 +54,55 @@ pub struct VirtqChain {
 }
 
 impl VirtqChain {
+    pub fn checked_total_readable(&self) -> io::Result<usize> {
+        checked_segment_total(&self.readable)
+    }
+
+    pub fn checked_total_writable(&self) -> io::Result<usize> {
+        checked_segment_total(&self.writable)
+    }
+
     pub fn total_readable(&self) -> usize {
-        self.readable.iter().map(|&(_, l)| l as usize).sum()
+        self.readable
+            .iter()
+            .fold(0usize, |acc, &(_, l)| acc.saturating_add(l as usize))
     }
 
     pub fn total_writable(&self) -> usize {
-        self.writable.iter().map(|&(_, l)| l as usize).sum()
+        self.writable
+            .iter()
+            .fold(0usize, |acc, &(_, l)| acc.saturating_add(l as usize))
     }
 
     pub fn read_all(&self, mem: &GuestMemory, out: &mut Vec<u8>) -> io::Result<()> {
+        self.read_all_bounded(mem, out, MAX_VIRTQ_CHAIN_BYTES)
+    }
+
+    pub fn read_all_bounded(
+        &self,
+        mem: &GuestMemory,
+        out: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> io::Result<()> {
+        let total = self.checked_total_readable()?;
+        if total > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("virtqueue readable chain {total} bytes exceeds limit {max_bytes}"),
+            ));
+        }
+        for &(addr, len) in &self.readable {
+            let len = usize::try_from(len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "virtq len overflow"))?;
+            mem.validate_ipa_range(addr, len)?;
+        }
         out.clear();
-        out.reserve(self.total_readable());
+        out.try_reserve(total).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "virtqueue read buffer allocation failed",
+            )
+        })?;
         for &(addr, len) in &self.readable {
             let start = out.len();
             out.resize(start + len as usize, 0);
@@ -72,15 +112,16 @@ impl VirtqChain {
     }
 
     pub fn write_slices(&self, mem: &mut GuestMemory, slices: &[&[u8]]) -> io::Result<usize> {
-        let total: usize = slices.iter().map(|s| s.len()).sum();
-        if total > self.total_writable() {
+        let total = slices.iter().try_fold(0usize, |acc, s| {
+            acc.checked_add(s.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "virtqueue write len overflow")
+            })
+        })?;
+        let total_writable = self.checked_total_writable()?;
+        if total > total_writable {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                format!(
-                    "virtqueue writable chain {} bytes < payload {} bytes",
-                    self.total_writable(),
-                    total
-                ),
+                format!("virtqueue writable chain {total_writable} bytes < payload {total} bytes"),
             ));
         }
         let mut seg_idx = 0usize;
@@ -217,13 +258,21 @@ impl Virtqueue {
         let mut writable = Vec::with_capacity(2);
         let first = RawDesc::read(mem, self.desc_addr, head_index)?;
         if (first.flags & VRING_DESC_F_INDIRECT) != 0 {
-            let count = (first.len as u64) / DESC_SIZE;
-            if count == 0 || !u64::from(first.len).is_multiple_of(DESC_SIZE) || count > 1024 {
+            let byte_len = u64::from(first.len);
+            let count = byte_len / DESC_SIZE;
+            if count == 0
+                || !byte_len.is_multiple_of(DESC_SIZE)
+                || count > u64::from(MAX_VIRTQ_INDIRECT_DESCS)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid indirect virtqueue descriptor table",
                 ));
             }
+            let table_bytes = usize::try_from(byte_len).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "indirect table len overflow")
+            })?;
+            mem.validate_ipa_range(first.addr, table_bytes)?;
             let table_num = count as u16;
             walk_table(mem, first.addr, table_num, 0, &mut readable, &mut writable)?;
         } else {
@@ -272,6 +321,20 @@ impl Virtqueue {
     }
 }
 
+fn checked_segment_total(segs: &[(u64, u32)]) -> io::Result<usize> {
+    segs.iter().try_fold(0usize, |acc, &(_, len)| {
+        let len = usize::try_from(len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "virtqueue descriptor overflow")
+        })?;
+        acc.checked_add(len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "virtqueue aggregate length overflow",
+            )
+        })
+    })
+}
+
 fn walk_table(
     mem: &GuestMemory,
     table_addr: u64,
@@ -282,6 +345,8 @@ fn walk_table(
 ) -> io::Result<()> {
     let mut idx = start_idx;
     let mut steps = 0u16;
+    let mut total_r = 0usize;
+    let mut total_w = 0usize;
     loop {
         if idx >= table_num || steps >= table_num {
             return Err(io::Error::new(
@@ -297,9 +362,34 @@ fn walk_table(
                 "nested indirect virtqueue descriptors are invalid",
             ));
         }
+        let len = usize::try_from(desc.len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "virtqueue descriptor length overflow",
+            )
+        })?;
+        mem.validate_ipa_range(desc.addr, len)?;
         if (desc.flags & VRING_DESC_F_WRITE) != 0 {
+            total_w = total_w.checked_add(len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "virtqueue write len overflow")
+            })?;
+            if total_w > mem.size() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "virtqueue writable chain exceeds guest RAM size",
+                ));
+            }
             writable.push((desc.addr, desc.len));
         } else {
+            total_r = total_r.checked_add(len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "virtqueue read len overflow")
+            })?;
+            if total_r > mem.size() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "virtqueue readable chain exceeds guest RAM size",
+                ));
+            }
             readable.push((desc.addr, desc.len));
         }
         if (desc.flags & VRING_DESC_F_NEXT) == 0 {
@@ -378,5 +468,67 @@ mod tests {
         mem.read_at_ipa(buf_w, &mut got_w).unwrap();
         assert_eq!(&got_w, b"REPLY_OK");
         assert_eq!(read_u16(&mem, device_addr + 2).unwrap(), 1);
+    }
+
+    #[test]
+    fn rejects_out_of_ram_and_oversized_descriptor_chains_before_allocation() {
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, 1024 * 1024).unwrap();
+        let desc_addr = RAM_BASE + 0x1_0000;
+        let driver_addr = RAM_BASE + 0x1_1000;
+        let device_addr = RAM_BASE + 0x1_2000;
+
+        // 1. Descriptor claiming 0xFFFF_FFFF bytes must fail at pop_avail before any Vec reserve.
+        let mut bogus = [0u8; 16];
+        bogus[0..8].copy_from_slice(&(RAM_BASE + 0x2_0000).to_le_bytes());
+        bogus[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        mem.write_at_ipa(desc_addr, &bogus).unwrap();
+        mem.write_at_ipa(driver_addr + 2, &1u16.to_le_bytes())
+            .unwrap();
+        mem.write_at_ipa(driver_addr + 4, &0u16.to_le_bytes())
+            .unwrap();
+
+        let mut vq = Virtqueue::new(8);
+        vq.num = 8;
+        vq.ready = true;
+        vq.desc_addr = desc_addr;
+        vq.driver_addr = driver_addr;
+        vq.device_addr = device_addr;
+
+        assert_eq!(
+            vq.pop_avail(&mem).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 2. Repeated in-RAM descriptors summing > RAM size must fail in walk_table.
+        let half_ram = (512 * 1024 + 64) as u32;
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&(RAM_BASE + 0x2_0000).to_le_bytes());
+        d0[8..12].copy_from_slice(&half_ram.to_le_bytes());
+        d0[12..14].copy_from_slice(&VRING_DESC_F_NEXT.to_le_bytes());
+        d0[14..16].copy_from_slice(&1u16.to_le_bytes());
+        let mut d1 = [0u8; 16];
+        d1[0..8].copy_from_slice(&(RAM_BASE + 0x2_0000).to_le_bytes());
+        d1[8..12].copy_from_slice(&half_ram.to_le_bytes());
+        mem.write_at_ipa(desc_addr, &d0).unwrap();
+        mem.write_at_ipa(desc_addr + 16, &d1).unwrap();
+        mem.write_at_ipa(driver_addr + 2, &2u16.to_le_bytes())
+            .unwrap();
+        mem.write_at_ipa(driver_addr + 6, &0u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            vq.pop_avail(&mem).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Valid in-RAM chain exceeding custom read_all_bounded limit fails cleanly with capacity unchanged.
+        let chain = VirtqChain {
+            head_index: 0,
+            readable: vec![(RAM_BASE + 0x2_0000, 4096)],
+            writable: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let err = chain.read_all_bounded(&mem, &mut out, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(out.capacity(), 0);
     }
 }

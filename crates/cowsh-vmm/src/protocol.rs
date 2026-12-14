@@ -51,6 +51,32 @@ impl VsockStreamDecoder {
         }
     }
 
+    pub fn try_push(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.offset == self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+        }
+        let max_buf = VS_FRAME_HDR_SIZE + VS_FRAME_MAX_PAYLOAD;
+        let current = self.buf.len().saturating_sub(self.offset);
+        if current.checked_add(data.len()).is_none_or(|n| n > max_buf) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vsock inbound stream buffer exceeds maximum frame size",
+            ));
+        }
+        self.buf.try_reserve(data.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "vsock stream buffer allocation failed",
+            )
+        })?;
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
     pub fn next_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
         let avail = self.buf.len().saturating_sub(self.offset);
         if avail < VS_FRAME_HDR_SIZE {

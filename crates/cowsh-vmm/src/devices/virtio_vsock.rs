@@ -30,6 +30,8 @@ const VIRTIO_VSOCK_HDR_LEN: usize = 44;
 const HOST_BUF_ALLOC: u32 = 256 * 1024;
 const CREDIT_UPDATE_THRESHOLD: u32 = 64 * 1024;
 const MAX_RX_CHUNK: usize = 32 * 1024;
+const MAX_VSOCK_TX_BYTES: usize = VIRTIO_VSOCK_HDR_LEN + 256 * 1024;
+const MAX_PENDING_CTRL: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnState {
@@ -205,13 +207,35 @@ impl VirtioVsock {
         self.work_pending = false;
     }
 
+    fn push_ctrl(&mut self, pkt: VsockHdr) -> io::Result<()> {
+        if pkt.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
+            self.last_advertised_fwd_cnt = pkt.fwd_cnt;
+            if let Some(existing) = self
+                .pending_ctrl
+                .iter_mut()
+                .find(|p| p.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE && p.dst_port == pkt.dst_port)
+            {
+                existing.fwd_cnt = pkt.fwd_cnt;
+                existing.buf_alloc = pkt.buf_alloc;
+                return Ok(());
+            }
+        }
+        if self.pending_ctrl.len() >= MAX_PENDING_CTRL {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vsock pending control queue exceeded limit",
+            ));
+        }
+        self.pending_ctrl.push_back(pkt);
+        Ok(())
+    }
+
     pub fn start_session(&mut self, host_port: u32, guest_port: u32) {
         self.reset_session();
         self.host_port = host_port;
         self.guest_port = guest_port;
         self.conn_state = ConnState::Connecting;
-        self.pending_ctrl
-            .push_back(self.ctrl_hdr(VIRTIO_VSOCK_OP_REQUEST, 0));
+        let _ = self.push_ctrl(self.ctrl_hdr(VIRTIO_VSOCK_OP_REQUEST, 0));
         self.work_pending = true;
     }
 
@@ -286,7 +310,7 @@ impl VirtioVsock {
         while let Some(chain) = self.queues[1].pop_avail(mem)? {
             let mut scratch = std::mem::take(&mut self.scratch_tx);
             scratch.clear();
-            let read_res = chain.read_all(mem, &mut scratch);
+            let read_res = chain.read_all_bounded(mem, &mut scratch, MAX_VSOCK_TX_BYTES);
             if let Err(err) = read_res {
                 self.scratch_tx = scratch;
                 return Err(err);
@@ -299,7 +323,10 @@ impl VirtioVsock {
                 continue;
             };
             let payload_len = hdr.len as usize;
-            let payload_end = VIRTIO_VSOCK_HDR_LEN.saturating_add(payload_len);
+            let Some(payload_end) = VIRTIO_VSOCK_HDR_LEN.checked_add(payload_len) else {
+                self.scratch_tx = scratch;
+                continue;
+            };
             if payload_end > scratch.len() {
                 self.scratch_tx = scratch;
                 continue;
@@ -314,13 +341,16 @@ impl VirtioVsock {
         }
 
         // 2. Deliver pending control packets to guest RX queue (queue 0).
-        while let Some(pkt) = self.pending_ctrl.front().copied() {
+        while let Some(mut pkt) = self.pending_ctrl.front().copied() {
             let Some(chain) = self.queues[0].pop_avail(mem)? else {
                 break;
             };
-            self.pending_ctrl.pop_front();
+            if pkt.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
+                pkt.fwd_cnt = self.host_fwd_cnt;
+            }
             let raw = pkt.encode();
             let written = chain.write_slices(mem, &[&raw])?;
+            self.pending_ctrl.pop_front();
             self.last_advertised_fwd_cnt = pkt.fwd_cnt;
             if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
                 need_irq = true;
@@ -337,7 +367,7 @@ impl VirtioVsock {
             let Some(chain) = self.queues[0].pop_avail(mem)? else {
                 break;
             };
-            let cap = chain.total_writable();
+            let cap = chain.checked_total_writable()?;
             if cap <= VIRTIO_VSOCK_HDR_LEN {
                 if self.queues[0].push_used(mem, chain.head_index, 0)? {
                     need_irq = true;
@@ -355,7 +385,12 @@ impl VirtioVsock {
                 break;
             }
             self.scratch_rx.clear();
-            self.scratch_rx.reserve(max_chunk);
+            self.scratch_rx.try_reserve(max_chunk).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "vsock rx scratch buffer allocation failed",
+                )
+            })?;
             for _ in 0..max_chunk {
                 if let Some(b) = self.outbound_stream.pop_front() {
                     self.scratch_rx.push(b);
@@ -407,7 +442,7 @@ impl VirtioVsock {
                     buf_alloc: 0,
                     fwd_cnt: 0,
                 };
-                self.pending_ctrl.push_back(rst);
+                self.push_ctrl(rst)?;
             }
             return Ok(());
         }
@@ -425,7 +460,7 @@ impl VirtioVsock {
                 self.guest_fwd_cnt = hdr.fwd_cnt;
                 if self.conn_state == ConnState::Connected && !payload.is_empty() {
                     self.host_fwd_cnt = self.host_fwd_cnt.wrapping_add(payload.len() as u32);
-                    self.inbound_decoder.push(payload);
+                    self.inbound_decoder.try_push(payload)?;
                     while let Some((kind, frame)) = self.inbound_decoder.next_frame()? {
                         match kind {
                             VS_FRAME_STDOUT => {
@@ -451,8 +486,7 @@ impl VirtioVsock {
                     if self.host_fwd_cnt.wrapping_sub(self.last_advertised_fwd_cnt)
                         >= CREDIT_UPDATE_THRESHOLD
                     {
-                        self.pending_ctrl
-                            .push_back(self.ctrl_hdr(VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0));
+                        self.push_ctrl(self.ctrl_hdr(VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0))?;
                     }
                 }
             }
@@ -463,13 +497,11 @@ impl VirtioVsock {
             VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
                 self.guest_buf_alloc = hdr.buf_alloc;
                 self.guest_fwd_cnt = hdr.fwd_cnt;
-                self.pending_ctrl
-                    .push_back(self.ctrl_hdr(VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0));
+                self.push_ctrl(self.ctrl_hdr(VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0))?;
             }
             VIRTIO_VSOCK_OP_SHUTDOWN => {
                 if self.conn_state == ConnState::Connected {
-                    self.pending_ctrl
-                        .push_back(self.ctrl_hdr(VIRTIO_VSOCK_OP_RST, 0));
+                    self.push_ctrl(self.ctrl_hdr(VIRTIO_VSOCK_OP_RST, 0))?;
                     self.conn_state = ConnState::Closed;
                 }
             }
@@ -771,5 +803,108 @@ mod tests {
         assert_eq!(&*out_buf.lock().unwrap(), b"hi\n");
         assert_eq!(&*err_buf.lock().unwrap(), b"err\n");
         assert_eq!(vsock.exit_code(), Some(3));
+    }
+
+    #[test]
+    fn vsock_coalesces_credit_updates_and_caps_tx_and_ctrl_queues() {
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        let mut vsock = VirtioVsock::new(
+            Box::new(SharedBuf(Arc::clone(&out_buf))),
+            Box::new(SharedBuf(Arc::clone(&err_buf))),
+        );
+        vsock.start_session(50_000, 1024);
+        vsock
+            .handle_guest_packet(
+                VsockHdr {
+                    src_cid: VIRTIO_VSOCK_GUEST_CID,
+                    dst_cid: VIRTIO_VSOCK_HOST_CID,
+                    src_port: 1024,
+                    dst_port: 50_000,
+                    len: 0,
+                    type_: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_RESPONSE,
+                    flags: 0,
+                    buf_alloc: 65536,
+                    fwd_cnt: 0,
+                },
+                &[],
+            )
+            .unwrap();
+
+        // Repeated credit requests collapse instead of flooding pending_ctrl.
+        for fwd in 0..10 {
+            vsock
+                .handle_guest_packet(
+                    VsockHdr {
+                        src_cid: VIRTIO_VSOCK_GUEST_CID,
+                        dst_cid: VIRTIO_VSOCK_HOST_CID,
+                        src_port: 1024,
+                        dst_port: 50_000,
+                        len: 0,
+                        type_: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: VIRTIO_VSOCK_OP_CREDIT_REQUEST,
+                        flags: 0,
+                        buf_alloc: 65536,
+                        fwd_cnt: fwd,
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        let credit_updates = vsock
+            .pending_ctrl
+            .iter()
+            .filter(|p| p.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE)
+            .count();
+        assert_eq!(credit_updates, 1);
+
+        // Oversized TX chain above MAX_VSOCK_TX_BYTES must fail cleanly before allocation.
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, 1024 * 1024).unwrap();
+        let tx_ring = RAM_BASE + 0x2_0000;
+        vsock.queues[1].num = 8;
+        vsock.queues[1].ready = true;
+        vsock.queues[1].desc_addr = tx_ring;
+        vsock.queues[1].driver_addr = tx_ring + 0x1000;
+        vsock.queues[1].device_addr = tx_ring + 0x2000;
+        let big_buf = RAM_BASE + 0x4_0000;
+        let bogus_len = (MAX_VSOCK_TX_BYTES + 1024) as u32;
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&big_buf.to_le_bytes());
+        desc[8..12].copy_from_slice(&bogus_len.to_le_bytes());
+        mem.write_at_ipa(tx_ring, &desc).unwrap();
+        mem.write_at_ipa(tx_ring + 0x1002, &1u16.to_le_bytes())
+            .unwrap();
+        mem.write_at_ipa(tx_ring + 0x1004, &0u16.to_le_bytes())
+            .unwrap();
+
+        let err = vsock.process(&mut mem).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Flooding unmatched connection requests must hit MAX_PENDING_CTRL without growing unbounded.
+        let mut hit_limit = false;
+        for port in 2000..(2000 + MAX_PENDING_CTRL as u32 + 16) {
+            if let Err(err) = vsock.handle_guest_packet(
+                VsockHdr {
+                    src_cid: VIRTIO_VSOCK_GUEST_CID,
+                    dst_cid: VIRTIO_VSOCK_HOST_CID,
+                    src_port: port,
+                    dst_port: 9999,
+                    len: 0,
+                    type_: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_REQUEST,
+                    flags: 0,
+                    buf_alloc: 65536,
+                    fwd_cnt: 0,
+                },
+                &[],
+            ) {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                hit_limit = true;
+                break;
+            }
+        }
+        assert!(hit_limit, "expected MAX_PENDING_CTRL cap to trigger");
+        assert!(vsock.pending_ctrl.len() <= MAX_PENDING_CTRL);
     }
 }
