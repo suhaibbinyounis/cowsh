@@ -941,11 +941,16 @@ fn pump_vsock_child(
                     )
                 };
                 if n > 0 {
-                    decoder.push(&io_buf[..n as usize]);
-                    while let Some((kind, frame)) = decoder.next_frame()? {
+                    decoder.feed(&io_buf[..n as usize], |kind, frame| {
                         match kind {
                             VS_FRAME_STDIN => {
                                 if stdin_wr.is_some() || pty_master.is_some() {
+                                    stdin_buf.try_reserve(frame.len()).map_err(|_| {
+                                        io::Error::new(
+                                            io::ErrorKind::OutOfMemory,
+                                            "guest stdin buffer allocation failed",
+                                        )
+                                    })?;
                                     stdin_buf.extend(frame);
                                 }
                             }
@@ -972,7 +977,8 @@ fn pump_vsock_child(
                             }
                             _ => {}
                         }
-                    }
+                        Ok(())
+                    })?;
                 } else if n == 0 {
                     conn_eof = true;
                     break;
