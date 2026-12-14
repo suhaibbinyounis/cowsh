@@ -138,7 +138,7 @@ All runtime artifacts live under `$COWSH_HOME` (default `~/.cowsh/`).
 │   └── default/                  # Named snapshots
 │       ├── manifest.json         # Format/device/GIC compatibility, SHA-256 hashes, optional disk metadata
 │       ├── base.mem              # Sparse guest RAM (mapped MAP_PRIVATE on thaw)
-│       ├── base.state            # COWSHST6 vCPU, vTimer, GIC, mailbox, PL011, and VirtIO state
+│       ├── base.state            # COWSHST7 SMP vCPU, vTimer, GIC, mailbox, PL011, and VirtIO state
 │       └── base.ext4             # Optional base ext4 image (cloned via APFS clonefile on thaw)
 ├── run/                          # Coordinator socket, PID, and lock files when pool mode is active
 └── tmp/                          # Preserved `--keep-disk` clones (`run-*.ext4`; non-kept clones are unlinked on open)

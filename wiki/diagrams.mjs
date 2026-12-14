@@ -17,21 +17,21 @@ export function renderDiagram(name) {
 
 function statsHero() {
   return `
-<div class="stat-grid" role="region" aria-label="Measured Apple M4 latency summary (v0.2.0)">
+<div class="stat-grid" role="region" aria-label="Measured Apple M4 latency summary (v0.3.0)">
   <div class="stat-card">
-    <span class="stat-value">7.6 ms</span>
+    <span class="stat-value">14.6 ms</span>
     <span class="stat-label">Daemonless CoW thaw</span>
-    <span class="stat-sub">7.3x faster than cold</span>
+    <span class="stat-sub">5.1x faster than cold</span>
   </div>
   <div class="stat-card stat-card-accent">
-    <span class="stat-value">1.4 ms</span>
+    <span class="stat-value">3.9 ms</span>
     <span class="stat-label">Pooled direct socket</span>
-    <span class="stat-sub">4.1 ms pooled CLI</span>
+    <span class="stat-sub">7.4 ms pooled CLI</span>
   </div>
   <div class="stat-card">
-    <span class="stat-value">55.8 ms</span>
+    <span class="stat-value">73.5 ms</span>
     <span class="stat-label">Cold Linux boot</span>
-    <span class="stat-sub">148 ms initial freeze</span>
+    <span class="stat-sub">230 ms initial freeze</span>
   </div>
   <div class="stat-card">
     <span class="stat-value">No daemon</span>
@@ -45,11 +45,11 @@ function lifecycleDiagram() {
   return `
 <figure class="wiki-diagram" role="region" aria-label="Freeze and Copy-on-Write Thaw Lifecycle">
   <div class="arch-band">
-    <p class="arch-eyebrow">1. Freeze once · <code>cowsh freeze</code> (~148 ms)</p>
+    <p class="arch-eyebrow">1. Freeze once · <code>cowsh freeze</code> (~230 ms; or <code>--from-running</code> / <code>--from-snapshot</code>)</p>
     <ol class="arch-steps">
       <li class="arch-node arch-node-accent">
         <strong>1. Boot Linux</strong>
-        <span><code>Image</code> + <code>initramfs</code></span>
+        <span><code>Image</code> + <code>initramfs</code> (<code>1..=8</code> vCPUs)</span>
       </li>
       <li class="arch-node">
         <strong>2. Quiesce <code>/init</code></strong>
@@ -57,11 +57,11 @@ function lifecycleDiagram() {
       </li>
       <li class="arch-node">
         <strong>3. Save state</strong>
-        <span>vCPU + GICv3 + VirtIO</span>
+        <span>SMP vCPU + GICv3 + VirtIO</span>
       </li>
       <li class="arch-node arch-node-strong">
         <strong>4. Snapshot bundle</strong>
-        <span><code>base.mem</code> + <code>state</code> + <code>ext4</code></span>
+        <span><code>base.mem</code> + <code>COWSHST7</code> + <code>ext4</code></span>
       </li>
     </ol>
   </div>
@@ -71,7 +71,7 @@ function lifecycleDiagram() {
   </div>
 
   <div class="arch-band">
-    <p class="arch-eyebrow">2. Thaw per command · <code>cowsh -c "..."</code> (7.6 ms daemonless / 1.4 ms pooled)</p>
+    <p class="arch-eyebrow">2. Thaw per command · <code>cowsh -c "..."</code> (14.6 ms daemonless / 3.9 ms pooled)</p>
     <ol class="arch-steps">
       <li class="arch-node arch-node-strong">
         <strong>1. CoW attach</strong>
@@ -163,7 +163,7 @@ function benchmarksDiagram() {
   return `
 <figure class="wiki-chart">
   <div class="chart-header">
-    <strong>Apple M4 Latency — Serial Execution (v0.2.0, Linux 6.12.11, n=100)</strong>
+    <strong>Apple M4 Latency — Serial Execution (v0.3.0, Linux 6.12.11, n=100)</strong>
     <span class="chart-sub">macOS 27.2.1 · 128 MiB RAM · -c true</span>
   </div>
   <dl class="bar-chart">
@@ -171,28 +171,28 @@ function benchmarksDiagram() {
       <dt>Cold Boot (<code>--cold</code>)</dt>
       <dd>
         <div class="bar-track"><span class="bar-fill bar-cold" style="width: 100%"></span></div>
-        <span class="bar-val">55.8 ms <small>(p95 65.9 ms)</small></span>
+        <span class="bar-val">73.5 ms <small>(p95 80.9 ms)</small></span>
       </dd>
     </div>
     <div class="bar-row">
       <dt>Daemonless CoW Thaw (<code>COWSH_NO_POOL=1</code>)</dt>
       <dd>
-        <div class="bar-track"><span class="bar-fill bar-thaw" style="width: 13.6%"></span></div>
-        <span class="bar-val">7.6 ms <small>(7.3x faster · p95 9.4 ms)</small></span>
+        <div class="bar-track"><span class="bar-fill bar-thaw" style="width: 19.9%"></span></div>
+        <span class="bar-val">14.6 ms <small>(5.1x faster · p95 19.3 ms)</small></span>
       </dd>
     </div>
     <div class="bar-row">
       <dt>Pooled CLI (<code>cowsh -c true</code>)</dt>
       <dd>
-        <div class="bar-track"><span class="bar-fill bar-pool-cli" style="width: 7.3%"></span></div>
-        <span class="bar-val">4.1 ms <small>(13.7x faster · p95 5.1 ms)</small></span>
+        <div class="bar-track"><span class="bar-fill bar-pool-cli" style="width: 10.1%"></span></div>
+        <span class="bar-val">7.4 ms <small>(10.0x faster · p95 8.1 ms)</small></span>
       </dd>
     </div>
     <div class="bar-row">
       <dt>Pooled Direct Socket (<code>PoolClient</code>)</dt>
       <dd>
-        <div class="bar-track"><span class="bar-fill bar-pool-sock" style="width: 2.5%"></span></div>
-        <span class="bar-val">1.4 ms <small>(39.9x faster · 81/100 pool hits)</small></span>
+        <div class="bar-track"><span class="bar-fill bar-pool-sock" style="width: 5.3%"></span></div>
+        <span class="bar-val">3.9 ms <small>(18.9x faster · 75/100 pool hits)</small></span>
       </dd>
     </div>
   </dl>

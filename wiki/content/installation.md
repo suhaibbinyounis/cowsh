@@ -183,16 +183,16 @@ cowsh --uninstall --data-only  # remove ~/.cowsh only; keep binary
 > [!TIP]
 > To free space or delete only one named snapshot without uninstalling `cowsh`, run `cowsh snapshot list` and `cowsh snapshot rm <name>` instead of deleting `~/.cowsh`.
 
-## First-run base bundle (`base-0.2.0`)
+## First-run base bundle (`base-0.3.0`)
 
 The first time you run `cowsh`, `cowsh freeze`, or `cowsh --cold`, `cowsh` downloads the pinned Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/kernels/linux-arm64/` and verifies all SHA-256 digests before moving them into place.
 
-| Property | Value (`v0.2.0`) |
+| Property | Value (`v0.3.0`) |
 | :--- | :--- |
-| Guest kernel | ARM64 Linux `6.12.11` (`guest/kernel/cowsh_arm64_defconfig`) |
+| Guest kernel | ARM64 Linux `6.12.11` (`guest/kernel/cowsh_arm64_defconfig`, `CONFIG_VIRTIO_NET=y`, `SMP`) |
 | Initramfs | Static `aarch64-unknown-linux-musl` `cowsh-init` + `busybox-static` |
-| Tarball SHA-256 | `5a795e29d4b0740170b3ff056b320de9aa2f3f9d66b74904aa0ab6f7e7c95035` |
-| Release tag | `base-0.2.0` (`cowsh-base-arm64.tar.gz`) |
+| Tarball SHA-256 | `5d0372736328720aa8ecc02ea3f0bca80a9619ddc407fb8c6dde1e3e90a32cb6` |
+| Release tag | `base-0.3.0` (`cowsh-base-arm64.tar.gz`) |
 
 > [!TIP]
 > For air-gapped or custom kernels, override the bundle download with `COWSH_BASE_URL` and `COWSH_BASE_SHA256`, or pass `--kernel PATH` and `--initrd PATH` to `cowsh freeze`.

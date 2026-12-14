@@ -730,7 +730,7 @@ ${ANALYTICS_HEAD_HTML}
     </div>
     <search>
       <label for="wiki-search-input" class="visually-hidden">Search pages, flags, protocols, and sections</label>
-      <input id="wiki-search-input" type="search" placeholder="Filter by flag, protocol, IPA, or topic (e.g. CWPL, COWSHST6, clonefile)..." autocomplete="off" spellcheck="false">
+      <input id="wiki-search-input" type="search" placeholder="Filter by flag, protocol, IPA, or topic (e.g. CWPL, COWSHST7, clonefile)..." autocomplete="off" spellcheck="false">
     </search>
     <p id="search-status" class="search-status" aria-live="polite">Type to filter across all wiki pages and headings.</p>
     <ul id="search-results" class="search-results"></ul>

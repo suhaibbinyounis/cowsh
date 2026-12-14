@@ -93,7 +93,7 @@ Traditional macOS tools force a choice between speed and isolation:
 | **Lima / Colima** | Persistent VM + SSH/socket | Shared kernel inside VM | qcow2/raw disks, virtiofs/9p, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Cold boot per microVM | Fresh kernel per run | OCI / disk attachments via host APIs | `Virtualization.framework` (Apple entitlements) |
 | **`libkrun`** | Cold boot inside host process | Fresh kernel per run | VirtIO block, filesystem, networking (`tsi`) | `Hypervisor.framework` |
-| **`cowsh` (`v0.3.0`)** | CoW snapshot thaw (**7.6 ms**; **1.4 ms** pooled) | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `diff`/commit + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` (ad-hoc `codesign` only) |
+| **`cowsh` (`v0.3.0`)** | CoW snapshot thaw (**14.6 ms**; **3.9 ms** pooled) | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `diff`/commit + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` (ad-hoc `codesign` only) |
 
 ## Browse documentation
 

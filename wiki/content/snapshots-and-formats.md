@@ -23,7 +23,7 @@ Each saved snapshot lives in a self-contained directory under `$COWSH_HOME/snaps
 │   ├── .freeze-<name>.lock    # Exclusive/shared flock(2) coordination inode
 │   └── default/
 │       ├── manifest.json      # Compatibility schema + SHA-256 digests + disk metadata
-│       ├── base.mem           # Sparse 16 KiB-page RAM file (~28 MiB used of 128 MiB virtual)
+│       ├── base.mem           # Sparse 16 KiB-page RAM file (~29 MiB used of 128 MiB virtual)
 │       ├── base.state         # Binary COWSHST7 per-vCPU, GICv3, PL011, and VirtIO snapshot
 │       └── base.ext4          # Optional ext4 disk image cloned per run via APFS fclonefileat(2)
 ├── run/                       # Worker pool socket, PID, and lock files
@@ -37,7 +37,7 @@ Snapshot writes in `crates/cowsh-vmm/src/snapshot.rs` guarantee readers never se
 * **Exclusive writer lock:** `cowsh freeze` and `cowsh snapshot rm` acquire `LOCK_EX` on `.freeze-<name>.lock`, serializing against concurrent writers while `cowsh` thaw acquires `LOCK_SH`.
 * **Staging & swap:** Files are written and `fsync`ed inside a private `.staging-*` sibling guarded by `StagingDirGuard` (automatic cleanup on any failure). On `--force` replacement, macOS `renamex_np(..., RENAME_SWAP)` swaps the live directory atomically before moving the old directory to `.trash-*` and deleting it.
 * **No-symlink opening:** Snapshot readers open a directory descriptor and resolve `manifest.json`, `base.mem`, `base.state`, and optional `base.ext4` via `openat(dir_fd, ..., O_NOFOLLOW | O_CLOEXEC)`, rejecting symlinked components before touching Hypervisor.
-* **Sparse `base.mem`:** During freeze, `mincore(2)` detects untouched zero pages and leaves them as filesystem holes (`ftruncate`), storing `128 MiB` logical guest RAM in roughly `28 MiB` on disk.
+* **Sparse `base.mem`:** During freeze, `mincore(2)` detects untouched zero pages and leaves them as filesystem holes (`ftruncate`), storing `128 MiB` logical guest RAM in roughly `29 MiB` on disk.
 
 ## Compatibility manifest (`manifest.json`)
 

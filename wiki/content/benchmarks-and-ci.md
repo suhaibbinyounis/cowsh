@@ -1,7 +1,7 @@
 ---
 title: Benchmarks, Tracing & CI Boundaries
-subtitle: Apple M4 v0.2.0 latency numbers, --trace-startup stage profiler, pool lifecycle economics, and hosted CI vs. hardware HV boundaries
-applies_to: cowsh v0.2.0 · Linux 6.12.11
+subtitle: Apple M4 v0.3.0 latency numbers, --trace-startup stage profiler, pool lifecycle economics, and hosted CI vs. hardware HV boundaries
+applies_to: cowsh v0.3.0 · Linux 6.12.11
 platform: Apple M4 · macOS 27.2.1 (26B131)
 crates: crates/cowsh-cli/src/main.rs · scripts/{bench.sh, pool-lifecycle-bench.py}
 protocol: cowsh bench · --trace-startup
@@ -14,19 +14,19 @@ related:
 
 Published `cowsh` benchmarks separate **full CLI process wall-clock latency** from **direct `PoolClient` socket dispatch**, **daemonless CoW thaw**, and **cold boot**. Raw CSV datasets and JSON metadata live in [`benchmarks/`](https://github.com/suhaibbinyounis/cowsh/tree/main/benchmarks).
 
-## Apple M4 serial latency (`cowsh v0.2.0`)
+## Apple M4 serial latency (`cowsh v0.3.0`)
 
-Measured **2026-12-14** on **Apple M4**, **macOS 27.2.1** (`26B131`), guest **Linux `6.12.11`**, **128 MiB** guest RAM, pool size **4**, executing `-c true` (`n=100` samples per mode in `benchmarks/latest-interleaved.csv`):
+Measured **2026-12-14** on **Apple M4**, **macOS 27.2.1** (`26B131`), guest **Linux `6.12.11`** (`base-0.3.0`), **128 MiB** guest RAM, pool size **4**, executing `-c true` (`n=100` samples per mode in `benchmarks/latest-interleaved.csv`):
 
 {{diagram:benchmarks}}
 
 | Mode | Median (p50) | p95 | p99 | Speedup vs. cold |
 | :--- | ---: | ---: | ---: | ---: |
-| **Pooled direct socket (`PoolClient`)** | **1.4 ms** | **3.7 ms** | **3.9 ms** | **39.9x** (`81/100` pool hits) |
-| **Pooled CLI (`cowsh -c true`)** | **4.1 ms** | **5.1 ms** | **15.7 ms** | **13.7x** |
-| **Daemonless CoW thaw (`COWSH_NO_POOL=1`)** | **7.6 ms** | **9.4 ms** | **11.0 ms** | **7.3x** |
-| **Cold boot (`--cold`)** | **55.8 ms** | **65.9 ms** | **69.3 ms** | `1.0x` |
-| **Initial freeze (`cowsh freeze`)** | **148 ms** | — | — | One-time (`28M` sparse `base.mem`) |
+| **Pooled direct socket (`PoolClient`)** | **3.9 ms** | **7.3 ms** | **7.5 ms** | **18.9x** (`75/100` pool hits) |
+| **Pooled CLI (`cowsh -c true`)** | **7.4 ms** | **8.1 ms** | **8.6 ms** | **10.0x** |
+| **Daemonless CoW thaw (`COWSH_NO_POOL=1`)** | **14.6 ms** | **19.3 ms** | **27.7 ms** | **5.1x** |
+| **Cold boot (`--cold`)** | **73.5 ms** | **80.9 ms** | **121.8 ms** | `1.0x` |
+| **Initial freeze (`cowsh freeze`)** | **230 ms** | — | — | One-time (`29M` sparse `base.mem`) |
 
 Cold and thaw runs interleave pairwise (`n=100`, alternating which runs first). Percentiles (`p95`, `p99`) use nearest rank; even-sized medians average the two middle samples.
 

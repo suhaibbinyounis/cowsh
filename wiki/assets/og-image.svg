@@ -20,7 +20,7 @@
 
   <text x="218" y="164" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="48" font-weight="800" fill="#f8fafc" letter-spacing="-1">cowsh</text>
   <rect x="386" y="129" width="112" height="36" rx="18" fill="#12283a" stroke="#1793d1" stroke-width="1.5"/>
-  <text x="442" y="153" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="18" font-weight="700" fill="#7dd3fc">v0.2.0</text>
+  <text x="442" y="153" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="18" font-weight="700" fill="#7dd3fc">v0.3.0</text>
 
   <!-- Headline -->
   <text x="120" y="252" font-family="-apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" fill="#f1f5f9">Snapshot-Restored CoW Linux MicroVMs</text>
@@ -28,16 +28,16 @@
 
   <!-- Metric cards -->
   <rect x="120" y="366" width="224" height="106" rx="12" fill="#131c2c" stroke="#26354d" stroke-width="1.5"/>
-  <text x="142" y="410" font-family="ui-monospace, Menlo, monospace" font-size="30" font-weight="700" fill="#38bdf8">7.6 ms</text>
+  <text x="142" y="410" font-family="ui-monospace, Menlo, monospace" font-size="30" font-weight="700" fill="#38bdf8">14.6 ms</text>
   <text x="142" y="446" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="18" fill="#cbd5e1">Daemonless CoW thaw</text>
 
   <rect x="364" y="366" width="224" height="106" rx="12" fill="#12283a" stroke="#1793d1" stroke-width="2"/>
-  <text x="386" y="410" font-family="ui-monospace, Menlo, monospace" font-size="30" font-weight="700" fill="#7dd3fc">1.4 ms</text>
+  <text x="386" y="410" font-family="ui-monospace, Menlo, monospace" font-size="30" font-weight="700" fill="#7dd3fc">3.9 ms</text>
   <text x="386" y="446" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="18" fill="#e2e8f0">Pooled direct socket</text>
 
   <rect x="608" y="366" width="224" height="106" rx="12" fill="#131c2c" stroke="#26354d" stroke-width="1.5"/>
   <text x="630" y="410" font-family="ui-monospace, Menlo, monospace" font-size="26" font-weight="700" fill="#f8fafc">Linux 6.12</text>
-  <text x="630" y="446" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="18" fill="#cbd5e1">virtio-vsock &amp; blk</text>
+  <text x="630" y="446" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="18" fill="#cbd5e1">vsock, blk &amp; net</text>
 
   <rect x="852" y="366" width="228" height="106" rx="12" fill="#131c2c" stroke="#26354d" stroke-width="1.5"/>
   <text x="874" y="410" font-family="ui-monospace, Menlo, monospace" font-size="26" font-weight="700" fill="#f8fafc">APFS CoW</text>

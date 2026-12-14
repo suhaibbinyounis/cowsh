@@ -4,7 +4,7 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O and optional APFS `clonefile(2)` writable `ext4` disks. On Apple M4 (`cowsh v0.2.0`, Linux `6.12.11`), the latest serial baseline measured **7.6 ms daemonless CoW thaw**, **4.1 ms pooled CLI**, and **1.4 ms pooled direct socket** (vs **55.8 ms** cold boot).
+Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O, optional APFS `clonefile(2)` writable `ext4` disks, and opt-in `virtio-net` NAT. On Apple M4 (`cowsh v0.3.0`, Linux `6.12.11`), the latest serial baseline measured **14.6 ms daemonless CoW thaw**, **7.4 ms pooled CLI**, and **3.9 ms pooled direct socket** (vs **73.5 ms** cold boot).
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
@@ -287,12 +287,12 @@ cowsh --trace-startup -c "true"
 ## Benchmarks
 
 <!-- BENCHMARKS:START -->
-> **Latest Benchmark Callout** (`cowsh v0.2.0`, `Apple M4`, macOS `27.2.1`, `2026-12-14`):
-> - **Pooled direct socket (`cowsh pool` worker):** **1.4 ms** median / **3.7 ms** p95 / **3.9 ms** p99 (**39.9x** faster than cold boot, `n=100`, `81/100` pool hits)
-> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **4.1 ms** median / **5.1 ms** p95 / **15.7 ms** p99 (**13.7x** faster than cold boot, `n=100`)
-> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **7.6 ms** median / **9.4 ms** p95 / **11.0 ms** p99 (**7.3x** faster than cold boot, `n=100`)
-> - **Cold boot (`cowsh --cold -c true`):** **55.8 ms** median / **65.9 ms** p95 / **69.3 ms** p99 (`n=100`)
-> - **Initial snapshot freeze (`cowsh freeze`):** **148 ms** one-time setup (sparse `base.mem`: `28M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
+> **Latest Benchmark Callout** (`cowsh v0.3.0`, `Apple M4`, macOS `27.2.1`, `2026-12-14`):
+> - **Pooled direct socket (`cowsh pool` worker):** **3.9 ms** median / **7.3 ms** p95 / **7.5 ms** p99 (**18.9x** faster than cold boot, `n=100`, `75/100` pool hits)
+> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **7.4 ms** median / **8.1 ms** p95 / **8.6 ms** p99 (**10.0x** faster than cold boot, `n=100`)
+> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **14.6 ms** median / **19.3 ms** p95 / **27.7 ms** p99 (**5.1x** faster than cold boot, `n=100`)
+> - **Cold boot (`cowsh --cold -c true`):** **73.5 ms** median / **80.9 ms** p95 / **121.8 ms** p99 (`n=100`)
+> - **Initial snapshot freeze (`cowsh freeze`):** **230 ms** one-time setup (sparse `base.mem`: `29M` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
 > - Raw samples: [`latest-interleaved.csv`](benchmarks/latest-interleaved.csv) (cold, thaw, pool CLI, direct pool); run metadata: [`latest-interleaved.metadata.json`](benchmarks/latest-interleaved.metadata.json)
 <!-- BENCHMARKS:END -->
 
