@@ -22,7 +22,7 @@ Created by [Suhaib Bin Younis](https://suhaibbinyounis.com/) · [Personal notes]
 
 ## Release status
 
-**Latest release: [`v0.2.0`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)** — completes Milestone 002 with `virtio-vsock` separated `stdout`/`stderr`, signal forwarding (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`), `SIGWINCH` terminal resize, `virtio-blk` with pure-Rust sparse `ext4` image creation (`cowsh disk create`, `--disk`, `--disk-size`), APFS `fclonefileat(2)` CoW per-run disks, `--keep-disk` clone preservation, automatic data-mount (`/mnt`) vs `chroot` rootfs (`/`) detection, `COWSHST6` snapshots (with transparent fallback to M1 dual-UART kernels), `CWPL` v4 worker pools, and the published `base-0.2.0` Linux `6.12.11` + `cowsh-init` bundle. See [docs/release-0.2.0.md](docs/release-0.2.0.md) for `v0.2.0` release gates. If upgrading snapshots from `v0.1.x` (`COWSHST1`–`COWSHST5`), regenerate them with `cowsh freeze --force`.
+**Latest release: [`v0.2.0`](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)** — completes Milestone 002 with `virtio-vsock` separated `stdout`/`stderr`, signal forwarding (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`), `SIGWINCH` terminal resize, `virtio-blk` with pure-Rust sparse `ext4` image creation (`cowsh disk create`, `--disk`, `--disk-size`), APFS `fclonefileat(2)` CoW per-run disks, `--keep-disk` clone preservation, automatic data-mount (`/mnt`) vs `chroot` rootfs (`/`) detection, `COWSHST6` snapshots (with transparent fallback to M1 dual-UART kernels), `CWPL` v4 worker pools, and the published `base-0.2.0` Linux `6.12.11` + `cowsh-init` bundle. See [docs/release-0.2.0.md](docs/release-0.2.0.md) for `v0.2.0` release gates. If upgrading from `v0.1.x` (`COWSHST1`–`COWSHST5`), see [Updating cowsh](#updating-cowsh) below (`cowsh freeze default --force`).
 
 ## Quick start
 
@@ -39,10 +39,11 @@ The installer downloads the published Apple Silicon binary, verifies its SHA-256
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 ```
 
-By default this installs the latest published GitHub Release (`v0.2.0`). Pin a release with `COWSH_VERSION`:
+By default this installs the latest published GitHub Release (`v0.2.0`) into `/usr/local/bin`. Install without `sudo` or pin a release using environment variables:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | COWSH_VERSION=v0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | \
+  COWSH_VERSION=v0.2.0 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Run a command or open a Linux shell:
@@ -54,6 +55,82 @@ cowsh
 ```
 
 On first use, `cowsh` downloads and verifies its pinned base kernel and initramfs, then freezes the default snapshot. Later invocations thaw from that snapshot.
+
+### Updating cowsh
+
+1. **Stop any running worker pools** so old coordinator/worker processes do not linger:
+
+   ```bash
+   cowsh pool stop
+   ```
+
+2. **Update the binary** by re-running the installer (matching `COWSH_INSTALL_DIR` if you installed outside `/usr/local/bin`):
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
+   ```
+
+   If you built from source, pull and rebuild/install instead:
+
+   ```bash
+   git pull
+   make build
+   sudo install -m 755 target/release/cowsh /usr/local/bin/cowsh
+   ./scripts/sign.sh /usr/local/bin/cowsh
+   ```
+
+3. **Verify and refresh snapshots & base images:**
+
+   ```bash
+   cowsh doctor
+   ```
+
+   * **Upgrading snapshots:** Whenever a release changes snapshot format (`COWSHST*`) or VMM version, regenerate existing snapshots. On `v0.2.0` release binaries upgrading from `v0.1.x` (or for any custom/named snapshot), run:
+
+     ```bash
+     cowsh freeze default --force
+     # Repeat for custom snapshots (re-passing --disk / -m as needed):
+     # cowsh freeze <name> --force
+     ```
+
+     *(Current `main` builds also automatically refresh plain, diskless `default` snapshots on the next `cowsh` run.)*
+
+   * **Refreshing the cached kernel/initramfs bundle:** To re-download the pinned Linux `Image` + `initramfs.cpio.gz` into `~/.cowsh/kernels/linux-arm64/`:
+
+     ```bash
+     rm -rf ~/.cowsh/kernels/linux-arm64
+     cowsh freeze default --force
+     ```
+
+### Uninstalling cowsh
+
+1. **Stop any running worker pools** and (optionally) delete individual snapshots first:
+
+   ```bash
+   cowsh pool stop
+   # Optional: remove individual snapshots instead of everything
+   # cowsh snapshot list && cowsh snapshot rm <name>
+   ```
+
+2. **Delete the binary** from your install path (default `/usr/local/bin/cowsh`, or `~/.local/bin/cowsh` if you set `COWSH_INSTALL_DIR`):
+
+   ```bash
+   # Check which binary path(s) are installed:
+   which -a cowsh
+
+   # Default system install:
+   sudo rm -f /usr/local/bin/cowsh
+   # Or user-local install:
+   rm -f ~/.local/bin/cowsh
+   ```
+
+3. **Delete cached snapshots, kernels, pool runtime files, and preserved `--keep-disk` clones** under `$COWSH_HOME` (default `~/.cowsh`):
+
+   ```bash
+   rm -rf "${COWSH_HOME:-$HOME/.cowsh}"
+   ```
+
+   `cowsh` installs no background launch agents, kernel extensions, or files outside the binary and `$COWSH_HOME`.
 
 ### Build from source (including Milestone 002 VirtIO features)
 

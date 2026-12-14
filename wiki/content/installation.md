@@ -1,11 +1,11 @@
 ---
-title: Installation & Setup
-subtitle: Installing cowsh on Apple Silicon, verifying Hypervisor entitlements, fetching base Linux images, and compiling from source
+title: Install, Update & Uninstall
+subtitle: Installing, updating, and removing cowsh on Apple Silicon, refreshing snapshots and base images, verifying Hypervisor entitlements, and compiling from source
 applies_to: cowsh v0.2.0
 platform: macOS 15.0+ (Sequoia) · Apple Silicon (M1–M4+)
 crates: cowsh-cli, guest/cowsh-init
 protocol: com.apple.security.hypervisor · base-0.2.0
-keywords: [install, installation, codesign, entitlements, doctor, source, musl, kernel, initramfs, base-0.2.0]
+keywords: [install, installation, update, upgrade, uninstall, delete, remove, codesign, entitlements, doctor, source, musl, kernel, initramfs, base-0.2.0]
 related:
   - cli-reference | CLI & Environment Reference
   - architecture | Architecture & VM Lifecycle
@@ -42,11 +42,105 @@ curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/
   COWSH_VERSION=v0.2.0 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
+Verify the install and run your first Linux command:
+
+```bash
+cowsh doctor
+cowsh -c "uname -a"
+```
+
 ### Release checksum (`v0.2.0`)
 
 ```text
 0f1e2e4dd9b77e75d439963f11e713028ad0d46f4a59ce1888ce1bd6b8a7d661  cowsh-darwin-arm64.tar.gz
 ```
+
+## Updating cowsh
+
+### 1. Stop any running worker pools
+
+Before replacing the binary, stop active pool daemons so old coordinator and worker processes exit cleanly:
+
+```bash
+cowsh pool stop
+```
+
+*(If you started pools for additional named snapshots, stop each with `cowsh pool stop <name>`.)*
+
+### 2. Update the binary
+
+Re-run the install script (passing `COWSH_INSTALL_DIR` if you previously installed outside `/usr/local/bin`, or `COWSH_VERSION=...` to target a specific tag):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
+```
+
+If you run `cowsh` from a source checkout, pull, rebuild, replace your installed binary, and re-sign it:
+
+```bash
+git pull
+make build
+sudo install -m 755 target/release/cowsh /usr/local/bin/cowsh
+./scripts/sign.sh /usr/local/bin/cowsh
+```
+
+> [!TIP]
+> Run `which cowsh` and `cowsh --version` if an older copy still answers—for example, if both `/usr/local/bin/cowsh` and `~/.local/bin/cowsh` exist on your `PATH`.
+
+### 3. Check compatibility & refresh snapshots
+
+Run diagnostics after updating:
+
+```bash
+cowsh doctor
+```
+
+* **Outdated `default` snapshot:** `cowsh` checks `format_version`, `vmm_version`, `device_layout_version`, and host GIC parameters. On `v0.2.0` release builds upgrading from `v0.1.x` (where an older `~/.cowsh/snapshots/default/` already exists), rebuild `default` once with:
+
+  ```bash
+  cowsh freeze default --force
+  ```
+
+  *(Builds on `main` after `v0.2.0` also auto-refresh plain, diskless `default` snapshots automatically when outdated.)*
+
+* **Custom or named snapshots:** Re-freeze any custom snapshot with `--force`, re-passing original options such as `--disk`, `--disk-size`, or `-m`:
+
+  ```bash
+  cowsh freeze <name> --force
+  ```
+
+* **Refreshing cached base kernel & initramfs:** Because `cowsh` caches the downloaded kernel bundle in `~/.cowsh/kernels/linux-arm64/`, clear that directory before re-freezing if you want to fetch the latest pinned bundle cleanly:
+
+  ```bash
+  rm -rf ~/.cowsh/kernels/linux-arm64
+  cowsh freeze default --force
+  ```
+
+## Uninstalling cowsh
+
+`cowsh` stores no launch agents, kernel extensions, or system-wide daemons—everything lives in the installed `cowsh` binary and `$COWSH_HOME` (default `~/.cowsh`).
+
+1. **Stop any running worker pools** (repeat `cowsh pool stop <name>` if you started pools for non-default snapshots):
+
+   ```bash
+   cowsh pool stop
+   ```
+
+2. **Delete the `cowsh` binary** (check `which -a cowsh` if you installed to a custom `COWSH_INSTALL_DIR`):
+
+   ```bash
+   sudo rm -f /usr/local/bin/cowsh
+   rm -f ~/.local/bin/cowsh
+   ```
+
+3. **Delete cached kernels, snapshots, pool state, and preserved `--keep-disk` clones**:
+
+   ```bash
+   rm -rf "${COWSH_HOME:-$HOME/.cowsh}"
+   ```
+
+> [!TIP]
+> To free space or delete only one named snapshot without uninstalling `cowsh`, run `cowsh snapshot list` and `cowsh snapshot rm <name>` instead of deleting `~/.cowsh`.
 
 ## First-run base bundle (`base-0.2.0`)
 
@@ -94,7 +188,7 @@ To rebuild Linux `6.12.11` from the repository defconfig on an ARM64 Linux host:
 
 ### Upgrading `v0.1.x` snapshots
 
-`cowsh v0.2.0` uses snapshot format `COWSHST6`. Old `v0.1.x` snapshots (`COWSHST1`–`COWSHST5`) are cleanly rejected so machine registers never mismatch. Recreate any saved snapshot once:
+`cowsh v0.2.0` uses snapshot format `COWSHST6`. Plain auto-bootstrapped `default` snapshots rebuild automatically when an older format is detected, while named or customized `v0.1.x` snapshots (`COWSHST1`–`COWSHST5`) are cleanly rejected so machine registers never mismatch. Recreate any saved custom snapshot once:
 
 ```bash
 cowsh freeze default --force

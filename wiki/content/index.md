@@ -17,12 +17,17 @@ keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, v
 Install the latest signed release and run your first Linux command in two steps:
 
 ```bash
-# Install the signed binary into /usr/local/bin and run host checks
+# Install or update the signed binary into /usr/local/bin and run host checks
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 
 # First invocation downloads the verified Linux 6.12.11 bundle, freezes `default`, and runs uname
 cowsh -c "uname -a"
+
+# When upgrading from v0.1.x (or refreshing a custom snapshot), rebuild `default` once
+cowsh freeze default --force
 ```
+
+See [Install, Update & Uninstall](./installation/) for custom install paths, updating or cleanly uninstalling `cowsh`, source builds, and snapshot/kernel cache refreshes.
 
 Attach a writable Copy-on-Write scratch disk or start the optional worker pool:
 

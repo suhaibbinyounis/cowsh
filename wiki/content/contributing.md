@@ -8,7 +8,7 @@ protocol: GitHub Pages · AGENTS.md · cowsh-wiki-maintainer skill
 keywords: [contributing, workspace, crates, testing, release, wiki, skills, AGENTS.md, github pages, cowsh.suhaib.in]
 related:
   - benchmarks-and-ci | Benchmarks & CI Boundaries
-  - installation | Installation & Setup
+  - installation | Install, Update & Uninstall
   - cli-reference | CLI & Environment Reference
 ---
 

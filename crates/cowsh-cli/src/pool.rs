@@ -375,6 +375,30 @@ fn raise_nofile_limit() {
     }
 }
 
+fn current_nofile_scan_limit() -> libc::c_int {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
+        lim.rlim_cur.clamp(256, 16384) as libc::c_int
+    } else {
+        4096
+    }
+}
+
+/// Marks inherited descriptors `>= 3` (except `keep_fd`) `FD_CLOEXEC` in `pre_exec`.
+/// Uses only async-signal-safe `fcntl` so Rust's internal exec-error pipe stays intact.
+unsafe fn mark_extra_fds_cloexec(keep_fd: libc::c_int, max_fd: libc::c_int) {
+    for fd in 3..max_fd {
+        if fd != keep_fd {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 fn decode_header(frame: &[u8]) -> io::Result<(u8, &[u8])> {
     if frame.len() < 6 || &frame[0..4] != POOL_MAGIC || frame[4] != PROTOCOL_VERSION {
         return Err(io::Error::new(
@@ -940,6 +964,7 @@ impl Coordinator {
             cmd.env("COWSH_TEST_POOL_FAIL_WORKER_WARMUP", "1");
         }
 
+        let max_fd = current_nofile_scan_limit();
         unsafe {
             cmd.pre_exec(move || {
                 if child_fd != WORKER_CHANNEL_FD && libc::dup2(child_fd, WORKER_CHANNEL_FD) < 0 {
@@ -948,6 +973,7 @@ impl Coordinator {
                 if libc::fcntl(WORKER_CHANNEL_FD, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                mark_extra_fds_cloexec(WORKER_CHANNEL_FD, max_fd);
                 Ok(())
             });
         }
@@ -2186,6 +2212,7 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         .stdout(Stdio::null())
         .stderr(Stdio::from(log_file));
 
+    let max_fd = current_nofile_scan_limit();
     unsafe {
         cmd.pre_exec(move || {
             let _ = libc::setsid();
@@ -2195,6 +2222,7 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
             if libc::fcntl(READY_PIPE_FD, libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            mark_extra_fds_cloexec(READY_PIPE_FD, max_fd);
             Ok(())
         });
     }

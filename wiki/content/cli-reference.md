@@ -7,7 +7,7 @@ crates: crates/cowsh-cli/src/{args.rs, main.rs, pool.rs}
 protocol: POSIX Exit Codes · SIGINT/SIGTERM/SIGWINCH
 keywords: [cli, flags, subcommands, freeze, disk, snapshot, pool, bench, environment, timeout, trace-startup, keep-disk]
 related:
-  - installation | Installation & Setup
+  - installation | Install, Update & Uninstall
   - storage-and-rootfs | CoW Storage & Rootfs
   - worker-pool | Pre-Warmed Worker Pool
 ---

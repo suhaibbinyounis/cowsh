@@ -19,9 +19,10 @@ use args::Action;
 use cowsh_vmm::{
     FreezeDisk, FreezeOptions, RunIo, boot_and_freeze_with_options,
     ext4::create_ext4_image,
+    layout::DEFAULT_RAM_SIZE,
     make_wake_packet,
     protocol::WakeMode,
-    snapshot::{self, IfExists, SnapshotGicCompat},
+    snapshot::{self, IfExists, SNAPSHOT_FORMAT_VERSION, SnapshotGicCompat, SnapshotManifest},
 };
 use store::Store;
 
@@ -441,24 +442,183 @@ fn run_guest(
     Ok(result?.clamp(0, 255) as u8)
 }
 
+enum DefaultSnapshotStatus {
+    Missing,
+    Ready(Box<SnapshotManifest>),
+    Incompatible {
+        reason: String,
+        can_auto_upgrade: bool,
+    },
+}
+
+fn inspect_snapshot_compat(
+    dir: &std::path::Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+    allow_auto_upgrade: bool,
+) -> DefaultSnapshotStatus {
+    let manifest_path = dir.join("manifest.json");
+    let meta = match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if meta.file_type().is_file() => meta,
+        Ok(_) => {
+            return DefaultSnapshotStatus::Incompatible {
+                reason: "manifest.json is not a regular file".into(),
+                can_auto_upgrade: false,
+            };
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return DefaultSnapshotStatus::Missing;
+        }
+        Err(err) => {
+            return DefaultSnapshotStatus::Incompatible {
+                reason: format!("failed to inspect manifest.json: {err}"),
+                can_auto_upgrade: false,
+            };
+        }
+    };
+    if meta.len() > 256 * 1024 {
+        return DefaultSnapshotStatus::Incompatible {
+            reason: "manifest.json exceeds maximum supported size".into(),
+            can_auto_upgrade: false,
+        };
+    }
+    let bytes = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return DefaultSnapshotStatus::Incompatible {
+                reason: format!("failed to read manifest.json: {err}"),
+                can_auto_upgrade: false,
+            };
+        }
+    };
+
+    match serde_json::from_slice::<SnapshotManifest>(&bytes) {
+        Ok(manifest) => {
+            if let Err(err) = snapshot::validate_manifest_compat(&manifest, expected_gic) {
+                return DefaultSnapshotStatus::Incompatible {
+                    reason: err.to_string(),
+                    can_auto_upgrade: allow_auto_upgrade
+                        && is_plain_default_snapshot_dir(dir, &bytes),
+                };
+            }
+            let has_core_files = dir.join(&manifest.memory_file).is_file()
+                && dir.join(&manifest.state_file).is_file()
+                && manifest
+                    .disk_file
+                    .as_ref()
+                    .is_none_or(|disk| dir.join(disk).is_file());
+            if !has_core_files {
+                return DefaultSnapshotStatus::Incompatible {
+                    reason: "snapshot is missing base.mem, base.state, or base.ext4".into(),
+                    can_auto_upgrade: allow_auto_upgrade
+                        && is_plain_default_snapshot_dir(dir, &bytes),
+                };
+            }
+            DefaultSnapshotStatus::Ready(Box::new(manifest))
+        }
+        Err(err) => {
+            let reason = if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(version) = raw.get("format_version").and_then(|v| v.as_u64())
+                && version != u64::from(SNAPSHOT_FORMAT_VERSION)
+            {
+                format!(
+                    "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
+                )
+            } else {
+                format!("invalid manifest: {err}")
+            };
+            DefaultSnapshotStatus::Incompatible {
+                reason,
+                can_auto_upgrade: allow_auto_upgrade && is_plain_default_snapshot_dir(dir, &bytes),
+            }
+        }
+    }
+}
+
+fn is_plain_default_snapshot_dir(dir: &std::path::Path, manifest_bytes: &[u8]) -> bool {
+    if fs::symlink_metadata(dir.join("base.ext4")).is_ok() {
+        return false;
+    }
+    let Ok(raw) = serde_json::from_slice::<serde_json::Value>(manifest_bytes) else {
+        return false;
+    };
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    if obj.get("disk_file").is_some_and(|v| !v.is_null())
+        || obj.get("disk_size").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    if obj
+        .get("ram_size")
+        .and_then(|v| v.as_u64())
+        .is_some_and(|ram| ram != DEFAULT_RAM_SIZE as u64)
+    {
+        return false;
+    }
+    let standard_kernel = match obj.get("kernel_file") {
+        None => true,
+        Some(v) if v.is_null() => true,
+        Some(v) => v.as_str() == Some("Image"),
+    };
+    let standard_initrd = match obj.get("initrd_file") {
+        None => true,
+        Some(v) if v.is_null() => true,
+        Some(v) => matches!(v.as_str(), Some("initramfs.cpio.gz" | "initrd.img")),
+    };
+    standard_kernel && standard_initrd
+}
+
 fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::Error>> {
     let dir = store.snapshot(name)?;
-    if dir.join("manifest.json").is_file() {
-        return Ok(());
-    }
     if name != "default" {
+        if dir.join("manifest.json").is_file() {
+            return Ok(());
+        }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("snapshot `{name}` does not exist; run `cowsh freeze {name} --kernel PATH --initrd PATH` first"),
-        ).into());
+            format!("snapshot `{name}` does not exist; run `cowsh freeze {name}` first"),
+        )
+        .into());
     }
+
+    let force_rebuild = match inspect_snapshot_compat(&dir, None, true) {
+        DefaultSnapshotStatus::Ready(_) => return Ok(()),
+        DefaultSnapshotStatus::Missing => false,
+        DefaultSnapshotStatus::Incompatible {
+            reason,
+            can_auto_upgrade: true,
+        } => {
+            eprintln!(
+                "Default snapshot `default` needs refresh for cowsh {} ({reason}); rebuilding...",
+                env!("CARGO_PKG_VERSION")
+            );
+            true
+        }
+        DefaultSnapshotStatus::Incompatible {
+            reason,
+            can_auto_upgrade: false,
+        } => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "default snapshot is incompatible with cowsh {} ({reason}) and has custom disk, kernel, or memory settings; rebuild it manually with `cowsh freeze default --force ...`",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            )
+            .into());
+        }
+    };
+
     let (kernel, initrd) = resolve_base_images(store)?;
     // Hypervisor.framework allows one active VM per process. Cold bootstrap therefore
     // runs as its own cowsh process before this process creates the thaw VM.
-    let status = Command::new(std::env::current_exe()?)
-        .env("COWSH_BOOTSTRAP", "1")
-        .arg("freeze")
-        .arg("default")
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.env("COWSH_BOOTSTRAP", "1").arg("freeze").arg("default");
+    if force_rebuild {
+        cmd.arg("--force");
+    }
+    let status = cmd
         .arg("--kernel")
         .arg(kernel)
         .arg("--initrd")
@@ -803,19 +963,9 @@ fn bench(
     raw_csv: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
-    let (kernel, initrd) = resolve_base_images(&store)?;
+    let _ = resolve_base_images(&store)?;
+    ensure_snapshot("default", &store)?;
     let default_snapshot = store.snapshot("default")?;
-    if !default_snapshot.join("manifest.json").is_file() {
-        freeze(
-            "default",
-            Some(kernel),
-            Some(initrd),
-            None,
-            None,
-            128,
-            false,
-        )?;
-    }
     let executable = std::env::current_exe()?;
     let mut cold_ms = Vec::with_capacity(iterations);
     let mut thaw_ms = Vec::with_capacity(iterations);
@@ -1451,9 +1601,38 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
             initrd.display()
         );
     } else {
-        println!(
-            "base kernel/initramfs: not cached yet (will auto-download on first run, or run `guest/rootfs/fetch-alpine-base.sh && make image`)"
-        );
+        println!("base kernel/initramfs: not cached yet (will auto-download on first run)");
+    }
+    let default_dir = store.snapshot("default")?;
+    let expected_gic = cowsh_hv::Gic::parameters()
+        .ok()
+        .map(|p| SnapshotGicCompat::from(&p));
+    match inspect_snapshot_compat(&default_dir, expected_gic.as_ref(), true) {
+        DefaultSnapshotStatus::Missing => {
+            println!("default snapshot: not created yet (will auto-freeze on first run)");
+        }
+        DefaultSnapshotStatus::Ready(manifest) => {
+            println!(
+                "default snapshot: ready (format v{}, cowsh {})",
+                manifest.format_version, manifest.vmm_version
+            );
+        }
+        DefaultSnapshotStatus::Incompatible {
+            reason,
+            can_auto_upgrade: true,
+        } => {
+            println!(
+                "default snapshot: outdated ({reason}; will auto-rebuild on next `cowsh` run, or run `cowsh freeze default --force`)"
+            );
+        }
+        DefaultSnapshotStatus::Incompatible {
+            reason,
+            can_auto_upgrade: false,
+        } => {
+            println!(
+                "default snapshot: incompatible ({reason}; rebuild with `cowsh freeze default --force`)"
+            );
+        }
     }
     println!("cowsh home: {}", store.root().display());
     Ok(())
@@ -1501,4 +1680,100 @@ fn repo_root() -> PathBuf {
 
 fn invalid_input(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_snapshot_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "cowsh-cli-main-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn old_v2_plain_default_snapshot_allows_auto_upgrade() {
+        let dir = temp_snapshot_dir("v2-plain");
+        let v2_manifest = serde_json::json!({
+            "format_version": 2,
+            "architecture": "aarch64-apple-darwin",
+            "ram_size": DEFAULT_RAM_SIZE,
+            "created_at_unix": 1797169537,
+            "memory_file": "base.mem",
+            "state_file": "base.state",
+            "kernel_file": null,
+            "initrd_file": null
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&v2_manifest).unwrap(),
+        )
+        .unwrap();
+
+        match inspect_snapshot_compat(&dir, None, true) {
+            DefaultSnapshotStatus::Incompatible {
+                reason,
+                can_auto_upgrade,
+            } => {
+                assert!(reason.contains("version 2"));
+                assert!(can_auto_upgrade);
+            }
+            _ => panic!("expected incompatible auto-upgradeable v2 snapshot"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outdated_default_snapshot_with_disk_or_custom_ram_does_not_auto_upgrade() {
+        let dir_disk = temp_snapshot_dir("v2-disk");
+        let v2_manifest = serde_json::json!({
+            "format_version": 2,
+            "ram_size": DEFAULT_RAM_SIZE,
+            "kernel_file": null,
+            "initrd_file": null
+        });
+        fs::write(
+            dir_disk.join("manifest.json"),
+            serde_json::to_vec(&v2_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir_disk.join("base.ext4"), b"disk").unwrap();
+        match inspect_snapshot_compat(&dir_disk, None, true) {
+            DefaultSnapshotStatus::Incompatible {
+                can_auto_upgrade, ..
+            } => assert!(!can_auto_upgrade),
+            _ => panic!("expected incompatible non-auto-upgradeable disk snapshot"),
+        }
+        let _ = fs::remove_dir_all(&dir_disk);
+
+        let dir_ram = temp_snapshot_dir("v2-ram");
+        let v2_ram = serde_json::json!({
+            "format_version": 2,
+            "ram_size": 256 * 1024 * 1024u64,
+            "kernel_file": null,
+            "initrd_file": null
+        });
+        fs::write(
+            dir_ram.join("manifest.json"),
+            serde_json::to_vec(&v2_ram).unwrap(),
+        )
+        .unwrap();
+        match inspect_snapshot_compat(&dir_ram, None, true) {
+            DefaultSnapshotStatus::Incompatible {
+                can_auto_upgrade, ..
+            } => assert!(!can_auto_upgrade),
+            _ => panic!("expected incompatible non-auto-upgradeable custom RAM snapshot"),
+        }
+        let _ = fs::remove_dir_all(&dir_ram);
+    }
 }

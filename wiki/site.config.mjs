@@ -31,9 +31,9 @@ export const CATEGORIES = [
       },
       {
         slug: "installation",
-        title: "Installation & Setup",
-        navLabel: "Installation",
-        summary: "macOS 15+ requirements, installer script, entitlements, base bundles, and source builds.",
+        title: "Install, Update & Uninstall",
+        navLabel: "Install & Update",
+        summary: "macOS 15+ requirements, installer script, updating, clean uninstall, entitlements, base bundles, and source builds.",
       },
       {
         slug: "cli-reference",

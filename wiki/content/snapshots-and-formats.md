@@ -41,7 +41,7 @@ Snapshot writes in `crates/cowsh-vmm/src/snapshot.rs` guarantee readers never se
 
 ## Compatibility manifest (`manifest.json`)
 
-Every snapshot stores explicit compatibility metadata (`format_version = 6`, `device_layout_version = 3`) alongside SHA-256 digests so VMM upgrades or mismatched GIC/kernel topologies fail cleanly with a clear upgrade prompt. Legacy `COWSHST1`–`COWSHST5` snapshots are rejected cleanly with instructions to run `cowsh freeze <name> --force`.
+Every snapshot stores explicit compatibility metadata (`format_version = 6`, `device_layout_version = 3`) alongside SHA-256 digests so VMM upgrades or mismatched GIC/kernel topologies fail cleanly with a clear upgrade prompt. Plain auto-bootstrapped `default` snapshots refresh automatically when outdated, while named or customized legacy `COWSHST1`–`COWSHST5` snapshots are rejected cleanly with instructions to run `cowsh freeze <name> --force`.
 
 <details>
 <summary>Expand full manifest.json schema example</summary>
