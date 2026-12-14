@@ -1,0 +1,1136 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #0d1117);
+  --surface: light-dark(#f5f7fa, #141a22);
+  --surface-raised: light-dark(#edf2f7, #1a222d);
+  --code-bg: light-dark(#f3f6fa, #0a0e14);
+  --border: light-dark(#d5dde6, #2a3442);
+  --border-strong: light-dark(#b4c2d1, #3b495c);
+  --text: light-dark(#141a21, #e6edf3);
+  --text-muted: light-dark(#475569, #9aa7b8);
+  --arch-blue: #1793d1;
+  --link: light-dark(#0a5c8a, #67c4f3);
+  --link-hover: light-dark(#08466a, #9be0ff);
+  --focus-ring: light-dark(#0a5c8a, #7dd3fc);
+  --accent-bg: light-dark(#e6f3fb, #132a3a);
+  --accent-fg: light-dark(#094e78, #8bd5fb);
+  --header-h: 56px;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]),
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]),
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+body {
+  margin: 0;
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.62;
+  color: var(--text);
+  background: var(--bg);
+}
+
+a {
+  color: var(--link);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+a:hover {
+  color: var(--link-hover);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skip-link {
+  position: absolute;
+  top: -60px;
+  left: 12px;
+  z-index: 200;
+  padding: 8px 14px;
+  background: var(--arch-blue);
+  color: #ffffff;
+  font-weight: 600;
+  border-radius: 4px;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  top: 10px;
+}
+
+/* Header */
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  height: var(--header-h);
+  background: var(--surface);
+  border-bottom: 2px solid var(--arch-blue);
+}
+
+.header-inner {
+  max-width: 1460px;
+  height: 100%;
+  margin: 0 auto;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.header-left,
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 700;
+  font-size: 1.05rem;
+  letter-spacing: -0.01em;
+}
+
+.brand-mark {
+  display: inline-grid;
+  place-items: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--arch-blue);
+  color: #ffffff;
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+
+.brand-wiki {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.version-badge {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  border: 1px solid var(--border);
+}
+
+.search-trigger,
+.icon-btn,
+.header-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 11px;
+  font: inherit;
+  font-size: 0.875rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.search-trigger:hover,
+.icon-btn:hover,
+.header-link:hover {
+  border-color: var(--arch-blue);
+  background: var(--surface-raised);
+}
+
+.search-trigger {
+  min-width: 190px;
+  justify-content: space-between;
+  color: var(--text-muted);
+}
+
+.search-trigger kbd,
+.site-footer kbd {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  padding: 1px 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.mobile-only {
+  display: none;
+}
+
+/* Shell Layout */
+.wiki-shell {
+  max-width: 1460px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr) 236px;
+  gap: 28px;
+  padding: 24px 20px 56px;
+  align-items: start;
+}
+
+.sidebar-rail {
+  position: sticky;
+  top: calc(var(--header-h) + 20px);
+  max-height: calc(100vh - var(--header-h) - 40px);
+  overflow-y: auto;
+  padding: 14px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.nav-section + .nav-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.nav-heading {
+  margin: 0 0 6px;
+  padding: 0 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sidebar-rail ul,
+.drawer-nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sidebar-rail a,
+.drawer-nav a {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border-left: 2px solid transparent;
+  font-size: 0.9rem;
+  text-decoration: none;
+  color: var(--text);
+}
+
+.sidebar-rail a:hover,
+.drawer-nav a:hover {
+  background: var(--surface-raised);
+  color: var(--link);
+}
+
+.sidebar-rail a.active,
+.drawer-nav a.active {
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  border-left-color: var(--arch-blue);
+  font-weight: 600;
+}
+
+/* Main Article Column */
+.main-col {
+  min-width: 0;
+  container-type: inline-size;
+  container-name: article;
+}
+
+.article-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.breadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.breadcrumbs li + li::before {
+  content: "/";
+  margin-right: 6px;
+  color: var(--text-muted);
+}
+
+.article-header h1 {
+  margin: 0 0 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: clamp(1.65rem, 2.5vw, 2.05rem);
+  line-height: 1.22;
+  letter-spacing: -0.015em;
+}
+
+.article-lead {
+  margin: 8px 0 18px;
+  font-size: 1.02rem;
+  color: var(--text-muted);
+}
+
+/* Inline TOC for narrower viewports */
+.inline-toc {
+  display: none;
+  margin: 0 0 18px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.inline-toc summary {
+  font-weight: 600;
+  font-size: 0.92rem;
+  cursor: pointer;
+}
+
+/* ArchWiki-style Infobox */
+.infobox {
+  float: right;
+  width: min(300px, 100%);
+  margin: 4px 0 18px 24px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-top: 3px solid var(--arch-blue);
+  border-radius: 5px;
+  font-size: 0.875rem;
+}
+
+.infobox-title {
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--border);
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+
+.infobox-dl {
+  margin: 0;
+  padding: 6px 12px;
+}
+
+.infobox-row {
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.infobox-row:last-child {
+  border-bottom: 0;
+}
+
+.infobox-row dt {
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.infobox-row dd {
+  margin: 2px 0 0;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  word-break: break-word;
+}
+
+.infobox-related {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.infobox-sub {
+  margin: 0 0 4px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.infobox-related ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+/* Headings & Body Prose */
+.article-body h2 {
+  margin: 28px 0 12px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+  font-size: 1.38rem;
+  line-height: 1.28;
+  scroll-margin-top: calc(var(--header-h) + 18px);
+}
+
+.article-body h3 {
+  margin: 22px 0 8px;
+  font-size: 1.12rem;
+  line-height: 1.35;
+  scroll-margin-top: calc(var(--header-h) + 18px);
+}
+
+.article-body h4 {
+  margin: 16px 0 6px;
+  font-size: 0.98rem;
+  scroll-margin-top: calc(var(--header-h) + 18px);
+}
+
+.heading-anchor {
+  margin-left: 8px;
+  font-weight: 400;
+  color: var(--text-muted);
+  text-decoration: none;
+  opacity: 0.45;
+}
+
+h2:hover .heading-anchor,
+h3:hover .heading-anchor,
+.heading-anchor:focus-visible {
+  opacity: 1;
+  color: var(--link);
+}
+
+.article-body p,
+.article-body ul,
+.article-body ol {
+  margin: 0 0 14px;
+}
+
+.article-body code:not(pre code) {
+  font-family: var(--mono);
+  font-size: 0.87em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+}
+
+/* ArchWiki Callouts */
+.callout {
+  margin: 16px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-left-width: 4px;
+  border-radius: 4px;
+  clear: left;
+}
+
+.callout-title {
+  margin: 0 0 4px !important;
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.callout-body p:last-child {
+  margin-bottom: 0;
+}
+
+.callout-note {
+  border-left-color: #1793d1;
+  background: light-dark(#f0f7fc, #10202d);
+}
+
+.callout-tip {
+  border-left-color: #16a34a;
+  background: light-dark(#f0fdf4, #0d2318);
+}
+
+.callout-important {
+  border-left-color: #6366f1;
+  background: light-dark(#eef2ff, #181b30);
+}
+
+.callout-warning {
+  border-left-color: #d97706;
+  background: light-dark(#fffbeb, #261b0b);
+}
+
+.callout-caution {
+  border-left-color: #dc2626;
+  background: light-dark(#fef2f2, #2a1214);
+}
+
+/* Code Blocks */
+.code-block {
+  margin: 16px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  overflow: hidden;
+  clear: both;
+}
+
+.code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.copy-btn {
+  padding: 2px 9px;
+  font-family: var(--sans);
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.copy-btn:hover {
+  border-color: var(--arch-blue);
+  color: var(--link);
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 0.855rem;
+  line-height: 1.52;
+}
+
+.tok-comment {
+  color: light-dark(#5c6b7a, #8b9bb0);
+  font-style: italic;
+}
+
+.tok-str {
+  color: light-dark(#0e6b3b, #7ee787);
+}
+
+.tok-kw {
+  color: light-dark(#0550ae, #79c0ff);
+  font-weight: 600;
+}
+
+.tok-num,
+.tok-var {
+  color: light-dark(#9a3412, #ffa657);
+}
+
+.tok-flag {
+  color: light-dark(#5b21b6, #d2a8ff);
+}
+
+/* Accessible Scrollable & Responsive Tables */
+.table-wrap {
+  margin: 16px 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  clear: both;
+}
+
+.table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.table-wrap th,
+.table-wrap td {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.table-wrap thead th {
+  background: var(--surface);
+  font-weight: 700;
+  border-bottom: 2px solid var(--border-strong);
+  white-space: nowrap;
+}
+
+.table-wrap tbody tr:nth-child(even) td {
+  background: light-dark(#fafbfd, #11161e);
+}
+
+.table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* ArchWiki Category Portal Cards */
+.portal-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 14px;
+  margin: 18px 0 24px;
+  clear: both;
+}
+
+.portal-card {
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--arch-blue);
+  border-radius: 5px;
+}
+
+.portal-card h3 {
+  margin: 0 0 10px !important;
+  font-size: 1rem !important;
+}
+
+.portal-card ul {
+  list-style: none;
+  margin: 0 !important;
+  padding: 0;
+}
+
+.portal-card li + li {
+  margin-top: 8px;
+}
+
+.portal-card a {
+  display: block;
+  text-decoration: none;
+}
+
+.portal-card strong {
+  display: block;
+  color: var(--link);
+  font-size: 0.93rem;
+}
+
+.portal-card a:hover strong {
+  text-decoration: underline;
+}
+
+.portal-card span {
+  display: block;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+/* Diagrams & Charts */
+.wiki-diagram,
+.wiki-chart {
+  margin: 20px 0;
+  padding: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  clear: both;
+}
+
+.wiki-diagram svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.wiki-diagram figcaption,
+.wiki-chart figcaption {
+  margin-top: 8px;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+.svg-panel {
+  fill: var(--bg);
+  stroke: var(--border);
+  stroke-width: 1.25;
+}
+
+.svg-box {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.25;
+}
+
+.svg-box-strong {
+  fill: var(--accent-bg);
+  stroke: var(--arch-blue);
+  stroke-width: 1.5;
+}
+
+.svg-box-accent {
+  fill: light-dark(#e8f5fd, #122d40);
+  stroke: var(--arch-blue);
+  stroke-width: 1.5;
+}
+
+.svg-box-dashed {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-dasharray: 5 4;
+  stroke-width: 1.25;
+}
+
+.svg-eyebrow {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  fill: var(--accent-fg);
+}
+
+.svg-title {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 700;
+  fill: var(--text);
+}
+
+.svg-mono {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  fill: var(--text-muted);
+}
+
+.svg-mono-bold {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  fill: var(--accent-fg);
+}
+
+.svg-note {
+  font-family: var(--sans);
+  font-size: 11px;
+  fill: var(--text-muted);
+}
+
+.svg-line {
+  stroke: var(--text-muted);
+  stroke-width: 1.75;
+}
+
+.svg-line-accent {
+  stroke: var(--arch-blue);
+  stroke-width: 2;
+}
+
+.svg-arrow-head {
+  fill: var(--arch-blue);
+}
+
+.chart-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.chart-sub {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.bar-chart {
+  margin: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.bar-row {
+  display: grid;
+  gap: 4px;
+}
+
+.bar-row dt {
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.bar-row dd {
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.bar-track {
+  height: 16px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  display: block;
+  height: 100%;
+  min-width: 5px;
+}
+
+.bar-cold {
+  background: light-dark(#64748b, #64748b);
+}
+
+.bar-thaw {
+  background: #1793d1;
+}
+
+.bar-pool-cli {
+  background: #0284c7;
+}
+
+.bar-pool-sock {
+  background: #16a34a;
+}
+
+.bar-val {
+  font-family: var(--mono);
+  font-size: 0.83rem;
+  white-space: nowrap;
+}
+
+.bar-val small {
+  color: var(--text-muted);
+}
+
+/* Right TOC Rail & Scrollspy */
+.toc-rail {
+  position: sticky;
+  top: calc(var(--header-h) + 20px);
+  max-height: calc(100vh - var(--header-h) - 40px);
+  overflow-y: auto;
+}
+
+.toc-sticky {
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.toc-heading {
+  margin: 0 0 8px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.toc-nav {
+  scroll-target-group: auto;
+}
+
+.toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.toc-list li {
+  margin: 3px 0;
+}
+
+.toc-d3 {
+  padding-left: 12px;
+}
+
+.toc-list a {
+  display: block;
+  padding: 2px 6px;
+  border-left: 2px solid transparent;
+  font-size: 0.83rem;
+  text-decoration: none;
+  color: var(--text-muted);
+  border-radius: 3px;
+}
+
+.toc-list a:hover {
+  color: var(--link);
+}
+
+.toc-list a:is(:target-current, .target-current) {
+  color: var(--accent-fg);
+  border-left-color: var(--arch-blue);
+  background: var(--accent-bg);
+  font-weight: 600;
+}
+
+/* Article Footer Pager */
+.page-pager {
+  margin-top: 32px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  clear: both;
+}
+
+.page-pager a {
+  display: block;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-decoration: none;
+}
+
+.page-pager a:hover {
+  border-color: var(--arch-blue);
+}
+
+.pager-next {
+  text-align: right;
+}
+
+.pager-dir {
+  display: block;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* Native Dialogs (Search Modal & Mobile Drawer) */
+.wiki-dialog {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  padding: 0;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(10, 15, 22, 0.58);
+}
+
+.search-dialog {
+  width: min(640px, calc(100vw - 24px));
+  max-height: min(78vh, 640px);
+  padding: 14px 16px;
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.dialog-head h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+#wiki-search-input {
+  width: 100%;
+  padding: 10px 12px;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+}
+
+.search-status {
+  margin: 8px 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.search-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 52vh;
+  overflow-y: auto;
+  display: grid;
+  gap: 6px;
+}
+
+.search-results a {
+  display: block;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  text-decoration: none;
+}
+
+.search-results a:hover,
+.search-results a[aria-selected="true"] {
+  border-color: var(--arch-blue);
+  background: var(--accent-bg);
+}
+
+.search-results strong {
+  display: block;
+  color: var(--link);
+  font-size: 0.92rem;
+}
+
+.search-results span {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.nav-drawer {
+  margin: 0;
+  height: 100dvh;
+  max-height: 100dvh;
+  width: min(300px, 84vw);
+  border-radius: 0 8px 8px 0;
+  padding: 16px;
+}
+
+/* Footer */
+.site-footer {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  padding: 18px 20px;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.footer-inner {
+  max-width: 1460px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.footer-inner p {
+  margin: 0;
+}
+
+.not-found {
+  max-width: 640px;
+  margin: 80px auto;
+  padding: 0 20px;
+}
+
+/* Responsive Breakpoints */
+@media (max-width: 1220px) {
+  .wiki-shell {
+    grid-template-columns: 244px minmax(0, 1fr);
+  }
+  .toc-rail {
+    display: none;
+  }
+  .inline-toc {
+    display: block;
+  }
+}
+
+@media (max-width: 960px) {
+  .wiki-shell {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px 14px 42px;
+  }
+  .sidebar-rail {
+    display: none;
+  }
+  .mobile-only {
+    display: inline-flex;
+  }
+  .infobox {
+    float: none;
+    width: 100%;
+    margin: 0 0 18px;
+  }
+  .search-trigger {
+    min-width: auto;
+  }
+  .search-trigger span {
+    display: none;
+  }
+  .page-pager {
+    grid-template-columns: 1fr;
+  }
+  .pager-next {
+    text-align: left;
+  }
+}
+
+@container article (max-width: 540px) {
+  .bar-row dd {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (forced-colors: active) {
+  .callout,
+  .infobox,
+  .sidebar-rail a.active {
+    border: 1px solid CanvasText;
+  }
+}

@@ -1,0 +1,777 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Marked } from "marked";
+import { SITE, CATEGORIES, ALL_PAGES } from "./site.config.mjs";
+import { renderDiagram } from "./diagrams.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONTENT_DIR = path.join(__dirname, "content");
+const ASSETS_DIR = path.join(__dirname, "assets");
+const DIST_DIR = path.join(__dirname, "dist");
+
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function stripTags(html) {
+  return html.replace(/<[^>]+>/g, "");
+}
+
+function slugify(text, seen) {
+  const base =
+    text
+      .toLowerCase()
+      .replace(/<[^>]+>/g, "")
+      .replace(/&[a-z0-9#]+;/gi, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "section";
+  const count = seen.get(base) || 0;
+  seen.set(base, count + 1);
+  return count === 0 ? base : `${base}-${count + 1}`;
+}
+
+function parseFrontmatter(raw) {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+  if (!match) {
+    return { meta: {}, body: raw };
+  }
+  const [, fmText, body] = match;
+  const meta = {};
+  let currentKey = null;
+  for (const line of fmText.split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const listMatch = line.match(/^\s+-\s+(.*)$/);
+    if (listMatch && currentKey) {
+      if (!Array.isArray(meta[currentKey])) meta[currentKey] = [];
+      meta[currentKey].push(listMatch[1].trim().replace(/^["']|["']$/g, ""));
+      continue;
+    }
+    const kv = line.match(/^([a-zA-Z0-9_]+):\s*(.*)$/);
+    if (kv) {
+      currentKey = kv[1];
+      const val = kv[2].trim();
+      if (!val) {
+        meta[currentKey] = [];
+      } else if (val.startsWith("[") && val.endsWith("]")) {
+        meta[currentKey] = val
+          .slice(1, -1)
+          .split(",")
+          .map((s) => s.trim().replace(/^["']|["']$/g, ""))
+          .filter(Boolean);
+      } else {
+        meta[currentKey] = val.replace(/^["']|["']$/g, "");
+      }
+    }
+  }
+  return { meta, body };
+}
+
+function highlightCode(rawCode, lang) {
+  const cleanLang = (lang || "text").toLowerCase();
+  if (
+    !["bash", "sh", "zsh", "shell", "rust", "rs", "json", "toml", "yaml", "yml"].includes(
+      cleanLang
+    )
+  ) {
+    return escapeHtml(rawCode);
+  }
+
+  const lines = rawCode.split("\n");
+  return lines
+    .map((line) => highlightLine(line, cleanLang))
+    .join("\n");
+}
+
+function highlightLine(line, lang) {
+  const rustKw =
+    /^(pub|fn|let|mut|const|struct|enum|impl|use|mod|crate|if|else|match|for|while|loop|return|unsafe|extern|as|in|where|self|Self|true|false|Some|None|Ok|Err)\b/;
+  const shKw = /^(export|if|then|else|fi|for|do|done|while|case|esac|in|function|trap)\b/;
+
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    // Comments
+    if (
+      (["bash", "sh", "zsh", "shell", "toml", "yaml", "yml"].includes(lang) &&
+        line[i] === "#" &&
+        (i === 0 || /\s/.test(line[i - 1]))) ||
+      (["rust", "rs"].includes(lang) && line.slice(i, i + 2) === "//")
+    ) {
+      out += `<span class="tok-comment">${escapeHtml(line.slice(i))}</span>`;
+      break;
+    }
+
+    // Quoted strings (skip Rust lifetime quotes like 'static)
+    if (line[i] === '"' || (line[i] === "'" && !["rust", "rs"].includes(lang))) {
+      const q = line[i];
+      let j = i + 1;
+      while (j < line.length) {
+        if (line[j] === "\\" && j + 1 < line.length) {
+          j += 2;
+          continue;
+        }
+        if (line[j] === q) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += `<span class="tok-str">${escapeHtml(line.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
+    // Hex literals / numbers
+    const hexMatch = line.slice(i).match(/^0x[0-9a-fA-F_]+/);
+    if (hexMatch && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
+      out += `<span class="tok-num">${escapeHtml(hexMatch[0])}</span>`;
+      i += hexMatch[0].length;
+      continue;
+    }
+
+    // CLI flags / env vars in shell
+    if (["bash", "sh", "zsh", "shell"].includes(lang)) {
+      const envMatch = line.slice(i).match(/^(COWSH_[A-Z0-9_]+|\$COWSH_[A-Z0-9_]+|\$HOME|\$\{[^}]+\})/);
+      if (envMatch && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
+        out += `<span class="tok-var">${escapeHtml(envMatch[0])}</span>`;
+        i += envMatch[0].length;
+        continue;
+      }
+      const flagMatch = line.slice(i).match(/^--?[a-zA-Z0-9][-a-zA-Z0-9_]*/);
+      if (flagMatch && (i === 0 || /\s/.test(line[i - 1]))) {
+        out += `<span class="tok-flag">${escapeHtml(flagMatch[0])}</span>`;
+        i += flagMatch[0].length;
+        continue;
+      }
+    }
+
+    // Keywords
+    const kwRegex = ["rust", "rs"].includes(lang)
+      ? rustKw
+      : ["bash", "sh", "zsh", "shell"].includes(lang)
+        ? shKw
+        : null;
+    if (kwRegex && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
+      const kwMatch = line.slice(i).match(kwRegex);
+      if (kwMatch) {
+        out += `<span class="tok-kw">${escapeHtml(kwMatch[0])}</span>`;
+        i += kwMatch[0].length;
+        continue;
+      }
+    }
+
+    out += escapeHtml(line[i]);
+    i++;
+  }
+  return out;
+}
+
+function pageUrl(targetSlug, rootPrefix) {
+  if (targetSlug === "index") return rootPrefix;
+  return `${rootPrefix}${targetSlug}/`;
+}
+
+function rewriteHref(href, rootPrefix) {
+  if (!href) return href;
+  if (/^(https?:|mailto:|tel:|#)/i.test(href)) return href;
+  const hashIdx = href.indexOf("#");
+  const pathPart = hashIdx === -1 ? href : href.slice(0, hashIdx);
+  const hashPart = hashIdx === -1 ? "" : href.slice(hashIdx);
+  if (pathPart.endsWith(".md")) {
+    const cleanSlug = pathPart.replace(/^\.\//, "").replace(/\.md$/, "");
+    return `${pageUrl(cleanSlug, rootPrefix)}${hashPart}`;
+  }
+  return href;
+}
+
+function renderPortalGrid(rootPrefix) {
+  const cards = CATEGORIES.map((cat) => {
+    const items = cat.pages
+      .map(
+        (p) =>
+          `<li><a href="${pageUrl(p.slug, rootPrefix)}"><strong>${escapeHtml(
+            p.navLabel
+          )}</strong><span>${escapeHtml(p.summary)}</span></a></li>`
+      )
+      .join("");
+    return `<section class="portal-card" aria-labelledby="cat-${cat.id}">
+      <h3 id="cat-${cat.id}">${escapeHtml(cat.label)}</h3>
+      <ul>${items}</ul>
+    </section>`;
+  }).join("");
+  return `<div class="portal-grid">${cards}</div>`;
+}
+
+function compileMarkdownPage(pageMeta, rootPrefix) {
+  const mdPath = path.join(CONTENT_DIR, `${pageMeta.slug}.md`);
+  if (!fs.existsSync(mdPath)) {
+    throw new Error(`Missing wiki content file: ${mdPath}`);
+  }
+  const raw = fs.readFileSync(mdPath, "utf8");
+  const { meta, body } = parseFrontmatter(raw);
+  const title = meta.title || pageMeta.title;
+  const subtitle = meta.subtitle || pageMeta.summary;
+
+  const headings = [];
+  const seenIds = new Map([
+    ["top", 1],
+    ["main-content", 1],
+    ["search-dialog", 1],
+    ["nav-dialog", 1],
+  ]);
+  const calloutLabels = {
+    NOTE: { cls: "note", label: "Note" },
+    TIP: { cls: "tip", label: "Tip" },
+    IMPORTANT: { cls: "important", label: "Important" },
+    WARNING: { cls: "warning", label: "Warning" },
+    CAUTION: { cls: "caution", label: "Caution" },
+  };
+
+  const md = new Marked({ gfm: true, breaks: false });
+  const parser = md;
+  const renderer = {
+    heading(token) {
+      const innerHtml = this.parser.parseInline(token.tokens);
+      const plainText = stripTags(innerHtml).trim();
+      const depth = token.depth === 1 ? 2 : token.depth;
+      const id = slugify(plainText, seenIds);
+      headings.push({
+        id,
+        text: plainText,
+        depth,
+        snippetText: plainText,
+      });
+      return `<h${depth} id="${id}">${innerHtml}<a class="heading-anchor" href="#${id}" aria-label="Direct link to ${escapeHtml(plainText)}">#</a></h${depth}>\n`;
+    },
+
+    link(token) {
+      const inner = this.parser.parseInline(token.tokens);
+      const href = rewriteHref(token.href, rootPrefix);
+      const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : "";
+      const isExternal = /^https?:\/\//i.test(href);
+      const extAttrs = isExternal ? ` target="_blank" rel="noopener noreferrer"` : "";
+      return `<a href="${escapeHtml(href)}"${titleAttr}${extAttrs}>${inner}</a>`;
+    },
+
+    blockquote(token) {
+      const innerHtml = this.parser.parse(token.tokens);
+      const m = innerHtml.match(/^<p>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*([\s\S]*)$/i);
+      if (m) {
+        const kind = m[1].toUpperCase();
+        const cfg = calloutLabels[kind];
+        const rest = m[2].replace(/^<br\s*\/?>\s*/i, "");
+        const bodyHtml = rest.startsWith("</p>") ? rest.slice(4) : `<p>${rest}`;
+        return `<div class="callout callout-${cfg.cls}" role="note">
+          <p class="callout-title">${cfg.label}</p>
+          <div class="callout-body">${bodyHtml}</div>
+        </div>\n`;
+      }
+      return `<blockquote>\n${innerHtml}</blockquote>\n`;
+    },
+
+    code(token) {
+      const lang = (token.lang || "text").trim() || "text";
+      const safeLang = escapeHtml(lang);
+      const highlighted = highlightCode(token.text, lang);
+      return `<figure class="code-block">
+        <div class="code-bar">
+          <span class="code-lang">${safeLang}</span>
+          <button type="button" class="copy-btn" data-copy>Copy</button>
+        </div>
+        <pre tabindex="0" role="region" aria-label="${safeLang} code snippet"><code class="language-${safeLang}">${highlighted}</code></pre>
+      </figure>\n`;
+    },
+
+    table(token) {
+      const colLabels = token.header.map((cell) =>
+        stripTags(this.parser.parseInline(cell.tokens)).trim()
+      );
+      const ths = token.header
+        .map((cell, idx) => {
+          const align = token.align[idx] ? ` style="text-align:${token.align[idx]}"` : "";
+          return `<th scope="col"${align}>${this.parser.parseInline(cell.tokens)}</th>`;
+        })
+        .join("");
+      const trs = token.rows
+        .map((row) => {
+          const tds = row
+            .map((cell, idx) => {
+              const align = token.align[idx] ? ` style="text-align:${token.align[idx]}"` : "";
+              const label = escapeHtml(colLabels[idx] || "");
+              return `<td data-label="${label}"${align}>${this.parser.parseInline(cell.tokens)}</td>`;
+            })
+            .join("");
+          return `<tr>${tds}</tr>`;
+        })
+        .join("\n");
+      const tableSummary = escapeHtml(colLabels.slice(0, 3).join(", ") || "Data table");
+      return `<div class="table-wrap" tabindex="0" role="region" aria-label="${tableSummary}">
+        <table>
+          <thead><tr>${ths}</tr></thead>
+          <tbody>${trs}</tbody>
+        </table>
+      </div>\n`;
+    },
+  };
+
+  md.use({ renderer });
+  let htmlBody = parser.parse(body);
+
+  // Replace custom diagram and portal block tokens
+  htmlBody = htmlBody.replace(/<p>\{\{diagram:([a-z0-9-]+)\}\}<\/p>/g, (_, name) =>
+    renderDiagram(name)
+  );
+  htmlBody = htmlBody.replace(/<p>\{\{category-portal\}\}<\/p>/g, () =>
+    renderPortalGrid(rootPrefix)
+  );
+
+  // Extract section text cleanly for full-text search indexing
+  const sectionTextById = new Map();
+  const hRegex = /<h[234]\s+id="([^"]+)"[^>]*>[\s\S]*?<\/h[234]>/g;
+  const matches = [...htmlBody.matchAll(hRegex)];
+  for (let i = 0; i < matches.length; i++) {
+    const start = matches[i].index + matches[i][0].length;
+    const end = i + 1 < matches.length ? matches[i + 1].index : htmlBody.length;
+    const rawSlice = stripTags(htmlBody.slice(start, end))
+      .replace(/\s+/g, " ")
+      .trim();
+    sectionTextById.set(matches[i][1], rawSlice.slice(0, 600));
+  }
+
+  // Build search snippets indexed per section
+  const searchEntries = [
+    {
+      title,
+      section: pageMeta.categoryLabel,
+      url: pageUrl(pageMeta.slug, ""),
+      snippet: subtitle,
+      keywords: [pageMeta.categoryLabel, pageMeta.slug, ...(meta.keywords || [])].join(" "),
+    },
+  ];
+  for (const h of headings.filter((h) => h.depth <= 3)) {
+    const bodyText = sectionTextById.get(h.id) || h.snippetText;
+    const preview = bodyText.length > 120 ? `${bodyText.slice(0, 117)}...` : bodyText;
+    searchEntries.push({
+      title: `${title} — ${h.text}`,
+      section: pageMeta.categoryLabel,
+      url: `${pageUrl(pageMeta.slug, "")}#${h.id}`,
+      snippet: preview || h.snippetText,
+      keywords: `${title} ${h.text} ${pageMeta.categoryLabel} ${bodyText}`,
+    });
+  }
+
+  return {
+    meta,
+    title,
+    subtitle,
+    headings,
+    htmlBody,
+    searchEntries,
+  };
+}
+
+function renderSidebarNav(currentSlug, rootPrefix, idPrefix) {
+  return CATEGORIES.map((cat) => {
+    const links = cat.pages
+      .map((p) => {
+        const active = p.slug === currentSlug;
+        return `<li><a href="${pageUrl(p.slug, rootPrefix)}"${
+          active ? ' aria-current="page" class="active"' : ""
+        }>${escapeHtml(p.navLabel)}</a></li>`;
+      })
+      .join("");
+    return `<div class="nav-section">
+      <p class="nav-heading" id="${idPrefix}-${cat.id}">${escapeHtml(cat.label)}</p>
+      <ul aria-labelledby="${idPrefix}-${cat.id}">${links}</ul>
+    </div>`;
+  }).join("");
+}
+
+function renderTocList(headings) {
+  const tocItems = headings.filter((h) => h.depth === 2 || h.depth === 3);
+  if (tocItems.length === 0) return "";
+  return `<ol class="toc-list">${tocItems
+    .map(
+      (h) =>
+        `<li class="toc-d${h.depth}"><a href="#${h.id}">${escapeHtml(h.text)}</a></li>`
+    )
+    .join("")}</ol>`;
+}
+
+function renderInfobox(meta, rootPrefix) {
+  const rows = [];
+  if (meta.applies_to) rows.push(["Applies to", meta.applies_to]);
+  if (meta.platform) rows.push(["Platform", meta.platform]);
+  if (meta.crates) rows.push(["Source crates", meta.crates]);
+  if (meta.protocol) rows.push(["Protocol / Format", meta.protocol]);
+  if (rows.length === 0 && !meta.related) return "";
+
+  const rowHtml = rows
+    .map(
+      ([k, v]) =>
+        `<div class="infobox-row"><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`
+    )
+    .join("");
+  const related = Array.isArray(meta.related)
+    ? `<div class="infobox-related">
+        <p class="infobox-sub">Related articles</p>
+        <ul>${meta.related
+          .map((item) => {
+            const [slug, label] = item.split("|").map((s) => s.trim());
+            const page = ALL_PAGES.find((p) => p.slug === slug);
+            const text = label || page?.navLabel || slug;
+            return `<li><a href="${pageUrl(slug, rootPrefix)}">${escapeHtml(text)}</a></li>`;
+          })
+          .join("")}</ul>
+      </div>`
+    : "";
+
+  return `<aside class="infobox" aria-label="Article summary metadata">
+    <p class="infobox-title">${escapeHtml(meta.infobox_title || "Article Summary")}</p>
+    <dl class="infobox-dl">${rowHtml}</dl>
+    ${related}
+  </aside>`;
+}
+
+function renderPageHtml({ pageMeta, compiled, prevPage, nextPage, rootPrefix }) {
+  const { meta, title, subtitle, headings, htmlBody } = compiled;
+  const fullTitle =
+    pageMeta.slug === "index"
+      ? `${SITE.name} — ArchWiki-style Documentation for cowsh v${SITE.version}`
+      : `${title} — ${SITE.name}`;
+  const canonicalUrl = `${SITE.defaultOrigin.replace(/\/$/, "")}/${
+    pageMeta.slug === "index" ? "" : `${pageMeta.slug}/`
+  }`;
+  const tocHtml = renderTocList(headings);
+  const infoboxHtml = renderInfobox(meta, rootPrefix);
+  const sourceDocUrl = `${SITE.repoUrl}/blob/main/wiki/content/${pageMeta.slug}.md`;
+
+  const inlineTocHtml = tocHtml
+    ? `<details class="inline-toc">
+        <summary>Contents (${headings.filter((h) => h.depth === 2 || h.depth === 3).length})</summary>
+        <nav aria-label="Article contents">${tocHtml}</nav>
+      </details>`
+    : "";
+
+  const pagerHtml =
+    prevPage || nextPage
+      ? `<nav class="page-pager" aria-label="Article sequence navigation">
+          <div class="pager-prev">${
+            prevPage
+              ? `<a href="${pageUrl(prevPage.slug, rootPrefix)}"><span class="pager-dir">Previous</span><strong>${escapeHtml(
+                  prevPage.navLabel
+                )}</strong></a>`
+              : ""
+          }</div>
+          <div class="pager-next">${
+            nextPage
+              ? `<a href="${pageUrl(nextPage.slug, rootPrefix)}"><span class="pager-dir">Next</span><strong>${escapeHtml(
+                  nextPage.navLabel
+                )}</strong></a>`
+              : ""
+          }</div>
+        </nav>`
+      : "";
+
+  return `<!DOCTYPE html>
+<html lang="en" data-root="${escapeHtml(rootPrefix)}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>${escapeHtml(fullTitle)}</title>
+  <meta name="description" content="${escapeHtml(subtitle)}">
+  <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
+  <link rel="icon" type="image/svg+xml" href="${rootPrefix}assets/favicon.svg">
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("cowsh-wiki-theme");
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (t === "dark" || t === "light") {
+          if (meta) meta.setAttribute("content", t);
+          document.documentElement.setAttribute("data-theme", t);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="${rootPrefix}assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="header-left">
+        <button type="button" id="open-nav-btn" class="icon-btn mobile-only" aria-label="Open navigation menu" aria-haspopup="dialog" aria-controls="nav-dialog" aria-expanded="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
+        <a class="brand" href="${pageUrl("index", rootPrefix)}">
+          <span class="brand-mark" aria-hidden="true">&gt;_</span>
+          <span class="brand-name">cowsh</span>
+          <span class="brand-wiki">Wiki</span>
+        </a>
+        <span class="version-badge">v${escapeHtml(SITE.version)}</span>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" id="open-search-btn" class="search-trigger" aria-haspopup="dialog" aria-controls="search-dialog">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <span>Search wiki...</span>
+          <kbd aria-hidden="true">/</kbd>
+        </button>
+
+        <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Toggle color theme" title="Cycle theme: Auto / Light / Dark">
+          <span class="theme-label" id="theme-label">Theme</span>
+        </button>
+
+        <a class="header-link" href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="wiki-shell">
+    <aside class="sidebar-rail" aria-label="Wiki categories">
+      <nav aria-label="Primary wiki navigation">
+        ${renderSidebarNav(pageMeta.slug, rootPrefix, "side")}
+      </nav>
+    </aside>
+
+    <main id="main-content" class="main-col" tabindex="-1">
+      <article class="wiki-article">
+        <div class="article-topbar">
+          <nav class="breadcrumbs" aria-label="Breadcrumb">
+            <ol>
+              <li><a href="${pageUrl("index", rootPrefix)}">cowsh Wiki</a></li>
+              <li><span>${escapeHtml(pageMeta.categoryLabel)}</span></li>
+              <li aria-current="page"><span>${escapeHtml(pageMeta.navLabel)}</span></li>
+            </ol>
+          </nav>
+          <a class="source-link" href="${escapeHtml(sourceDocUrl)}" target="_blank" rel="noopener noreferrer">View Markdown source</a>
+        </div>
+
+        <div class="article-header">
+          <h1 id="top">${escapeHtml(title)}</h1>
+          <p class="article-lead">${escapeHtml(subtitle)}</p>
+        </div>
+
+        ${inlineTocHtml}
+
+        <div class="article-body">
+          ${infoboxHtml}
+          ${htmlBody}
+        </div>
+
+        ${pagerHtml}
+      </article>
+    </main>
+
+    <aside class="toc-rail" aria-label="On this page">
+      ${
+        tocHtml
+          ? `<div class="toc-sticky">
+              <p class="toc-heading">Contents</p>
+              <nav class="toc-nav" aria-label="Page sections">
+                ${tocHtml}
+              </nav>
+            </div>`
+          : ""
+      }
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <p><strong>cowsh Wiki</strong> · Version <code>${escapeHtml(SITE.version)}</code> (${escapeHtml(SITE.snapshotFormat)}, ${escapeHtml(SITE.poolProtocol)}, Linux <code>${escapeHtml(SITE.kernelVersion)}</code>)</p>
+      <p>Licensed under <a href="${escapeHtml(SITE.repoUrl)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${escapeHtml(SITE.license)}</a> · <a href="${pageUrl("contributing", rootPrefix)}#documentation-sync-automation">Auto-synced via repository skill</a> · Press <kbd>/</kbd> to search</p>
+    </div>
+  </footer>
+
+  <dialog id="nav-dialog" class="wiki-dialog nav-drawer" aria-labelledby="nav-drawer-title" closedby="any">
+    <div class="dialog-head">
+      <h2 id="nav-drawer-title">Wiki Navigation</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn" aria-label="Close navigation menu">Close</button>
+      </form>
+    </div>
+    <nav class="drawer-nav" aria-label="Mobile wiki navigation">
+      ${renderSidebarNav(pageMeta.slug, rootPrefix, "drawer")}
+    </nav>
+  </dialog>
+
+  <dialog id="search-dialog" class="wiki-dialog search-dialog" aria-labelledby="search-dialog-title" closedby="any">
+    <div class="dialog-head">
+      <h2 id="search-dialog-title">Search cowsh Wiki</h2>
+      <form method="dialog">
+        <button type="submit" class="icon-btn" aria-label="Close search dialog">Esc</button>
+      </form>
+    </div>
+    <search>
+      <label for="wiki-search-input" class="visually-hidden">Search pages, flags, protocols, and sections</label>
+      <input id="wiki-search-input" type="search" placeholder="Filter by flag, protocol, IPA, or topic (e.g. CWPL, COWSHST6, clonefile)..." autocomplete="off" spellcheck="false">
+    </search>
+    <p id="search-status" class="search-status" aria-live="polite">Type to filter across all wiki pages and headings.</p>
+    <ul id="search-results" class="search-results"></ul>
+  </dialog>
+
+  <script src="${rootPrefix}assets/wiki.js" defer></script>
+</body>
+</html>
+`;
+}
+
+function renderNotFoundHtml() {
+  return `<!DOCTYPE html>
+<html lang="en" data-root="./">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Page Not Found — ${escapeHtml(SITE.name)}</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="stylesheet" href="./assets/style.css">
+</head>
+<body>
+  <main id="main-content" class="not-found">
+    <h1>Page not found</h1>
+    <p>The requested wiki article does not exist at this path.</p>
+    <p><a href="./">Return to cowsh Wiki Home</a></p>
+  </main>
+</body>
+</html>
+`;
+}
+
+function copyAssets() {
+  const outAssets = path.join(DIST_DIR, "assets");
+  fs.mkdirSync(outAssets, { recursive: true });
+  for (const name of fs.readdirSync(ASSETS_DIR)) {
+    fs.copyFileSync(path.join(ASSETS_DIR, name), path.join(outAssets, name));
+  }
+  const publicDir = path.join(__dirname, "public");
+  if (fs.existsSync(publicDir)) {
+    for (const name of fs.readdirSync(publicDir)) {
+      fs.copyFileSync(path.join(publicDir, name), path.join(DIST_DIR, name));
+    }
+  }
+}
+
+function verifyDist(emittedHtmlFiles) {
+  const idsByFile = new Map();
+  const linksToVerify = [];
+
+  for (const filePath of emittedHtmlFiles) {
+    const html = fs.readFileSync(filePath, "utf8");
+    const rel = path.relative(DIST_DIR, filePath);
+
+    if (!html.includes('<html lang="en"')) {
+      throw new Error(`${rel}: missing lang="en" on <html>`);
+    }
+    const h1Matches = html.match(/<h1\b/g) || [];
+    if (h1Matches.length !== 1) {
+      throw new Error(`${rel}: expected exactly 1 <h1>, found ${h1Matches.length}`);
+    }
+    const headingLevels = [...html.matchAll(/<h([1-6])\b/g)].map((m) => Number(m[1]));
+    for (let i = 1; i < headingLevels.length; i++) {
+      if (headingLevels[i] - headingLevels[i - 1] > 1) {
+        throw new Error(
+          `${rel}: skipped heading level h${headingLevels[i - 1]} -> h${headingLevels[i]}`
+        );
+      }
+    }
+
+    const ids = new Set();
+    for (const m of html.matchAll(/\sid="([^"]+)"/g)) {
+      ids.add(m[1]);
+    }
+    idsByFile.set(path.resolve(filePath), ids);
+
+    for (const m of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) {
+      const target = m[1];
+      if (/^(https?:|mailto:|tel:|data:)/i.test(target)) continue;
+      linksToVerify.push({ fromFile: filePath, target });
+    }
+  }
+
+  for (const { fromFile, target } of linksToVerify) {
+    const hashIdx = target.indexOf("#");
+    const rawPath = hashIdx === -1 ? target : target.slice(0, hashIdx);
+    const fragment = hashIdx === -1 ? "" : target.slice(hashIdx + 1);
+    const resolved = rawPath
+      ? path.resolve(path.dirname(fromFile), rawPath)
+      : path.resolve(fromFile);
+    let finalFile = resolved;
+    if (fs.existsSync(finalFile) && fs.statSync(finalFile).isDirectory()) {
+      finalFile = path.join(finalFile, "index.html");
+    }
+    if (!fs.existsSync(finalFile)) {
+      throw new Error(
+        `Broken internal reference in ${path.relative(DIST_DIR, fromFile)}: ${target} -> missing ${finalFile}`
+      );
+    }
+    if (fragment) {
+      const targetIds = idsByFile.get(finalFile);
+      if (targetIds && !targetIds.has(fragment)) {
+        throw new Error(
+          `Broken anchor in ${path.relative(DIST_DIR, fromFile)}: ${target} (#${fragment} not found in ${path.relative(DIST_DIR, finalFile)})`
+        );
+      }
+    }
+  }
+}
+
+function build() {
+  fs.rmSync(DIST_DIR, { recursive: true, force: true });
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  fs.writeFileSync(path.join(DIST_DIR, ".nojekyll"), "");
+  copyAssets();
+
+  const searchIndex = [];
+  const emittedHtmlFiles = [];
+
+  for (let i = 0; i < ALL_PAGES.length; i++) {
+    const pageMeta = ALL_PAGES[i];
+    const isHome = pageMeta.slug === "index";
+    const rootPrefix = isHome ? "./" : "../";
+    const compiled = compileMarkdownPage(pageMeta, rootPrefix);
+    const prevPage = i > 0 ? ALL_PAGES[i - 1] : null;
+    const nextPage = i + 1 < ALL_PAGES.length ? ALL_PAGES[i + 1] : null;
+
+    const html = renderPageHtml({
+      pageMeta,
+      compiled,
+      prevPage,
+      nextPage,
+      rootPrefix,
+    });
+
+    const outDir = isHome ? DIST_DIR : path.join(DIST_DIR, pageMeta.slug);
+    fs.mkdirSync(outDir, { recursive: true });
+    const outFile = path.join(outDir, "index.html");
+    fs.writeFileSync(outFile, html);
+    emittedHtmlFiles.push(outFile);
+    searchIndex.push(...compiled.searchEntries);
+  }
+
+  const notFoundPath = path.join(DIST_DIR, "404.html");
+  fs.writeFileSync(notFoundPath, renderNotFoundHtml());
+  emittedHtmlFiles.push(notFoundPath);
+
+  fs.writeFileSync(
+    path.join(DIST_DIR, "search-index.json"),
+    JSON.stringify(searchIndex, null, 2)
+  );
+
+  verifyDist(emittedHtmlFiles);
+  console.log(
+    `Built ${ALL_PAGES.length} wiki pages (${searchIndex.length} search entries) into ${DIST_DIR}`
+  );
+}
+
+build();
