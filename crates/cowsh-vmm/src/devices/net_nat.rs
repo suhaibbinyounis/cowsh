@@ -26,12 +26,19 @@ const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
 
+use std::sync::OnceLock;
+
 const TCP_MSS: usize = 1460;
 const TCP_HOST_BUF_CAP: usize = 256 * 1024;
-const MAX_UDP_FLOWS: usize = 128;
-const MAX_TCP_CONNS: usize = 256;
+const MAX_UDP_FLOWS: usize = 256;
+const MAX_TCP_CONNS: usize = 512;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_RX_FRAMES: usize = 512;
+const MAX_RX_FRAMES: usize = 1024;
+
+fn trace_net_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("COWSH_TRACE_NET").is_some())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TcpKey {
@@ -661,11 +668,27 @@ impl NetNat {
             return;
         }
         if self.tcp_conns.len() >= MAX_TCP_CONNS || dst_ip.is_multicast() || dst_ip.is_broadcast() {
+            if trace_net_enabled() {
+                eprintln!(
+                    "[cowsh-net] tcp reject {}:{} -> {}:{} (active={})",
+                    GUEST_IP,
+                    src_port,
+                    dst_ip,
+                    dst_port,
+                    self.tcp_conns.len()
+                );
+            }
             self.send_tcp_rst(key, 0, seq.wrapping_add(1));
             return;
         }
 
         let target_ip = self.map_target_ip(dst_ip, dst_port);
+        if trace_net_enabled() {
+            eprintln!(
+                "[cowsh-net] tcp syn {}:{} -> {}:{} (target {}:{})",
+                GUEST_IP, src_port, dst_ip, dst_port, target_ip, dst_port
+            );
+        }
         match connect_nonblock_tcp(target_ip, dst_port) {
             Ok((fd, connected_now)) => {
                 let isn = self.alloc_seq();

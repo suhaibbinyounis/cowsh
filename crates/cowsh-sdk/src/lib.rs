@@ -1,4 +1,5 @@
 pub mod fetch;
+pub mod oci;
 pub mod pool;
 pub mod store;
 
@@ -11,8 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 pub use cowsh_vmm;
+pub use cowsh_vmm::ext4::create_ext4_from_dir;
 pub use cowsh_vmm::ext4_diff::{
-    Ext4DiffChange, Ext4DiffEntry, Ext4DiffReport, Ext4EntryKind, Ext4SuperSummary, diff_ext4,
+    Ext4DiffChange, Ext4DiffEntry, Ext4DiffReport, Ext4EntryKind, Ext4SuperSummary,
+    apply_ext4_diff_to_host, diff_ext4, extract_ext4_to_dir, resize_ext4_image,
     validate_ext4_image,
 };
 pub use cowsh_vmm::protocol::{WakeMode, WakePacket};

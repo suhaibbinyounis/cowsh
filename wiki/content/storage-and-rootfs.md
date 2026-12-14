@@ -48,12 +48,36 @@ cowsh disk discard ~/.cowsh/tmp/run-12345.ext4
 > [!TIP]
 > `cowsh diff BASE CLONE --commit` commits changes into the existing `BASE` snapshot and removes clones inside `$COWSH_HOME/tmp/` unless `--keep-clone` is passed; `--discard` deletes the validated non-symlink clone after printing the diff.
 
-### Creating standalone images (`cowsh disk create`)
+### Host directory sharing (`-v` / `--volume`)
 
-`cowsh` formats sparse Linux-mountable `ext4` images (`ext2 Dynamic Rev`, 4 KiB blocks, 256-byte inodes, `/` + `/lost+found`, `1 MiB..=64 GiB`) purely in Rust (`ext4.rs`), without needing `mkfs.ext4`:
+Share a macOS project directory with a Linux microVM without waiting for a custom kernel or `virtio-fs` daemon:
+
+```bash
+cowsh -v ./project:/workspace -c "ls /workspace && echo from-vm > /workspace/out.txt"
+cowsh -v ./project:/app:ro -c "cat /app/out.txt"   # Read-only: host directory stays untouched
+```
+
+Under the hood, `cowsh` packs the host directory into a sparse `ext4` baseline, creates an APFS `clonefile(2)` working copy, mounts it at `/mnt` (symlinking custom guest paths like `/app` -> `/mnt`), and on exit diffs the baseline against the working image via `apply_ext4_diff_to_host` to write back added, modified, and deleted entries (skipped when `:ro` is set).
+
+### Importing OCI images (`cowsh freeze --image`)
+
+Pull any `linux/arm64` OCI image from Docker Hub, GHCR, or Quay directly into a frozen CoW snapshot:
+
+```bash
+cowsh freeze alpine --image alpine:3.20
+cowsh -s alpine -c "cat /etc/os-release"
+```
+
+The zero-dependency registry puller (`crates/cowsh-sdk/src/oci.rs`) handles Bearer token challenges, selects the `linux/arm64` manifest from multi-arch indexes, applies OCI `.wh.*` and `.wh..wh..opq` whiteout layers, packs the flattened rootfs into sparse `ext4`, and boots + freezes it using `ChrootRootfs`.
+
+### Creating, importing & resizing standalone images (`cowsh disk`)
+
+`cowsh` formats, populates, and resizes sparse Linux-mountable `ext4` images (`ext2 Dynamic Rev`, 4 KiB blocks, 256-byte inodes, direct + single/double-indirect blocks, `1 MiB..=64 GiB`) purely in Rust (`ext4.rs`, `ext4_diff.rs`), without needing `mkfs.ext4` or `resize2fs`:
 
 ```bash
 cowsh disk create data.ext4 --size 512
+cowsh disk import ./my-dir populated.ext4 --size 64
+cowsh disk resize populated.ext4 --size 256
 cowsh --cold --disk data.ext4 -c "echo persisted > /workspace/hello"
 ```
 

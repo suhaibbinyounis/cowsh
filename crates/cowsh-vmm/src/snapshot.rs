@@ -916,8 +916,19 @@ pub fn open_snapshot_for_thaw(
     dir: &Path,
     expected_gic: Option<&SnapshotGicCompat>,
 ) -> io::Result<OpenedSnapshot> {
+    open_snapshot_for_thaw_opts(dir, expected_gic, true)
+}
+
+/// Opens a snapshot for thaw, optionally skipping the redundant SHA-256 hash over `base.state`
+/// (e.g. for pool workers launched by a coordinator that already validated the snapshot).
+/// Manifest compatibility, `O_NOFOLLOW`, file sizes, and `base.state` CRC-32 are always verified.
+pub fn open_snapshot_for_thaw_opts(
+    dir: &Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+    verify_state_sha256: bool,
+) -> io::Result<OpenedSnapshot> {
     let lock = SnapshotLock::acquire_shared(dir)?;
-    let mut opened = open_snapshot_unlocked(dir, expected_gic)?;
+    let mut opened = open_snapshot_unlocked_opts(dir, expected_gic, verify_state_sha256)?;
     opened._lock = lock;
     Ok(opened)
 }
@@ -925,6 +936,14 @@ pub fn open_snapshot_for_thaw(
 pub(crate) fn open_snapshot_unlocked(
     dir: &Path,
     expected_gic: Option<&SnapshotGicCompat>,
+) -> io::Result<OpenedSnapshot> {
+    open_snapshot_unlocked_opts(dir, expected_gic, true)
+}
+
+fn open_snapshot_unlocked_opts(
+    dir: &Path,
+    expected_gic: Option<&SnapshotGicCompat>,
+    verify_state_sha256: bool,
 ) -> io::Result<OpenedSnapshot> {
     let t0 = Instant::now();
     let dir_fd = open_dir_nofollow(dir)?;
@@ -949,12 +968,14 @@ pub(crate) fn open_snapshot_unlocked(
 
     let t_state = Instant::now();
     let state_bytes = read_bounded_at(&dir_fd, &manifest.state_file, MAX_STATE_BYTES)?;
-    let actual_state_sha = sha256_hex(&state_bytes);
-    if !actual_state_sha.eq_ignore_ascii_case(&manifest.state_sha256) {
-        return Err(invalid(format!(
-            "snapshot state SHA-256 mismatch (expected {}, got {actual_state_sha})",
-            manifest.state_sha256
-        )));
+    if verify_state_sha256 {
+        let actual_state_sha = sha256_hex(&state_bytes);
+        if !actual_state_sha.eq_ignore_ascii_case(&manifest.state_sha256) {
+            return Err(invalid(format!(
+                "snapshot state SHA-256 mismatch (expected {}, got {actual_state_sha})",
+                manifest.state_sha256
+            )));
+        }
     }
 
     let state = SnapshotState::decode(&state_bytes)?;

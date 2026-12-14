@@ -33,6 +33,11 @@ cowsh -c "uname -a"
 Use multi-vCPU snapshots, warm runtime branching, opt-in networking, `ext4` diff/commit, worker pools, or the embeddable [`cowsh-sdk`](./contributing/#embedding-cowsh-sdk) Rust crate:
 
 ```bash
+# Host directory sharing, OCI image import & MCP server for AI agents
+cowsh -v ./project:/workspace -c "ls /workspace && echo done > /workspace/out.txt"
+cowsh freeze alpine --image alpine:3.20
+cowsh mcp
+
 # Multi-vCPU + writable CoW scratch disk + diff/commit workflow
 cowsh freeze workspace --cpus 4 --disk-size 128
 cowsh -s workspace --keep-disk -c "nproc && echo isolated > /workspace/out"
@@ -111,4 +116,4 @@ Traditional macOS tools force a choice between speed and isolation:
 
 ## Milestone status (`v0.3.0`)
 
-* **Shipped (M1 + M2 + M3):** `cowsh-sdk` embeddable crate, hardware ARM64 SMP vCPUs (`1..=8` with PSCI `CPU_ON`/`CPU_OFF`), transactional `COWSHST7` snapshots (`base.mem` + `base.state` + `base.ext4`) with `RNDADDENTROPY` CSPRNG reseeding + `CLOCK_REALTIME` sync, `virtio-vsock` separated `stdout`/`stderr` + signals + `SIGWINCH`, pure-Rust sparse `ext4` creation + `cowsh diff`/`snapshot commit`/`disk discard` + APFS `fclonefileat` CoW disks (`DataMount` & `ChrootRootfs`), `--from-running` / `--from-snapshot` warm runtime branching, opt-in `virtio-net` user-space NAT (`--net`, `-p HOST:GUEST`), optional `CWPL` v4 pre-warmed pools, `cowsh update`/`uninstall`, and `Formula/cowsh.rb`.
+* **Shipped (M1 + M2 + M3 + M4 foundations):** `cowsh-sdk` embeddable crate, hardware ARM64 SMP vCPUs (`1..=8` with PSCI `CPU_ON`/`CPU_OFF`), transactional `COWSHST7` snapshots (`base.mem` + `base.state` + `base.ext4`) with `RNDADDENTROPY` CSPRNG reseeding + `CLOCK_REALTIME` sync, `virtio-vsock` separated `stdout`/`stderr` + signals + `SIGWINCH`, pure-Rust sparse `ext4` creation/import/resize + `cowsh diff`/`snapshot commit`/`disk discard` + APFS `fclonefileat` CoW disks (`DataMount` & `ChrootRootfs`), host directory sharing (`-v HOST:GUEST[:ro]`), zero-dependency OCI Registry v2 import (`cowsh freeze --image`), native JSON-RPC 2.0 MCP server (`cowsh mcp`), `--from-running` / `--from-snapshot` warm runtime branching, opt-in `virtio-net` user-space NAT (`--net`, `-p HOST:GUEST`, 512 TCP / 256 UDP), optional `CWPL` v4 pre-warmed pools, `cowsh update`/`uninstall`, and `Formula/cowsh.rb`.

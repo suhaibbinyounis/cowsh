@@ -47,7 +47,7 @@ use crate::protocol::{
 use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::snapshot::{
     FreezeMetadata, IfExists, MAX_VCPU_COUNT, SnapshotGicCompat, SnapshotManifest, SnapshotStaging,
-    SnapshotState, StagedFreeze, VcpuSnapshot, VcpuSnapshotEntry, open_snapshot_for_thaw,
+    SnapshotState, StagedFreeze, VcpuSnapshot, VcpuSnapshotEntry, open_snapshot_for_thaw_opts,
 };
 
 const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
@@ -1936,6 +1936,19 @@ impl PrewarmedVm {
         disk_tmp_dir: Option<&Path>,
         keep_disk: bool,
     ) -> io::Result<Self> {
+        Self::prepare_with_options(snapshot_dir, trace_startup, disk_tmp_dir, keep_disk, true)
+    }
+
+    /// Opens `snapshot_dir` with explicit control over whether `base.state` SHA-256 is re-hashed.
+    /// Pool workers pass `verify_state_sha256 = false` because the coordinator already validated
+    /// the snapshot and `SnapshotState::decode` always verifies the trailing CRC-32.
+    pub fn prepare_with_options(
+        snapshot_dir: &Path,
+        trace_startup: Option<Instant>,
+        disk_tmp_dir: Option<&Path>,
+        keep_disk: bool,
+        verify_state_sha256: bool,
+    ) -> io::Result<Self> {
         let mut trace = trace_startup.map(|t0| StartupTrace {
             cli_ms: elapsed_ms(t0),
             ..StartupTrace::default()
@@ -1952,7 +1965,8 @@ impl PrewarmedVm {
         let gic_compat = SnapshotGicCompat::from(&params);
         let (manifest, state, memory, cloned_disk) = {
             let t_open = trace.as_ref().map(|_| Instant::now());
-            let opened = open_snapshot_for_thaw(snapshot_dir, Some(&gic_compat))?;
+            let opened =
+                open_snapshot_for_thaw_opts(snapshot_dir, Some(&gic_compat), verify_state_sha256)?;
             if let Some(ref mut tr) = trace
                 && let Some(t) = t_open
             {

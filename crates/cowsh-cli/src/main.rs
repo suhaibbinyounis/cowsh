@@ -1,23 +1,26 @@
 mod args;
+mod mcp;
 mod self_manage;
 mod tty;
 
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{
     Arc, Barrier, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use args::Action;
+use args::{Action, VolumeMount};
 use cowsh_sdk::store::{self, Store};
 use cowsh_sdk::{
-    Cowsh, Ext4DiffChange, Ext4EntryKind, SnapshotCompatStatus, fetch, inspect_snapshot_compat,
-    pool,
+    Cowsh, Ext4DiffChange, Ext4EntryKind, SnapshotCompatStatus, apply_ext4_diff_to_host,
+    create_ext4_from_dir, diff_ext4, fetch, inspect_snapshot_compat, oci, pool, resize_ext4_image,
 };
 use cowsh_vmm::{
     FreezeDisk, FreezeOptions, RunIo, WarmFreezeSetup, boot_and_freeze_with_options,
@@ -51,6 +54,10 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         }
         Action::Doctor => {
             doctor()?;
+            Ok(0)
+        }
+        Action::Mcp => {
+            mcp::run_stdio()?;
             Ok(0)
         }
         Action::Update {
@@ -121,6 +128,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             initrd,
             disk,
             disk_size_mb,
+            image,
             memory_mb,
             cpus,
             force,
@@ -137,6 +145,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 initrd,
                 disk,
                 disk_size_mb,
+                image,
                 memory_mb,
                 cpus,
                 force,
@@ -158,6 +167,34 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 "Created sparse ext4 disk {} ({size_mb} MiB)",
                 path.display()
             );
+            Ok(0)
+        }
+        Action::DiskImport {
+            src_dir,
+            dest_path,
+            size_mb,
+        } => {
+            let size_bytes = size_mb
+                .map(|mb| {
+                    mb.checked_mul(1024 * 1024)
+                        .ok_or_else(|| invalid_input("disk size overflow"))
+                })
+                .transpose()?;
+            let final_bytes = create_ext4_from_dir(&dest_path, &src_dir, size_bytes)?;
+            println!(
+                "Imported {} into sparse ext4 disk {} ({} MiB)",
+                src_dir.display(),
+                dest_path.display(),
+                final_bytes / (1024 * 1024)
+            );
+            Ok(0)
+        }
+        Action::DiskResize { path, size_mb } => {
+            let bytes = size_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| invalid_input("disk size overflow"))?;
+            resize_ext4_image(&path, bytes)?;
+            println!("Resized ext4 disk {} to {size_mb} MiB", path.display());
             Ok(0)
         }
         Action::DiskDiscard { path } => {
@@ -210,6 +247,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             command,
             cold,
             disk,
+            volume,
             keep_disk,
             memory_mb,
             cpus,
@@ -222,6 +260,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             command,
             cold,
             disk,
+            volume,
             keep_disk,
             memory_mb,
             cpus.unwrap_or(1),
@@ -329,6 +368,7 @@ fn freeze(
     initrd: Option<PathBuf>,
     disk: Option<PathBuf>,
     disk_size_mb: Option<u64>,
+    image: Option<String>,
     memory_mb: usize,
     cpus: u32,
     force: bool,
@@ -397,6 +437,7 @@ fn freeze(
         None
     };
 
+    let mut _oci_tmp_guard = TempFilesGuard::default();
     let result = if let Some(ref base_name) = from_snapshot {
         ensure_snapshot(base_name, &store).map_err(|e| io::Error::other(e.to_string()))?;
         let base_dir = store.snapshot(base_name)?;
@@ -404,12 +445,38 @@ fn freeze(
         let setup = warm_setup.expect("warm_setup initialized for from_snapshot");
         freeze_from_snapshot(&base_dir, &dir, setup, if_exists)
     } else {
-        let freeze_disk = match (disk, disk_size_mb) {
-            (Some(path), None) => FreezeDisk::File(path),
-            (None, Some(mb)) => FreezeDisk::CreateMb(mb),
-            (None, None) => FreezeDisk::None,
-            (Some(_), Some(_)) => {
-                return Err(invalid_input("cannot specify both --disk and --disk-size"));
+        let freeze_disk = if let Some(ref img_ref) = image {
+            fs::create_dir_all(store.tmp_dir())?;
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let oci_disk = store
+                .tmp_dir()
+                .join(format!("oci-{}-{nanos}.ext4", std::process::id()));
+            _oci_tmp_guard.push(oci_disk.clone());
+            let size_bytes = disk_size_mb
+                .map(|mb| {
+                    mb.checked_mul(1024 * 1024)
+                        .ok_or_else(|| invalid_input("disk size overflow"))
+                })
+                .transpose()?;
+            let (parsed, final_bytes) =
+                oci::import_oci_image_to_ext4(img_ref, &oci_disk, size_bytes, &mut io::stderr())?;
+            eprintln!(
+                "Imported OCI image {} ({} MiB ext4)",
+                parsed.display_ref(),
+                final_bytes / (1024 * 1024)
+            );
+            FreezeDisk::File(oci_disk)
+        } else {
+            match (disk, disk_size_mb) {
+                (Some(path), None) => FreezeDisk::File(path),
+                (None, Some(mb)) => FreezeDisk::CreateMb(mb),
+                (None, None) => FreezeDisk::None,
+                (Some(_), Some(_)) => {
+                    return Err(invalid_input("cannot specify both --disk and --disk-size"));
+                }
             }
         };
         let (kernel, initrd) = match (kernel, initrd) {
@@ -484,12 +551,58 @@ fn freeze(
     Ok(())
 }
 
+#[derive(Default)]
+struct TempFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFilesGuard {
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| invalid_input("source path contains NUL"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| invalid_input("destination path contains NUL"))?;
+    if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    fs::copy(src, dst)?;
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_guest(
     name: &str,
     command: Option<String>,
     cold: bool,
     disk: Option<PathBuf>,
+    volume: Option<VolumeMount>,
     keep_disk: bool,
     memory_mb: usize,
     cpus: u32,
@@ -502,10 +615,64 @@ fn run_guest(
     let trace_start = (trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some())
         .then_some(process_start);
     let store = Store::open()?;
-    if !cold {
+    let mut _vol_guard = TempFilesGuard::default();
+    let mut vol_sync: Option<(PathBuf, PathBuf, PathBuf)> = None;
+    let mut effective_cold = cold;
+    let mut effective_disk = disk;
+    let mut effective_command = command;
+
+    if let Some(ref vol) = volume {
+        let meta = fs::metadata(&vol.host_path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("volume host path `{}`: {err}", vol.host_path.display()),
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(invalid_input(format!(
+                "volume host path `{}` is not a directory",
+                vol.host_path.display()
+            ))
+            .into());
+        }
+        fs::create_dir_all(store.tmp_dir())?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base_img = store
+            .tmp_dir()
+            .join(format!("vol-base-{}-{nanos}.ext4", std::process::id()));
+        _vol_guard.push(base_img.clone());
+        create_ext4_from_dir(&base_img, &vol.host_path, None)?;
+        let work_img = if vol.read_only {
+            base_img.clone()
+        } else {
+            let work = store
+                .tmp_dir()
+                .join(format!("vol-work-{}-{nanos}.ext4", std::process::id()));
+            _vol_guard.push(work.clone());
+            clone_or_copy_file(&base_img, &work)?;
+            vol_sync = Some((base_img, work.clone(), vol.host_path.clone()));
+            work
+        };
+        effective_cold = true;
+        effective_disk = Some(work_img);
+        if vol.guest_path != "/workspace" && vol.guest_path != "/mnt" {
+            let quoted = shell_single_quote(&vol.guest_path);
+            let link_cmd = format!(
+                "mkdir -p \"$(dirname {quoted})\" && rm -rf {quoted} && ln -s /mnt {quoted}"
+            );
+            if let Some(cmd) = effective_command {
+                effective_command = Some(format!("{link_cmd} && {cmd}"));
+            }
+        }
+    }
+
+    if !effective_cold {
         ensure_snapshot(name, &store)?;
     }
-    let interactive = command.is_none();
+    let interactive = effective_command.is_none();
     let mut term = TerminalSession::start(interactive)?;
     let rows = term.rows;
     let cols = term.cols;
@@ -515,9 +682,9 @@ fn run_guest(
         WakeMode::Exec
     };
     let net_active = net || !publish.is_empty();
-    let cmd_str = command.unwrap_or_default();
+    let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
-    let result = if cold {
+    let result = if effective_cold {
         let (kernel, initrd) = resolve_base_images(&store)?;
         let ram_size = ram_bytes_from_mb(memory_mb)?;
         let kernel_bytes = fs::read(kernel)?;
@@ -531,7 +698,7 @@ fn run_guest(
             cancel_fds: Vec::new(),
             signal_fd: Some(term.signal_fd()),
             resize_fd: term.resize_fd(),
-            cold_disk: disk,
+            cold_disk: effective_disk,
             disk_tmp_dir: None,
             keep_disk: false,
             timeout,
@@ -623,7 +790,14 @@ fn run_guest(
     };
     term.restore()?;
     drop(term);
-    Ok(result?.clamp(0, 255) as u8)
+    let code = result?;
+    if let Some((base_img, work_img, host_dir)) = vol_sync {
+        let report = diff_ext4(&base_img, &work_img, false)?;
+        if !report.entries.is_empty() {
+            let _ = apply_ext4_diff_to_host(&work_img, &report, &host_dir)?;
+        }
+    }
+    Ok(code.clamp(0, 255) as u8)
 }
 
 fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::Error>> {
@@ -859,6 +1033,7 @@ fn pool_exec(
             snapshot,
             Some(cmd_str),
             false,
+            None,
             None,
             false,
             128,
@@ -1276,6 +1451,7 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
             "default",
             Some(kernel),
             Some(initrd),
+            None,
             None,
             None,
             128,

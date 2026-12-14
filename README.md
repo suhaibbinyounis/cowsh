@@ -4,7 +4,7 @@
 
 **Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
 
-Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O, optional APFS `clonefile(2)` writable `ext4` disks, and opt-in `virtio-net` NAT. On Apple M4 (`cowsh v0.3.0`, Linux `6.12.11`), the latest serial baseline measured **14.6 ms daemonless CoW thaw**, **7.4 ms pooled CLI**, and **3.9 ms pooled direct socket** (vs **73.5 ms** cold boot).
+Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O, optional APFS `clonefile(2)` writable `ext4` disks, host directory volumes, OCI image imports, native MCP server mode, and opt-in `virtio-net` NAT. On Apple M4 (`cowsh v0.3.0`, Linux `6.12.11`), the latest serial baseline measured **12.8 ms daemonless CoW thaw**, **6.7 ms pooled CLI**, and **2.3 ms pooled direct socket** (vs **74.0 ms** cold boot).
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
@@ -225,10 +225,12 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 - Transactional `COWSHST7` snapshots (`format_version = 7`, `device_layout_version = 4`) supporting `1..=8` ARM64 vCPUs via PSCI SMP (`CPU_ON`, `CPU_OFF`, `AFFINITY_INFO`), SHA-256 integrity checks (`base.mem`, `base.state`, optional `base.ext4`), CRC32 state framing, GICv3 redistributor/ICC validation, `O_NOFOLLOW` symlink rejection, and `cowsh snapshot verify`.
 - Warm runtime freezing & branching (`cowsh freeze --from-running` and `--from-snapshot BASE`), keeping setup files, packages, and resident processes ready in RAM across interactive or `-c` scripted provisioning.
 - VirtIO-MMIO v2 `virtio-vsock` transport (`port 1024`) with binary-clean `stdin`, separated `stdout`/`stderr`, exact guest exit codes, timeouts, signal forwarding (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), and `SIGWINCH` PTY window resize (falling back transparently on M1 kernels).
-- VirtIO-MMIO v2 `virtio-blk` with a built-in pure-Rust sparse `ext4` formatter (`cowsh disk create`, `cowsh freeze --disk` / `--disk-size`), per-run APFS `fclonefileat(2)` CoW cloning, `--keep-disk` clone preservation, automatic `/mnt` data vs `chroot` rootfs detection, and pure-Rust `cowsh diff` / `cowsh snapshot commit` / `cowsh disk discard` workflows.
-- Opt-in VirtIO-MMIO v2 `virtio-net` (`--net`, `-p HOST:GUEST`) backed by a pure-Rust user-space NAT (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`) with default offline isolation and zero elevated entitlements.
+- VirtIO-MMIO v2 `virtio-blk` with a built-in pure-Rust sparse `ext4` formatter, directory importer, and resizer (`cowsh disk create`, `cowsh disk import`, `cowsh disk resize`, `cowsh freeze --disk` / `--disk-size` / `--image`), per-run APFS `fclonefileat(2)` CoW cloning, `--keep-disk` clone preservation, host directory sharing (`-v HOST:GUEST[:ro]`), automatic `/mnt` data vs `chroot` rootfs detection, and pure-Rust `cowsh diff` / `cowsh snapshot commit` / `cowsh disk discard` workflows.
+- Zero-dependency OCI Registry v2 image import (`cowsh freeze <name> --image alpine:3.20`) with Bearer auth, `linux/arm64` manifest selection, and OCI whiteout extraction into sparse `ext4` images.
+- Native MCP stdio server (`cowsh mcp`, JSON-RPC 2.0) exposing `cowsh_exec`, `cowsh_list_snapshots`, and `cowsh_pool_status` for AI agents and IDE clients.
+- Opt-in VirtIO-MMIO v2 `virtio-net` (`--net`, `-p HOST:GUEST`) backed by a pure-Rust user-space NAT (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`, up to 512 TCP connections and 256 UDP flows, optional `COWSH_TRACE_NET=1` diagnostics) with default offline isolation and zero elevated entitlements.
 - Optional pre-warmed worker pool (`CWPL` v4) with `SCM_RIGHTS` descriptor passing (`stdin`/`stdout`/`stderr`/cancel/signal/resize), nonblocking coordinator handshakes, worker replacement, cancellation/crash recovery, batch execution, and daemonless fallback.
-- Embeddable `cowsh-sdk` Rust library (`Cowsh`, `Store`, `pool`) plus fresh `getentropy(2)` -> `RNDADDENTROPY` CSPRNG reseeding and `CLOCK_REALTIME` synchronization on every thaw.
+- Embeddable `cowsh-sdk` Rust library (`Cowsh`, `Store`, `pool`, `oci`) plus fresh `getentropy(2)` -> `RNDADDENTROPY` CSPRNG reseeding and `CLOCK_REALTIME` synchronization on every thaw.
 
 **Security scope:** treat `cowsh` as a disposable local isolated execution environment, not a hardened sandbox for hostile, untrusted, multi-tenant workloads.
 
@@ -245,8 +247,16 @@ cowsh freeze app-branch --from-snapshot app-warm -c "sleep 30 &"
 cowsh --net -c "ip -4 addr show dev eth0"
 cowsh -s app-warm -p 8080:80 -c "busybox httpd -f -p 80"
 
-# Writable CoW ext4 disks, diff inspection & atomic commit (Milestone 002 + 003)
+# Host directory sharing (-v / --volume) & OCI image import
+cowsh -v ./project:/workspace -c "ls /workspace && echo done > /workspace/out.txt"
+cowsh -v ./project:/app:ro -c "cat /app/out.txt"    # Read-only mount; host stays untouched
+cowsh freeze alpine --image alpine:3.20             # Pull linux/arm64 OCI image into sparse ext4 & freeze
+cowsh mcp                                           # Start JSON-RPC 2.0 MCP stdio server for AI agents
+
+# Writable CoW ext4 disks, import/resize, diff inspection & atomic commit
 cowsh disk create work.ext4 --size 64
+cowsh disk import ./src work.ext4 --size 64         # Pack a host directory directly into sparse ext4
+cowsh disk resize work.ext4 --size 256              # Resize an ext4 image cleanly on macOS
 cowsh --cold --disk work.ext4 -c "echo persisted > /workspace/hello && sync"
 cowsh freeze blkdev --disk-size 64                  # Inline empty ext4 mounted at /mnt (and /workspace)
 cowsh freeze myrootfs --disk rootfs.ext4            # Rootfs with /bin/sh + /etc or /usr auto-chroots to /

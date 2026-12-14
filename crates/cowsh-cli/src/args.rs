@@ -1,5 +1,12 @@
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeMount {
+    pub host_path: PathBuf,
+    pub guest_path: String,
+    pub read_only: bool,
+}
+
 #[derive(Debug)]
 pub enum Action {
     Run {
@@ -7,6 +14,7 @@ pub enum Action {
         command: Option<String>,
         cold: bool,
         disk: Option<PathBuf>,
+        volume: Option<VolumeMount>,
         keep_disk: bool,
         memory_mb: usize,
         cpus: Option<u32>,
@@ -21,6 +29,7 @@ pub enum Action {
         initrd: Option<PathBuf>,
         disk: Option<PathBuf>,
         disk_size_mb: Option<u64>,
+        image: Option<String>,
         memory_mb: usize,
         cpus: u32,
         force: bool,
@@ -35,9 +44,19 @@ pub enum Action {
         path: PathBuf,
         size_mb: u64,
     },
+    DiskImport {
+        src_dir: PathBuf,
+        dest_path: PathBuf,
+        size_mb: Option<u64>,
+    },
+    DiskResize {
+        path: PathBuf,
+        size_mb: u64,
+    },
     DiskDiscard {
         path: PathBuf,
     },
+    Mcp,
     Diff {
         base: String,
         clone: PathBuf,
@@ -120,6 +139,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             command: None,
             cold: false,
             disk: None,
+            volume: None,
             keep_disk: false,
             memory_mb: 128,
             cpus: None,
@@ -131,6 +151,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("--help" | "-h" | "help") => Ok(Action::Help),
         Some("--version" | "-V") => Ok(Action::Version),
         Some("doctor") => no_extra(args, Action::Doctor),
+        Some("mcp") => no_extra(args, Action::Mcp),
         Some("update" | "--update") => parse_update(args),
         Some("uninstall" | "--uninstall") => parse_uninstall(args),
         Some("freeze") => parse_freeze(args),
@@ -150,6 +171,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut command = None;
     let mut cold = false;
     let mut disk = None;
+    let mut volume = None;
     let mut keep_disk = false;
     let mut memory_mb = 128usize;
     let mut cpus = None;
@@ -165,6 +187,13 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "-c" => command = Some(args.next().ok_or("missing command after -c")?),
             "--disk" => {
                 disk = Some(PathBuf::from(args.next().ok_or("missing path for --disk")?));
+            }
+            "-v" | "--volume" => {
+                let spec = args.next().ok_or("missing HOST:GUEST[:ro] for --volume")?;
+                if volume.is_some() {
+                    return Err("only one `-v`/`--volume` mount is currently supported".into());
+                }
+                volume = Some(parse_volume_mount(&spec)?);
             }
             "--keep-disk" => keep_disk = true,
             "-m" | "--memory" => {
@@ -204,15 +233,21 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             other => return Err(format!("unknown option `{other}`; try `cowsh --help`")),
         }
     }
+    if volume.is_some() && disk.is_some() {
+        return Err("`--volume` and `--disk` cannot be used together".into());
+    }
+    if volume.is_some() && keep_disk {
+        return Err("`--volume` syncs changes back to the host directory and cannot be combined with `--keep-disk`".into());
+    }
     if disk.is_some() && !cold {
         return Err(
             "`--disk` requires `--cold`, or bake the disk into a snapshot via `cowsh freeze <name> --disk PATH`"
                 .into(),
         );
     }
-    if cpus.is_some() && !cold {
+    if cpus.is_some() && !cold && volume.is_none() {
         return Err(
-            "`--cpus` requires `--cold`, or freeze a multi-vCPU snapshot via `cowsh freeze <name> --cpus N`"
+            "`--cpus` requires `--cold` (or `-v`), or freeze a multi-vCPU snapshot via `cowsh freeze <name> --cpus N`"
                 .into(),
         );
     }
@@ -224,6 +259,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         command,
         cold,
         disk,
+        volume,
         keep_disk,
         memory_mb,
         cpus,
@@ -231,6 +267,39 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         publish,
         timeout_secs,
         trace_startup,
+    })
+}
+
+fn parse_volume_mount(raw: &str) -> Result<VolumeMount, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(format!(
+            "invalid volume spec `{raw}`; expected HOST_DIR:GUEST_PATH[:ro|rw]"
+        ));
+    }
+    let host = parts[0].trim();
+    let guest = parts[1].trim();
+    if host.is_empty() {
+        return Err(format!("empty host path in `--volume {raw}`"));
+    }
+    if !guest.starts_with('/') || guest.contains('\0') {
+        return Err(format!(
+            "guest mount path `{guest}` in `--volume {raw}` must be an absolute Linux path"
+        ));
+    }
+    let read_only = match parts.get(2).copied() {
+        None | Some("rw") => false,
+        Some("ro") => true,
+        Some(mode) => {
+            return Err(format!(
+                "invalid volume mode `{mode}` in `--volume {raw}`; expected `ro` or `rw`"
+            ));
+        }
+    };
+    Ok(VolumeMount {
+        host_path: PathBuf::from(host),
+        guest_path: guest.to_owned(),
+        read_only,
     })
 }
 
@@ -268,6 +337,7 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     let mut initrd = None;
     let mut disk = None;
     let mut disk_size_mb = None;
+    let mut image = None;
     let mut memory_mb = 128usize;
     let mut cpus: Option<u32> = None;
     let mut force = false;
@@ -317,6 +387,12 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
                     args.next().ok_or("missing value for --disk-size")?,
                 )?);
             }
+            "--image" => {
+                image = Some(
+                    args.next()
+                        .ok_or("missing OCI image reference for --image")?,
+                );
+            }
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
             }
@@ -336,15 +412,19 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     if disk.is_some() && disk_size_mb.is_some() {
         return Err("`--disk` and `--disk-size` cannot be used together".into());
     }
+    if image.is_some() && disk.is_some() {
+        return Err("`--image` and `--disk` cannot be used together".into());
+    }
     if from_snapshot.is_some()
         && (kernel.is_some()
             || initrd.is_some()
             || disk.is_some()
             || disk_size_mb.is_some()
+            || image.is_some()
             || cpus.is_some())
     {
         return Err(
-            "`--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, or `--cpus`"
+            "`--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, `--image`, or `--cpus`"
                 .into(),
         );
     }
@@ -368,6 +448,7 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
         initrd,
         disk,
         disk_size_mb,
+        image,
         memory_mb,
         cpus: cpus.unwrap_or(1),
         force,
@@ -420,6 +501,59 @@ fn parse_disk(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
                 size_mb: size_mb.ok_or("expected `--size MB` in `cowsh disk create`")?,
             })
         }
+        Some("import") => {
+            let mut src_dir = None;
+            let mut dest_path = None;
+            let mut size_mb = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--size" => {
+                        size_mb = Some(parse_disk_size_mb(
+                            args.next().ok_or("missing value for --size")?,
+                        )?);
+                    }
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown disk import option `{val}`"));
+                    }
+                    val if src_dir.is_none() => src_dir = Some(PathBuf::from(val)),
+                    val if dest_path.is_none() => dest_path = Some(PathBuf::from(val)),
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::DiskImport {
+                src_dir: src_dir.ok_or(
+                    "expected source directory in `cowsh disk import SRC_DIR DEST.ext4 [--size MB]`",
+                )?,
+                dest_path: dest_path.ok_or(
+                    "expected destination path in `cowsh disk import SRC_DIR DEST.ext4 [--size MB]`",
+                )?,
+                size_mb,
+            })
+        }
+        Some("resize") => {
+            let mut path = None;
+            let mut size_mb = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--size" => {
+                        size_mb = Some(parse_disk_size_mb(
+                            args.next().ok_or("missing value for --size")?,
+                        )?);
+                    }
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown disk resize option `{val}`"));
+                    }
+                    val if path.is_none() => path = Some(PathBuf::from(val)),
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::DiskResize {
+                path: path.ok_or("expected image path in `cowsh disk resize PATH --size MB`")?,
+                size_mb: size_mb.ok_or("expected `--size MB` in `cowsh disk resize`")?,
+            })
+        }
         Some("discard") => {
             let mut path = None;
             for arg in args {
@@ -438,7 +572,7 @@ fn parse_disk(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
         }
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown disk command `{cmd}`")),
-        None => Err("expected `create` or `discard` after `disk`".into()),
+        None => Err("expected `create`, `import`, `resize`, or `discard` after `disk`".into()),
     }
 }
 
@@ -855,14 +989,17 @@ pub fn help() -> &'static str {
     r#"cowsh — Copy-on-Write Linux microVM shell for Apple Silicon
 
 USAGE:
-    cowsh [OPTIONS] [-c COMMAND]
-    cowsh freeze [NAME] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
+    cowsh [OPTIONS] [-v HOST:GUEST[:ro]] [-c COMMAND]
+    cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
     cowsh disk create PATH --size MB
+    cowsh disk import SRC_DIR DEST.ext4 [--size MB]
+    cowsh disk resize PATH --size MB
     cowsh disk discard PATH
     cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
     cowsh snapshot list|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
+    cowsh mcp
     cowsh doctor
     cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]   (or `cowsh --update`)
     cowsh uninstall [-y|--yes] [--keep-data | --data-only]            (or `cowsh --uninstall`)
@@ -871,7 +1008,9 @@ USAGE:
 OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
     -c COMMAND            Run a command instead of an interactive shell
+    -v, --volume H:G[:ro] Sync host directory H into guest path G (writes sync back on exit unless :ro)
     --cold                Boot Linux for this run instead of using a snapshot
+    --image OCI_REF       Pull a linux/arm64 OCI image (e.g. alpine:3.20) into a sparse ext4 disk on `freeze`
     --from-running        Boot (or attach disk), run interactive/scripted setup, then freeze RAM & disk
     --from-snapshot NAME  Thaw NAME, run setup/daemons, and freeze as a branched snapshot
     --disk PATH           Attach an ext4/ext2 disk image (with `--cold` or `freeze`)
@@ -1189,5 +1328,103 @@ mod tests {
             Action::DiskDiscard { path } => assert_eq!(path, PathBuf::from("/tmp/c.ext4")),
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_volume_oci_disk_import_resize_and_mcp() {
+        match parse_vec(&["-v", "/tmp/proj:/workspace", "-c", "ls"]).unwrap() {
+            Action::Run { volume, .. } => {
+                assert_eq!(
+                    volume,
+                    Some(VolumeMount {
+                        host_path: PathBuf::from("/tmp/proj"),
+                        guest_path: "/workspace".into(),
+                        read_only: false,
+                    })
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["--volume", "/tmp/proj:/app:ro", "-c", "ls"]).unwrap() {
+            Action::Run { volume, .. } => {
+                assert_eq!(
+                    volume,
+                    Some(VolumeMount {
+                        host_path: PathBuf::from("/tmp/proj"),
+                        guest_path: "/app".into(),
+                        read_only: true,
+                    })
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["-v", "/tmp/proj:relative", "-c", "ls"]).is_err());
+        assert!(parse_vec(&["-v", "/tmp/proj:/app:bogus", "-c", "ls"]).is_err());
+        assert!(parse_vec(&["-v", "/tmp/a:/a", "-v", "/tmp/b:/b", "-c", "ls"]).is_err());
+        assert!(parse_vec(&["-v", "/tmp/a:/a", "--disk", "d.ext4", "--cold"]).is_err());
+
+        match parse_vec(&[
+            "freeze",
+            "alp",
+            "--image",
+            "alpine:3.20",
+            "--disk-size",
+            "128",
+        ])
+        .unwrap()
+        {
+            Action::Freeze {
+                name,
+                image,
+                disk_size_mb,
+                ..
+            } => {
+                assert_eq!(name, "alp");
+                assert_eq!(image.as_deref(), Some("alpine:3.20"));
+                assert_eq!(disk_size_mb, Some(128));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(
+            parse_vec(&[
+                "freeze",
+                "bad",
+                "--image",
+                "alpine:3.20",
+                "--disk",
+                "d.ext4"
+            ])
+            .is_err()
+        );
+
+        match parse_vec(&[
+            "disk",
+            "import",
+            "/tmp/src",
+            "/tmp/out.ext4",
+            "--size",
+            "64",
+        ])
+        .unwrap()
+        {
+            Action::DiskImport {
+                src_dir,
+                dest_path,
+                size_mb,
+            } => {
+                assert_eq!(src_dir, PathBuf::from("/tmp/src"));
+                assert_eq!(dest_path, PathBuf::from("/tmp/out.ext4"));
+                assert_eq!(size_mb, Some(64));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["disk", "resize", "/tmp/out.ext4", "--size", "256"]).unwrap() {
+            Action::DiskResize { path, size_mb } => {
+                assert_eq!(path, PathBuf::from("/tmp/out.ext4"));
+                assert_eq!(size_mb, 256);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(parse_vec(&["mcp"]).unwrap(), Action::Mcp));
     }
 }

@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ext4::{create_ext4_from_dir, validate_disk_size};
 use crate::sha256::Sha256;
 
 const EXT4_SUPER_OFFSET: u64 = 1024;
@@ -200,6 +203,161 @@ pub fn diff_ext4(base: &Path, clone: &Path, include_patch: bool) -> io::Result<E
         deleted,
         entries,
     })
+}
+
+/// Extracts all files, directories, and symlinks from an ext4 image into `dest_dir`.
+/// Skips `/lost+found` and rejects any path traversal components.
+pub fn extract_ext4_to_dir(img_path: &Path, dest_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dest_dir)?;
+    let mut reader = Ext4Reader::open(img_path)?;
+    let mut visited = HashSet::new();
+    reader.extract_dir(EXT4_ROOT_INO, dest_dir, true, &mut visited)
+}
+
+/// Applies only the Added, Modified, and Deleted entries from `report` (sourced from `clone_img`)
+/// back onto `host_dir`. Used by `-v HOST:GUEST` to sync guest edits cleanly without clobbering
+/// untouched files. Returns the number of applied entries.
+pub fn apply_ext4_diff_to_host(
+    clone_img: &Path,
+    report: &Ext4DiffReport,
+    host_dir: &Path,
+) -> io::Result<usize> {
+    if report.entries.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(host_dir)?;
+    let mut reader = Ext4Reader::open(clone_img)?;
+    let mut applied = 0usize;
+
+    // 1. Create/update directories shallowest-first.
+    let mut dir_updates: Vec<&Ext4DiffEntry> = report
+        .entries
+        .iter()
+        .filter(|e| {
+            e.kind == Ext4EntryKind::Directory
+                && matches!(e.change, Ext4DiffChange::Added | Ext4DiffChange::Modified)
+        })
+        .collect();
+    dir_updates.sort_by_key(|e| e.path.len());
+    for entry in dir_updates {
+        let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
+            continue;
+        };
+        let dst = host_dir.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&dst)
+            && !meta.file_type().is_dir()
+        {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::create_dir_all(&dst)?;
+        if let Some(mode) = entry.new_mode {
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(u32::from(mode & 0o7777)));
+        }
+        applied += 1;
+    }
+
+    // 2. Write Added/Modified files and symlinks.
+    for entry in &report.entries {
+        if !matches!(
+            entry.change,
+            Ext4DiffChange::Added | Ext4DiffChange::Modified
+        ) || entry.kind == Ext4EntryKind::Directory
+        {
+            continue;
+        }
+        let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
+            continue;
+        };
+        let dst = host_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(inode) = reader.find_inode_by_path(&entry.path)? {
+            reader.extract_inode_to_path(&inode, &dst)?;
+            applied += 1;
+        }
+    }
+
+    // 3. Remove Deleted entries deepest-first so children are removed before parent dirs.
+    let mut deletions: Vec<&Ext4DiffEntry> = report
+        .entries
+        .iter()
+        .filter(|e| e.change == Ext4DiffChange::Deleted)
+        .collect();
+    deletions.sort_by_key(|e| std::cmp::Reverse(e.path.len()));
+    for entry in deletions {
+        let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
+            continue;
+        };
+        let dst = host_dir.join(rel);
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                let _ = fs::remove_dir_all(&dst);
+                applied += 1;
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&dst);
+                applied += 1;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(applied)
+}
+
+/// Resizes an existing ext4 disk image in place (preserving all files, directories, symlinks, and
+/// permissions) by extracting to a temporary staging directory, rebuilding at `new_size_bytes`,
+/// and atomically replacing `path`.
+pub fn resize_ext4_image(path: &Path, new_size_bytes: u64) -> io::Result<()> {
+    validate_disk_size(new_size_bytes)?;
+    let _ = validate_ext4_image(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage_dir =
+        std::env::temp_dir().join(format!("cowsh-resize-stage-{}-{nanos}", std::process::id()));
+    let tmp_img = parent.join(format!(
+        ".cowsh-resize-{}-{nanos}.ext4.tmp",
+        std::process::id()
+    ));
+
+    let res = (|| -> io::Result<()> {
+        extract_ext4_to_dir(path, &stage_dir)?;
+        create_ext4_from_dir(&tmp_img, &stage_dir, Some(new_size_bytes))?;
+        fs::rename(&tmp_img, path)?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_img);
+    }
+    res
+}
+
+fn sanitize_ext4_rel_path(ext4_path: &str) -> io::Result<Option<PathBuf>> {
+    let trimmed = ext4_path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed == "lost+found" || trimmed.starts_with("lost+found/") {
+        return Ok(None);
+    }
+    let mut out = PathBuf::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe ext4 path component in `{ext4_path}`"),
+            ));
+        }
+        out.push(part);
+    }
+    Ok(Some(out))
 }
 
 fn nodes_differ(a: &Ext4NodeSnapshot, b: &Ext4NodeSnapshot) -> bool {
@@ -458,6 +616,136 @@ impl Ext4Reader {
         let mut visited_dirs = HashSet::new();
         self.walk_dir(EXT4_ROOT_INO, "", &mut visited_dirs, &mut out)?;
         Ok(out)
+    }
+
+    fn list_dir_entries(&mut self, ino: u32) -> io::Result<Vec<(u32, String)>> {
+        let inode = self.read_inode(ino)?;
+        if (inode.mode & S_IFMT) != S_IFDIR {
+            return Ok(Vec::new());
+        }
+        let dir_bytes = self.read_inode_all_bytes(&inode, 64 * 1024 * 1024)?;
+        let bs = self.sb.block_size as usize;
+        let has_filetype = (self.sb.incompat_features & EXT4_FEATURE_INCOMPAT_FILETYPE) != 0;
+        let mut entries = Vec::new();
+
+        for chunk in dir_bytes.chunks(bs) {
+            let mut off = 0usize;
+            while off + 8 <= chunk.len() {
+                let entry_ino = get_u32(chunk, off);
+                let rec_len = usize::from(get_u16(chunk, off + 4));
+                let name_len = usize::from(chunk[off + 6]);
+                let file_type = if has_filetype { chunk[off + 7] } else { 0 };
+                if rec_len < 8 || off + rec_len > chunk.len() {
+                    break;
+                }
+                if entry_ino != 0 && file_type != 0xde && name_len > 0 && 8 + name_len <= rec_len {
+                    let raw_name = &chunk[off + 8..off + 8 + name_len];
+                    let name = String::from_utf8_lossy(raw_name).into_owned();
+                    if name != "." && name != ".." {
+                        entries.push((entry_ino, name));
+                    }
+                }
+                off += rec_len;
+            }
+        }
+        Ok(entries)
+    }
+
+    fn find_inode_by_path(&mut self, ext4_path: &str) -> io::Result<Option<RawInode>> {
+        let trimmed = ext4_path.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return self.read_inode(EXT4_ROOT_INO).map(Some);
+        }
+        let mut cur_ino = EXT4_ROOT_INO;
+        for part in trimmed.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            let entries = self.list_dir_entries(cur_ino)?;
+            let Some((next_ino, _)) = entries.into_iter().find(|(_, n)| n == part) else {
+                return Ok(None);
+            };
+            cur_ino = next_ino;
+        }
+        self.read_inode(cur_ino).map(Some)
+    }
+
+    fn extract_dir(
+        &mut self,
+        ino: u32,
+        dest_dir: &Path,
+        is_root: bool,
+        visited: &mut HashSet<u32>,
+    ) -> io::Result<()> {
+        if !visited.insert(ino) {
+            return Ok(());
+        }
+        let entries = self.list_dir_entries(ino)?;
+        for (child_ino, name) in entries {
+            if (is_root && name == "lost+found")
+                || name.contains('/')
+                || name.contains('\0')
+                || name == ".."
+            {
+                continue;
+            }
+            let child_inode = self.read_inode(child_ino)?;
+            let dst = dest_dir.join(&name);
+            if (child_inode.mode & S_IFMT) == S_IFDIR {
+                fs::create_dir_all(&dst)?;
+                let _ = fs::set_permissions(
+                    &dst,
+                    fs::Permissions::from_mode(u32::from(child_inode.mode & 0o7777)),
+                );
+                self.extract_dir(child_ino, &dst, false, visited)?;
+            } else {
+                self.extract_inode_to_path(&child_inode, &dst)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn extract_inode_to_path(&mut self, inode: &RawInode, dst: &Path) -> io::Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(dst) {
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(dst)?;
+            } else {
+                fs::remove_file(dst)?;
+            }
+        }
+        match inode.mode & S_IFMT {
+            S_IFREG => {
+                let mut out = File::create(dst)?;
+                self.stream_inode_bytes(inode, inode.size, |chunk| out.write_all(chunk))?;
+                out.flush()?;
+                let _ = fs::set_permissions(
+                    dst,
+                    fs::Permissions::from_mode(u32::from(inode.mode & 0o7777)),
+                );
+                Ok(())
+            }
+            S_IFLNK => {
+                let target_bytes = if inode.blocks_lo == 0
+                    && (inode.flags & EXT4_INLINE_DATA_FL) == 0
+                    && inode.size <= 60
+                {
+                    inode.i_block[..inode.size as usize].to_vec()
+                } else {
+                    self.read_inode_all_bytes(inode, 64 * 1024)?
+                };
+                let target = String::from_utf8_lossy(&target_bytes).into_owned();
+                std::os::unix::fs::symlink(target, dst)
+            }
+            S_IFDIR => {
+                fs::create_dir_all(dst)?;
+                let _ = fs::set_permissions(
+                    dst,
+                    fs::Permissions::from_mode(u32::from(inode.mode & 0o7777)),
+                );
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn walk_dir(
@@ -955,5 +1243,63 @@ mod tests {
         assert!(validate_ext4_image(&link).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrips_extract_resize_and_apply_diff_to_host() {
+        let root = std::env::temp_dir().join(format!("cowsh-ext4-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_a = root.join("src_a");
+        let src_b = root.join("src_b");
+        let host_sync = root.join("host_sync");
+        fs::create_dir_all(src_a.join("sub")).unwrap();
+        fs::write(src_a.join("keep.txt"), b"untouched").unwrap();
+        fs::write(src_a.join("edit.txt"), b"old").unwrap();
+        fs::write(src_a.join("sub/remove.txt"), b"bye").unwrap();
+
+        // Mirror src_a into host_sync
+        fs::create_dir_all(host_sync.join("sub")).unwrap();
+        fs::write(host_sync.join("keep.txt"), b"untouched").unwrap();
+        fs::write(host_sync.join("edit.txt"), b"old").unwrap();
+        fs::write(host_sync.join("sub/remove.txt"), b"bye").unwrap();
+
+        // Build modified tree src_b
+        fs::create_dir_all(src_b.join("sub")).unwrap();
+        fs::write(src_b.join("keep.txt"), b"untouched").unwrap();
+        fs::write(src_b.join("edit.txt"), b"new-content").unwrap();
+        fs::write(src_b.join("added.txt"), b"hello-from-vm").unwrap();
+        std::os::unix::fs::symlink("added.txt", src_b.join("link.txt")).unwrap();
+
+        let img_a = root.join("a.ext4");
+        let img_b = root.join("b.ext4");
+        create_ext4_from_dir(&img_a, &src_a, Some(16 * 1024 * 1024)).unwrap();
+        create_ext4_from_dir(&img_b, &src_b, Some(16 * 1024 * 1024)).unwrap();
+
+        // Resize img_b to 32 MiB and verify contents survive
+        resize_ext4_image(&img_b, 32 * 1024 * 1024).unwrap();
+        assert_eq!(fs::metadata(&img_b).unwrap().len(), 32 * 1024 * 1024);
+
+        let report = diff_ext4(&img_a, &img_b, false).unwrap();
+        let applied = apply_ext4_diff_to_host(&img_b, &report, &host_sync).unwrap();
+        assert!(applied >= 4);
+        assert_eq!(
+            fs::read_to_string(host_sync.join("keep.txt")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(host_sync.join("edit.txt")).unwrap(),
+            "new-content"
+        );
+        assert_eq!(
+            fs::read_to_string(host_sync.join("added.txt")).unwrap(),
+            "hello-from-vm"
+        );
+        assert!(!host_sync.join("sub/remove.txt").exists());
+        assert_eq!(
+            fs::read_link(host_sync.join("link.txt")).unwrap(),
+            PathBuf::from("added.txt")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
