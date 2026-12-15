@@ -52,6 +52,9 @@ impl Store {
     pub fn ide_dir(&self) -> PathBuf {
         self.root.join("ide")
     }
+    pub fn apps_dir(&self) -> PathBuf {
+        self.root.join("apps")
+    }
     pub fn oci_cache_dir(&self) -> PathBuf {
         self.root.join("cache/oci/sha256")
     }

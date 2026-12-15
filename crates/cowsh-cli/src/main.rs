@@ -179,6 +179,52 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             ide_ssh_config(install)?;
             Ok(0)
         }
+        Action::AppSync {
+            snapshot,
+            dir,
+            only,
+            include_terminal,
+            prune,
+            mount_home,
+            guest_home,
+        } => {
+            app_sync(
+                snapshot,
+                dir,
+                only,
+                include_terminal,
+                prune,
+                mount_home,
+                guest_home,
+            )?;
+            Ok(0)
+        }
+        Action::AppAdd {
+            command,
+            name,
+            slug,
+            snapshot,
+            dir,
+            terminal,
+            gui,
+            net,
+            mount_home,
+            guest_home,
+        } => {
+            app_add(
+                command, name, slug, snapshot, dir, terminal, gui, net, mount_home, guest_home,
+            )?;
+            Ok(0)
+        }
+        Action::AppList => {
+            app_list()?;
+            Ok(0)
+        }
+        Action::AppLaunch { slug, args } => app_launch(&slug, &args, process_start),
+        Action::AppRemove { slug, all } => {
+            app_remove(slug.as_deref(), all)?;
+            Ok(0)
+        }
         Action::DistroList => {
             distro_list()?;
             Ok(0)
@@ -463,6 +509,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             memory_mb,
             cpus,
             net,
+            gui,
             net_allow,
             publish,
             timeout_secs,
@@ -479,6 +526,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             memory_mb,
             cpus.unwrap_or(1),
             net,
+            gui,
             net_allow,
             publish,
             timeout_secs,
@@ -828,6 +876,7 @@ fn run_guest(
     memory_mb: usize,
     cpus: u32,
     net: bool,
+    gui: bool,
     net_allow: Vec<String>,
     publish: Vec<(u16, u16)>,
     timeout_secs: Option<f64>,
@@ -926,7 +975,14 @@ fn run_guest(
         WakeMode::Exec
     };
     let net_policy = NetPolicy::from_allowlist(&net_allow)?;
-    let net_active = net || !publish.is_empty() || !net_allow.is_empty();
+    let gui_bridge = if gui {
+        let target = cowsh_sdk::app::resolve_host_x11_target()?;
+        Some(cowsh_sdk::GuiBridge::start(target)?)
+    } else {
+        None
+    };
+    let gui_display = gui_bridge.as_ref().map(|b| b.guest_display());
+    let net_active = net || gui || !publish.is_empty() || !net_allow.is_empty();
     let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
     let preserve_disk = keep_disk || persist;
@@ -940,7 +996,11 @@ fn run_guest(
         } else {
             cmd_str
         };
-        let wake = make_wake_packet_with_net(mode, net_active, cold_cmd, rows, cols)?;
+        let mut wake = make_wake_packet_with_net(mode, net_active, cold_cmd, rows, cols)?;
+        if let Some(ref disp) = gui_display {
+            wake.env.retain(|e| !e.starts_with("DISPLAY="));
+            wake.env.push(format!("DISPLAY={disp}"));
+        }
         let io_cfg = RunIo {
             stdout: Box::new(io::stdout()),
             stderr: Box::new(io::stderr()),
@@ -974,6 +1034,10 @@ fn run_guest(
         if let Some(ref rt) = runtime {
             rt.merge_env(&mut env);
         }
+        if let Some(ref disp) = gui_display {
+            env.retain(|e| !e.starts_with("DISPLAY="));
+            env.push(format!("DISPLAY={disp}"));
+        }
         let mut effective_cmd = if !interactive {
             runtime
                 .as_ref()
@@ -986,6 +1050,7 @@ fn run_guest(
                 cowsh_sdk::wrap_virtiofs_mount_command(&m.guest_path, m.read_only, &effective_cmd);
         }
         let use_pool = !preserve_disk
+            && !gui
             && publish.is_empty()
             && net_allow.is_empty()
             && mount_shared_dir.is_none()
@@ -1064,6 +1129,7 @@ fn run_guest(
     };
     term.restore()?;
     drop(term);
+    drop(gui_bridge);
     let (code, preserved_disk) = result?;
     if let Some((base_img, work_img, host_dir)) = vol_sync {
         let report = diff_ext4(&base_img, &work_img, false)?;
@@ -1357,6 +1423,7 @@ fn pool_exec(
             false,
             128,
             1,
+            false,
             false,
             Vec::new(),
             Vec::new(),
@@ -3068,6 +3135,7 @@ fn shim_exec(
         128,
         1,
         spec.net,
+        false,
         Vec::new(),
         Vec::new(),
         None,
@@ -3151,6 +3219,7 @@ fn ide_up(
             128,
             1,
             true,
+            false,
             Vec::new(),
             vec![(host_port, cowsh_sdk::DEFAULT_IDE_GUEST_PORT)],
             None,
@@ -3395,6 +3464,279 @@ fn ide_ssh_config(install: bool) -> io::Result<()> {
         println!("#   cowsh ide ssh-config --install");
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn app_sync(
+    snapshot: Option<String>,
+    dir: Option<PathBuf>,
+    only: Vec<String>,
+    include_terminal: bool,
+    prune: bool,
+    mount_home: bool,
+    guest_home: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let snap_name = snapshot.unwrap_or_else(|| store.active_default_snapshot());
+    ensure_snapshot(&snap_name, &store)?;
+    let apps_dir = match dir {
+        Some(d) => d,
+        None => cowsh_sdk::app::default_apps_bundle_dir()?,
+    };
+    let sdk = Cowsh::with_home(store.root());
+    let out = sdk.exec(
+        &snap_name,
+        cowsh_sdk::app::build_desktop_scan_command(),
+        &cowsh_sdk::ExecOptions::default(),
+    )?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let entries = cowsh_sdk::app::parse_desktop_scan_output(&stdout);
+    let only_lower: Vec<String> = only.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let cowsh_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cowsh"));
+
+    let mut synced = 0usize;
+    let mut synced_slugs = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.terminal && !include_terminal {
+            continue;
+        }
+        if !only_lower.is_empty()
+            && !only_lower
+                .iter()
+                .any(|f| entry.slug.eq_ignore_ascii_case(f) || entry.name.eq_ignore_ascii_case(f))
+        {
+            continue;
+        }
+        let bundle_name = cowsh_sdk::app::sanitize_bundle_name(&entry.name);
+        let bundle_path = apps_dir.join(format!("{bundle_name}.app"));
+        let spec = cowsh_sdk::AppSpec {
+            slug: entry.slug.clone(),
+            name: entry.name,
+            comment: entry.comment,
+            snapshot: snap_name.clone(),
+            exec: entry.exec,
+            terminal: entry.terminal,
+            gui: !entry.terminal,
+            net: true,
+            mount_home,
+            guest_home: guest_home.clone(),
+            bundle_path,
+            desktop_id: Some(entry.desktop_id),
+            categories: entry.categories,
+        };
+        let installed = cowsh_sdk::app::install_app(&store, spec, &cowsh_bin)?;
+        println!(
+            "  + {} ({}) -> {}",
+            installed.name,
+            installed.slug,
+            installed.bundle_path.display()
+        );
+        synced_slugs.insert(installed.slug);
+        synced += 1;
+    }
+
+    let mut pruned = 0usize;
+    if prune {
+        for app in cowsh_sdk::app::list_apps(&store)? {
+            if app.snapshot == snap_name
+                && app.desktop_id.is_some()
+                && !synced_slugs.contains(&app.slug)
+                && cowsh_sdk::app::remove_app(&store, &app.slug)?
+            {
+                println!("  - removed stale app `{}`", app.slug);
+                pruned += 1;
+            }
+        }
+    }
+
+    if synced == 0 {
+        println!("No matching .desktop applications found in snapshot `{snap_name}`.");
+        println!(
+            "Add a command manually with: cowsh app add <COMMAND> --name <NAME> -d {snap_name}"
+        );
+    } else if pruned > 0 {
+        println!(
+            "Synced {synced} app(s) from `{snap_name}` (pruned {pruned}) into {}",
+            apps_dir.display()
+        );
+    } else {
+        println!(
+            "Synced {synced} app(s) from `{snap_name}` into {}",
+            apps_dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn app_add(
+    command: String,
+    name: Option<String>,
+    slug: Option<String>,
+    snapshot: Option<String>,
+    dir: Option<PathBuf>,
+    terminal: bool,
+    gui: bool,
+    net: bool,
+    mount_home: bool,
+    guest_home: String,
+) -> io::Result<()> {
+    let store = Store::open()?;
+    let snap_name = snapshot.unwrap_or_else(|| store.active_default_snapshot());
+    let slug = match slug {
+        Some(s) => {
+            cowsh_sdk::app::validate_app_slug(&s)?;
+            s
+        }
+        None => {
+            let first_tok = command.split_whitespace().next().unwrap_or("app");
+            let base = Path::new(first_tok)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first_tok);
+            cowsh_sdk::app::sanitize_app_slug(base)
+        }
+    };
+    let display_name = name.unwrap_or_else(|| slug.clone());
+    let apps_dir = match dir {
+        Some(d) => d,
+        None => cowsh_sdk::app::default_apps_bundle_dir()?,
+    };
+    let bundle_name = cowsh_sdk::app::sanitize_bundle_name(&display_name);
+    let bundle_path = apps_dir.join(format!("{bundle_name}.app"));
+    let cowsh_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cowsh"));
+    let spec = cowsh_sdk::AppSpec {
+        slug: slug.clone(),
+        name: display_name,
+        comment: None,
+        snapshot: snap_name,
+        exec: command,
+        terminal,
+        gui,
+        net,
+        mount_home,
+        guest_home,
+        bundle_path,
+        desktop_id: None,
+        categories: Vec::new(),
+    };
+    let installed = cowsh_sdk::app::install_app(&store, spec, &cowsh_bin)?;
+    let mode = if installed.terminal {
+        "terminal"
+    } else if installed.gui {
+        "gui"
+    } else {
+        "headless"
+    };
+    println!(
+        "Created app `{}` ({}, snapshot: {}, mode: {})",
+        installed.slug, installed.name, installed.snapshot, mode
+    );
+    println!("  bundle: {}", installed.bundle_path.display());
+    Ok(())
+}
+
+fn app_list() -> io::Result<()> {
+    let store = Store::open()?;
+    let apps = cowsh_sdk::app::list_apps(&store)?;
+    if apps.is_empty() {
+        println!("No Linux apps registered.");
+        println!("Sync desktop apps with: cowsh app sync <snapshot>");
+        println!("Or add one manually:    cowsh app add xclock --name XClock -d debian");
+        return Ok(());
+    }
+    println!(
+        "{:<18} {:<22} {:<14} {:<9} BUNDLE",
+        "SLUG", "NAME", "SNAPSHOT", "MODE"
+    );
+    for app in apps {
+        let mode = if app.terminal {
+            "terminal"
+        } else if app.gui {
+            "gui"
+        } else {
+            "headless"
+        };
+        println!(
+            "{:<18} {:<22} {:<14} {:<9} {}",
+            app.slug,
+            app.name,
+            app.snapshot,
+            mode,
+            app.bundle_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn app_launch(
+    slug: &str,
+    args: &[String],
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let spec = cowsh_sdk::app::get_app(&store, slug)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("app `{slug}` is not registered; see `cowsh app list`"),
+        )
+    })?;
+    let host_home = if spec.mount_home {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    let guest_cmd = cowsh_sdk::app::build_app_guest_command(&spec, host_home.as_deref(), args);
+    let mount = host_home.map(|host_path| VolumeMount {
+        host_path,
+        guest_path: spec.guest_home,
+        read_only: false,
+    });
+    run_guest(
+        Some(&spec.snapshot),
+        Some(guest_cmd),
+        false,
+        None,
+        None,
+        mount,
+        false,
+        false,
+        128,
+        1,
+        spec.net,
+        spec.gui,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        process_start,
+    )
+}
+
+fn app_remove(slug: Option<&str>, all: bool) -> io::Result<()> {
+    let store = Store::open()?;
+    if all {
+        let apps = cowsh_sdk::app::list_apps(&store)?;
+        if apps.is_empty() {
+            println!("No Linux apps to remove.");
+            return Ok(());
+        }
+        for app in apps {
+            let _ = cowsh_sdk::app::remove_app(&store, &app.slug)?;
+            println!("Removed app `{}`", app.slug);
+        }
+        return Ok(());
+    }
+    let target = slug.ok_or_else(|| invalid_input("missing app slug"))?;
+    if cowsh_sdk::app::remove_app(&store, target)? {
+        println!("Removed app `{target}`");
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("app `{target}` is not registered"),
+        ))
+    }
 }
 
 fn invalid_input(message: impl ToString) -> io::Error {

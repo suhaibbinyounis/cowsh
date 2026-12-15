@@ -85,6 +85,30 @@ cowsh ide down --all
 
 `cowsh ide up` automatically generates a per-session Ed25519 keypair under `~/.cowsh/ide/<name>/`, binds a free localhost port forwarded to guest `sshd` (or `dropbear`) on port `2222`, enables outbound `--net`, mounts your host project directory over `virtio-fs`, and updates `~/.cowsh/ide/ssh_config` with a ready-to-use `Host cowsh-<name>` entry.
 
+## Linux Desktop Apps & X11 GUI Forwarding (`--gui` / `cowsh app`)
+
+Run Linux X11 GUI applications seamlessly on macOS with `--gui` (requires [XQuartz](https://www.xquartz.org/), `brew install --cask xquartz`) or generate native Spotlight-indexable `.app` bundles with `cowsh app`:
+
+```bash
+# Run any Linux X11 app directly with automatic XQuartz bridging
+cowsh -d debian --gui -c "xclock"
+
+# Scan /usr/share/applications inside a snapshot and create macOS .app bundles
+cowsh app sync debian
+
+# Or register a manual app bundle (GUI, terminal, or headless)
+cowsh app add xclock --name "XClock" -d debian
+cowsh app add htop --name "Linux Htop" -d debian --terminal
+
+# List, launch from CLI, or remove generated .app bundles
+cowsh app list
+cowsh app launch xclock
+cowsh app rm xclock
+```
+
+- **Zero XQuartz TCP exposure:** `cowsh --gui` starts an in-process pure-Rust TCP-to-Unix bridge on `127.0.0.1:(6000 + D)` and sets `DISPLAY=10.0.2.2:<D>` inside the guest. Traffic traverses `cowsh`'s `10.0.2.2` NAT gateway directly into macOS XQuartz's launchd Unix socket (`$DISPLAY` or `/tmp/.X11-unix/X0`), so you do not need to enable remote TCP connections in XQuartz.
+- **Native Spotlight `.app` bundles:** `cowsh app sync` and `cowsh app add` write `Info.plist` + executable `Contents/MacOS/launcher` bundles into `~/Applications/cowsh Apps/` (override via `--dir` or `COWSH_APPS_DIR`), automatically mount `$HOME` at `/host-home` over `virtio-fs`, and rewrite host file arguments into `/host-home/...`.
+
 ## Inspecting Changes with Diff & Commit
 
 Run a session with `--keep-disk` to retain the session's APFS clone after exit. You can then inspect every added, modified, or deleted file, symlink, or directory against the base snapshot before deciding whether to commit or discard it.

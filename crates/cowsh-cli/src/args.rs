@@ -21,6 +21,7 @@ pub enum Action {
         memory_mb: usize,
         cpus: Option<u32>,
         net: bool,
+        gui: bool,
         net_allow: Vec<String>,
         publish: Vec<(u16, u16)>,
         timeout_secs: Option<f64>,
@@ -96,6 +97,36 @@ pub enum Action {
     },
     IdeSshConfig {
         install: bool,
+    },
+    AppSync {
+        snapshot: Option<String>,
+        dir: Option<PathBuf>,
+        only: Vec<String>,
+        include_terminal: bool,
+        prune: bool,
+        mount_home: bool,
+        guest_home: String,
+    },
+    AppAdd {
+        command: String,
+        name: Option<String>,
+        slug: Option<String>,
+        snapshot: Option<String>,
+        dir: Option<PathBuf>,
+        terminal: bool,
+        gui: bool,
+        net: bool,
+        mount_home: bool,
+        guest_home: String,
+    },
+    AppList,
+    AppLaunch {
+        slug: String,
+        args: Vec<String>,
+    },
+    AppRemove {
+        slug: Option<String>,
+        all: bool,
     },
     DiskCreate {
         path: PathBuf,
@@ -231,6 +262,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             memory_mb: 128,
             cpus: None,
             net: false,
+            gui: false,
             net_allow: Vec::new(),
             publish: Vec::new(),
             timeout_secs: None,
@@ -243,6 +275,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("cache") => parse_cache(args),
         Some("shim") => parse_shim(args),
         Some("ide") => parse_ide(args),
+        Some("app") => parse_app(args),
         Some("distro") => parse_distro(args),
         Some("matrix") => parse_matrix(args),
         Some("build") => parse_build(args),
@@ -272,6 +305,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut memory_mb = 128usize;
     let mut cpus = None;
     let mut net = false;
+    let mut gui = false;
     let mut net_allow = Vec::new();
     let mut publish = Vec::new();
     let mut timeout_secs = None;
@@ -310,6 +344,10 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
             }
             "--net" => net = true,
+            "--gui" => {
+                gui = true;
+                net = true;
+            }
             "--net-allow" => {
                 let raw = args.next().ok_or("missing rule for --net-allow")?;
                 for part in raw.split(',') {
@@ -389,6 +427,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         memory_mb,
         cpus,
         net,
+        gui,
         net_allow,
         publish,
         timeout_secs,
@@ -794,6 +833,178 @@ fn parse_ide(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown ide command `{cmd}`")),
         None => Err("expected `up`, `list`, `down`, or `ssh-config` after `ide`".into()),
+    }
+}
+
+fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("sync") => {
+            let mut snapshot: Option<String> = None;
+            let mut dir: Option<PathBuf> = None;
+            let mut only: Vec<String> = Vec::new();
+            let mut include_terminal = false;
+            let mut prune = false;
+            let mut mount_home = true;
+            let mut guest_home = cowsh_sdk::DEFAULT_APP_GUEST_HOME.to_owned();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--dir" => {
+                        dir = Some(PathBuf::from(args.next().ok_or("missing path for --dir")?));
+                    }
+                    "--only" => {
+                        let raw = args
+                            .next()
+                            .ok_or("missing comma-separated list for --only")?;
+                        for part in raw.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                only.push(t.to_owned());
+                            }
+                        }
+                    }
+                    "--include-terminal" => include_terminal = true,
+                    "--prune" => prune = true,
+                    "--no-home" => mount_home = false,
+                    "--guest-home" => {
+                        guest_home = args.next().ok_or("missing path for --guest-home")?;
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `app sync`"));
+                    }
+                    _ => {
+                        if snapshot.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument `{arg}` for `app sync`"
+                            ));
+                        }
+                        snapshot = Some(arg);
+                    }
+                }
+            }
+            Ok(Action::AppSync {
+                snapshot,
+                dir,
+                only,
+                include_terminal,
+                prune,
+                mount_home,
+                guest_home,
+            })
+        }
+        Some("add") => {
+            let mut command: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut slug: Option<String> = None;
+            let mut snapshot: Option<String> = None;
+            let mut dir: Option<PathBuf> = None;
+            let mut terminal = false;
+            let mut gui = true;
+            let mut net = true;
+            let mut mount_home = true;
+            let mut guest_home = cowsh_sdk::DEFAULT_APP_GUEST_HOME.to_owned();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--name" => {
+                        name = Some(args.next().ok_or("missing value for --name")?);
+                    }
+                    "--as" | "--slug" => {
+                        slug = Some(args.next().ok_or("missing value for --as")?);
+                    }
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--dir" => {
+                        dir = Some(PathBuf::from(args.next().ok_or("missing path for --dir")?));
+                    }
+                    "--terminal" => {
+                        terminal = true;
+                        gui = false;
+                    }
+                    "--gui" => gui = true,
+                    "--no-gui" => gui = false,
+                    "--no-net" => net = false,
+                    "--no-home" => mount_home = false,
+                    "--guest-home" => {
+                        guest_home = args.next().ok_or("missing path for --guest-home")?;
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `app add`"));
+                    }
+                    _ => {
+                        if command.is_some() {
+                            return Err(format!("unexpected extra argument `{arg}` for `app add`"));
+                        }
+                        command = Some(arg);
+                    }
+                }
+            }
+            let command = command.ok_or("missing guest command for `cowsh app add`")?;
+            Ok(Action::AppAdd {
+                command,
+                name,
+                slug,
+                snapshot,
+                dir,
+                terminal,
+                gui,
+                net,
+                mount_home,
+                guest_home,
+            })
+        }
+        Some("list" | "ls") => no_extra(args, Action::AppList),
+        Some("launch" | "run") => {
+            let slug = args
+                .next()
+                .ok_or("missing app slug for `cowsh app launch`")?;
+            let mut passthrough = Vec::new();
+            if let Some(first) = args.next() {
+                if first != "--" {
+                    passthrough.push(first);
+                }
+                passthrough.extend(args);
+            }
+            Ok(Action::AppLaunch {
+                slug,
+                args: passthrough,
+            })
+        }
+        Some("rm" | "remove") => {
+            let mut slug: Option<String> = None;
+            let mut all = false;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--all" => all = true,
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `app rm`"));
+                    }
+                    _ => {
+                        if slug.is_some() {
+                            return Err(format!("unexpected extra argument `{arg}` for `app rm`"));
+                        }
+                        slug = Some(arg);
+                    }
+                }
+            }
+            if all && slug.is_some() {
+                return Err("`app rm --all` cannot be combined with an app slug".into());
+            }
+            if !all && slug.is_none() {
+                return Err("specify an app slug or `--all` after `app rm`".into());
+            }
+            Ok(Action::AppRemove { slug, all })
+        }
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown app command `{cmd}`")),
+        None => Err("expected `sync`, `add`, `list`, `launch`, or `rm` after `app`".into()),
     }
 }
 
@@ -1659,6 +1870,9 @@ USAGE:
     cowsh shim list|rm ALIAS|path
     cowsh ide up [PATH] [--name NAME] [-s|-d SNAPSHOT] [--port PORT] [--guest-dir PATH] [--ro] [--open vscode|cursor|zed]
     cowsh ide list|down NAME|--all|ssh-config [--install]
+    cowsh app sync [SNAPSHOT] [--dir PATH] [--only LIST] [--include-terminal] [--prune]
+    cowsh app add COMMAND [--name NAME] [--as SLUG] [-s|-d SNAPSHOT] [--terminal] [--no-gui] [--no-net] [--dir PATH]
+    cowsh app list|launch SLUG [-- ARGS...]|rm SLUG|--all
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
@@ -1691,6 +1905,7 @@ OPTIONS:
     -m, --memory MB       Guest RAM size in MiB (default: 128)
     --cpus N              Number of guest vCPUs (1..=8, default: 1; with `--cold` or `freeze`)
     --net                 Enable user-space NAT networking (`eth0` at 10.0.2.15, gateway 10.0.2.2)
+    --gui                 Bridge host XQuartz X11 display to guest `DISPLAY=10.0.2.2:<D>` (implies `--net`)
     --net-allow RULE      Restrict NAT egress to allowed domains/IPs/CIDRs (blocks LAN/metadata; implies `--net`)
     -p, --publish H:G     Forward host localhost port H to guest port G (implies `--net`)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
@@ -2464,5 +2679,90 @@ mod tests {
         ));
         assert!(parse_vec(&["ide", "down"]).is_err());
         assert!(parse_vec(&["ide", "up", "--open", "notepad"]).is_err());
+
+        match parse_vec(&["--gui", "-c", "xclock"]).unwrap() {
+            Action::Run { gui, net, .. } => {
+                assert!(gui);
+                assert!(net);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&[
+            "app",
+            "sync",
+            "debian",
+            "--only",
+            "firefox,gimp",
+            "--include-terminal",
+            "--prune",
+            "--dir",
+            "/tmp/apps",
+        ])
+        .unwrap()
+        {
+            Action::AppSync {
+                snapshot,
+                dir,
+                only,
+                include_terminal,
+                prune,
+                mount_home,
+                guest_home,
+            } => {
+                assert_eq!(snapshot.as_deref(), Some("debian"));
+                assert_eq!(dir, Some(PathBuf::from("/tmp/apps")));
+                assert_eq!(only, vec!["firefox", "gimp"]);
+                assert!(include_terminal);
+                assert!(prune);
+                assert!(mount_home);
+                assert_eq!(guest_home, "/host-home");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&[
+            "app", "add", "xclock", "--name", "XClock", "--as", "xclock", "-d", "debian",
+            "--no-gui", "--no-net",
+        ])
+        .unwrap()
+        {
+            Action::AppAdd {
+                command,
+                name,
+                slug,
+                snapshot,
+                gui,
+                net,
+                terminal,
+                ..
+            } => {
+                assert_eq!(command, "xclock");
+                assert_eq!(name.as_deref(), Some("XClock"));
+                assert_eq!(slug.as_deref(), Some("xclock"));
+                assert_eq!(snapshot.as_deref(), Some("debian"));
+                assert!(!gui);
+                assert!(!net);
+                assert!(!terminal);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["app", "launch", "xclock", "--", "-digital"]).unwrap() {
+            Action::AppLaunch { slug, args } => {
+                assert_eq!(slug, "xclock");
+                assert_eq!(args, vec!["-digital"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(
+            parse_vec(&["app", "list"]).unwrap(),
+            Action::AppList
+        ));
+        assert!(matches!(
+            parse_vec(&["app", "rm", "--all"]).unwrap(),
+            Action::AppRemove {
+                slug: None,
+                all: true
+            }
+        ));
+        assert!(parse_vec(&["app", "rm"]).is_err());
     }
 }

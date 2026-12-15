@@ -1,3 +1,4 @@
+pub mod app;
 pub mod cowfile;
 pub mod fetch;
 pub mod ide;
@@ -7,6 +8,7 @@ pub mod pool;
 pub mod shim;
 pub mod store;
 
+pub use app::{AppSpec, DEFAULT_APP_GUEST_HOME, DesktopEntry, GuiBridge, X11Target};
 pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, CowfileStage, ResolvedBase};
 pub use ide::{DEFAULT_IDE_GUEST_DIR, DEFAULT_IDE_GUEST_PORT, IdeSession};
 pub use matrix::{MatrixConfig, MatrixCopySpec, MatrixReport, MatrixStatus, MatrixTargetResult};
