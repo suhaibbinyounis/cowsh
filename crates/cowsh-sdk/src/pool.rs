@@ -3187,7 +3187,16 @@ mod tests {
             _ => panic!("expected complete frame"),
         }
 
+        // Shut down the peer explicitly before dropping so a concurrent test's subprocess spawn
+        // cannot keep the socket open across macOS's non-atomic socketpair() + FD_CLOEXEC window.
+        c.shutdown(std::net::Shutdown::Both).unwrap();
         drop(c);
+        let mut pfd = libc::pollfd {
+            fd: pending.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 50) }, 1);
         assert!(matches!(pending.try_read_step(), ClientReadState::Closed));
     }
 
