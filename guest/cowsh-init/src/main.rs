@@ -396,8 +396,8 @@ fn setup_block_disk() -> io::Result<DiskMode> {
             }
         }
         let mnt_hosts = Path::new("/mnt/etc/hosts");
-        if !mnt_hosts.exists() && Path::new("/mnt/etc").is_dir() {
-            let _ = fs::write(mnt_hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n");
+        if Path::new("/mnt/etc").is_dir() {
+            ensure_hosts_contains_cowsh(mnt_hosts);
         }
         Ok(DiskMode::ChrootRootfs)
     } else {
@@ -406,6 +406,33 @@ fn setup_block_disk() -> io::Result<DiskMode> {
         }
         Ok(DiskMode::DataMount)
     }
+}
+
+fn ensure_hosts_contains_cowsh(hosts: &Path) {
+    let existing = match fs::read(hosts) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            let _ = fs::write(hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n");
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&existing);
+    let has_cowsh = text.lines().any(|line| {
+        line.split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|tok| tok == "cowsh")
+    });
+    if has_cowsh {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.ends_with(b"\n") {
+        updated.push(b'\n');
+    }
+    updated.extend_from_slice(b"127.0.0.1 cowsh\n");
+    let _ = fs::write(hosts, updated);
 }
 
 fn teardown_block_disk(mode: DiskMode) {

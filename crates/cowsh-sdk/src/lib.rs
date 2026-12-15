@@ -5,7 +5,7 @@ pub mod oci;
 pub mod pool;
 pub mod store;
 
-pub use cowfile::{BuildStep, Cowfile, ResolvedBase};
+pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, ResolvedBase};
 pub use matrix::{MatrixConfig, MatrixCopySpec, MatrixReport, MatrixStatus, MatrixTargetResult};
 
 use std::fs::{self, File};
@@ -326,7 +326,34 @@ impl Cowsh {
     ) -> io::Result<ExecOutput> {
         let rows = if opts.rows == 0 { 24 } else { opts.rows };
         let cols = if opts.cols == 0 { 80 } else { opts.cols };
-        let env = opts.env.clone().unwrap_or_else(collect_safe_env);
+        let dir = self.store.snapshot(snapshot)?;
+        let runtime = cowfile::read_runtime_config(&dir);
+        let env = if let Some(ref caller_env) = opts.env {
+            let mut merged = Vec::new();
+            if let Some(ref rt) = runtime {
+                rt.merge_env(&mut merged);
+            }
+            for entry in caller_env {
+                if let Some((k, _)) = entry.split_once('=') {
+                    let prefix = format!("{k}=");
+                    if let Some(slot) = merged.iter_mut().find(|e| e.starts_with(&prefix)) {
+                        *slot = entry.clone();
+                        continue;
+                    }
+                }
+                merged.push(entry.clone());
+            }
+            merged
+        } else {
+            let mut merged = collect_safe_env();
+            if let Some(ref rt) = runtime {
+                rt.merge_env(&mut merged);
+            }
+            merged
+        };
+        let effective_cmd = runtime
+            .as_ref()
+            .map_or_else(|| command.to_owned(), |rt| rt.wrap_exec_command(command));
         let net_active = opts.net || !opts.publish.is_empty();
 
         if opts.use_pool
@@ -335,7 +362,7 @@ impl Cowsh {
             && let Some(outcome) = try_exec_captured(
                 &self.store,
                 snapshot,
-                command,
+                &effective_cmd,
                 rows,
                 cols,
                 &env,
@@ -346,9 +373,8 @@ impl Cowsh {
             return Ok(outcome);
         }
 
-        let dir = self.store.snapshot(snapshot)?;
         let mut wake =
-            make_wake_packet_with_net(WakeMode::Exec, net_active, command.to_owned(), rows, cols)?;
+            make_wake_packet_with_net(WakeMode::Exec, net_active, effective_cmd, rows, cols)?;
         wake.env = env;
 
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));

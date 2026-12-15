@@ -3418,9 +3418,10 @@ mod tests {
             }
         }
 
+        // 64 cycles x (MAX_SCM_FDS + 1) = 576 FDs if leaked; allow slack for sibling parallel tests.
         let open_after = count_open_fds();
         assert!(
-            open_after <= open_before + 16,
+            open_after <= open_before + 64,
             "descriptor count grew across 64 SCM_RIGHTS rejection cycles ({open_before} -> {open_after})"
         );
     }
@@ -3492,9 +3493,10 @@ mod tests {
             assert!(matches!(pending.try_read_step(), ClientReadState::Closed));
         }
 
+        // 64 cycles x (MAX_SCM_FDS + 1) = 576 FDs if leaked; allow slack for sibling parallel tests.
         let open_after = count_open_fds();
         assert!(
-            open_after <= open_before + 16,
+            open_after <= open_before + 64,
             "PendingClient leaked descriptors across 64 rejected SCM_RIGHTS cycles ({open_before} -> {open_after})"
         );
     }

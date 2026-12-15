@@ -865,14 +865,26 @@ fn run_guest(
         )
         .map(|code| (code, None))
     } else {
+        let dir = store.snapshot(name)?;
+        let runtime = cowsh_sdk::cowfile::read_runtime_config(&dir);
+        let mut env = cowsh_vmm::collect_safe_env();
+        if let Some(ref rt) = runtime {
+            rt.merge_env(&mut env);
+        }
+        let effective_cmd = if !interactive {
+            runtime
+                .as_ref()
+                .map_or_else(|| cmd_str.clone(), |rt| rt.wrap_exec_command(&cmd_str))
+        } else {
+            cmd_str
+        };
         let use_pool = !preserve_disk && !net_active && std::env::var_os("COWSH_NO_POOL").is_none();
         let pooled = if use_pool {
-            let env = cowsh_vmm::collect_safe_env();
             match pool::try_exec(
                 &store,
                 name,
                 mode,
-                &cmd_str,
+                &effective_cmd,
                 rows,
                 cols,
                 &env,
@@ -906,8 +918,8 @@ fn run_guest(
             }
             Ok((outcome.exit_code, None))
         } else {
-            let dir = store.snapshot(name)?;
-            let wake = make_wake_packet_with_net(mode, net_active, cmd_str, rows, cols)?;
+            let mut wake = make_wake_packet_with_net(mode, net_active, effective_cmd, rows, cols)?;
+            wake.env = env;
             let io_cfg = RunIo {
                 stdout: Box::new(io::stdout()),
                 stderr: Box::new(io::stderr()),
@@ -1174,16 +1186,24 @@ fn pool_exec(
     let snapshot = snapshot_owned.as_str();
     if !batch {
         ensure_snapshot(snapshot, &store)?;
+        let snap_dir = store.snapshot(snapshot)?;
+        let runtime = cowsh_sdk::cowfile::read_runtime_config(&snap_dir);
         let cmd_str = command.unwrap_or_default();
+        let effective_cmd = runtime
+            .as_ref()
+            .map_or_else(|| cmd_str.clone(), |rt| rt.wrap_exec_command(&cmd_str));
         let timeout = timeout_secs.map(Duration::from_secs_f64);
-        let env = cowsh_vmm::collect_safe_env();
+        let mut env = cowsh_vmm::collect_safe_env();
+        if let Some(ref rt) = runtime {
+            rt.merge_env(&mut env);
+        }
         let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
         let sig_forwarder = tty::GuestSignalForwarder::new(false, libc::STDIN_FILENO)?;
         if let Some(outcome) = pool::try_exec(
             &store,
             snapshot,
             WakeMode::Exec,
-            &cmd_str,
+            &effective_cmd,
             24,
             80,
             &env,
@@ -1234,8 +1254,12 @@ fn pool_exec(
 
     ensure_snapshot(snapshot, &store)?;
     let snap_dir = store.snapshot(snapshot)?;
+    let runtime = cowsh_sdk::cowfile::read_runtime_config(&snap_dir);
     let timeout = timeout_secs.map(Duration::from_secs_f64);
-    let env = cowsh_vmm::collect_safe_env();
+    let mut env = cowsh_vmm::collect_safe_env();
+    if let Some(ref rt) = runtime {
+        rt.merge_env(&mut env);
+    }
     let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
     let client = match pool::PoolClient::connect(&store, snapshot, "") {
         Ok(c) => Some(c),
@@ -1250,10 +1274,13 @@ fn pool_exec(
         if cmd.trim().is_empty() {
             continue;
         }
+        let effective_cmd = runtime
+            .as_ref()
+            .map_or_else(|| cmd.clone(), |rt| rt.wrap_exec_command(&cmd));
         let cmd_start = Instant::now();
         let code = if let Some(ref client) = client {
             match client.exec_command(
-                &cmd,
+                &effective_cmd,
                 &env,
                 None,
                 libc::STDOUT_FILENO,
@@ -1282,7 +1309,8 @@ fn pool_exec(
                     .into());
                 }
                 None => {
-                    let wake = make_wake_packet(WakeMode::Exec, cmd, 24, 80)?;
+                    let mut wake = make_wake_packet(WakeMode::Exec, effective_cmd, 24, 80)?;
+                    wake.env = env.clone();
                     cowsh_vmm::thaw_and_run_with_io(
                         &snap_dir,
                         wake,
@@ -1298,7 +1326,8 @@ fn pool_exec(
                 }
             }
         } else {
-            let wake = make_wake_packet(WakeMode::Exec, cmd, 24, 80)?;
+            let mut wake = make_wake_packet(WakeMode::Exec, effective_cmd, 24, 80)?;
+            wake.env = env.clone();
             cowsh_vmm::thaw_and_run_with_io(
                 &snap_dir,
                 wake,
@@ -2448,6 +2477,7 @@ fn build_command(
     }
 
     cowsh_sdk::cowfile::write_cached_build_hash(&snap_dir, &build_hash)?;
+    cowsh_sdk::cowfile::write_runtime_config(&snap_dir, &cowfile.runtime_config())?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     println!("Built snapshot `{target_name}` in {elapsed_ms:.0} ms (hash {short_hash})");
     Ok(())

@@ -672,14 +672,7 @@ pub fn prepare_distro_rootfs(rootfs_dir: &Path) -> io::Result<()> {
     // Ensure `/etc/hosts` resolves localhost and cowsh even offline.
     let etc_dir = rootfs_dir.join("etc");
     if etc_dir.is_dir() {
-        let hosts = etc_dir.join("hosts");
-        let needs_hosts = match fs::metadata(&hosts) {
-            Ok(m) => m.len() == 0,
-            Err(_) => true,
-        };
-        if needs_hosts {
-            fs::write(&hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n")?;
-        }
+        ensure_hosts_contains_cowsh(&etc_dir.join("hosts"))?;
     }
 
     // Ensure `/tmp` (sticky 01777) and `/root` exist.
@@ -689,6 +682,30 @@ pub fn prepare_distro_rootfs(rootfs_dir: &Path) -> io::Result<()> {
     let root_home = rootfs_dir.join("root");
     fs::create_dir_all(&root_home)?;
     Ok(())
+}
+
+fn ensure_hosts_contains_cowsh(hosts: &Path) -> io::Result<()> {
+    let existing = match fs::read(hosts) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => return fs::write(hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n"),
+    };
+    let text = String::from_utf8_lossy(&existing);
+    let has_cowsh = text.lines().any(|line| {
+        line.split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .any(|tok| tok == "cowsh")
+    });
+    if has_cowsh {
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.ends_with(b"\n") {
+        updated.push(b'\n');
+    }
+    updated.extend_from_slice(b"127.0.0.1 cowsh\n");
+    fs::write(hosts, updated)
 }
 
 /// Helper to create a minimal tar layer in tests.
@@ -808,6 +825,29 @@ mod tests {
         assert!(hosts.contains("127.0.0.1 localhost cowsh"));
         assert!(root.join("tmp").is_dir());
         assert!(root.join("root").is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_distro_rootfs_appends_cowsh_to_existing_hosts() {
+        let root = std::env::temp_dir().join(format!("cowsh-hosts-append-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let hosts_path = root.join("etc/hosts");
+        fs::write(&hosts_path, b"# cowsh comment\n127.0.0.1 localhost").unwrap();
+
+        prepare_distro_rootfs(&root).unwrap();
+        let once = fs::read_to_string(&hosts_path).unwrap();
+        assert_eq!(
+            once,
+            "# cowsh comment\n127.0.0.1 localhost\n127.0.0.1 cowsh\n"
+        );
+
+        // Idempotent on second run.
+        prepare_distro_rootfs(&root).unwrap();
+        let twice = fs::read_to_string(&hosts_path).unwrap();
+        assert_eq!(twice, once);
 
         let _ = fs::remove_dir_all(&root);
     }

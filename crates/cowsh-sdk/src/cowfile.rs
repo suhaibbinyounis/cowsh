@@ -32,6 +32,52 @@ pub struct Cowfile {
     pub labels: Vec<(String, String)>,
 }
 
+/// Runtime defaults persisted from a `Cowfile` or `Dockerfile` build (`ENV`, `WORKDIR`, `CMD`, `ENTRYPOINT`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CowfileRuntime {
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub cmd: Option<String>,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+}
+
+impl CowfileRuntime {
+    /// Returns `true` when no runtime defaults are configured.
+    pub fn is_empty(&self) -> bool {
+        self.env.is_empty()
+            && self.workdir.is_none()
+            && self.cmd.is_none()
+            && self.entrypoint.is_none()
+    }
+
+    /// Merges persisted `ENV` pairs into `base_env` (`KEY=VALUE`), replacing existing keys in place.
+    pub fn merge_env(&self, base_env: &mut Vec<String>) {
+        for (key, value) in &self.env {
+            let prefix = format!("{key}=");
+            let entry = format!("{key}={value}");
+            if let Some(slot) = base_env.iter_mut().find(|e| e.starts_with(&prefix)) {
+                *slot = entry;
+            } else {
+                base_env.push(entry);
+            }
+        }
+    }
+
+    /// Wraps a non-interactive shell command with `cd <workdir> && ...` when a non-root `WORKDIR` is set.
+    pub fn wrap_exec_command(&self, cmd: &str) -> String {
+        match self.workdir.as_deref() {
+            Some(wd) if !wd.is_empty() && wd != "/" => {
+                format!("cd {} && {cmd}", shell_single_quote(wd))
+            }
+            _ => cmd.to_owned(),
+        }
+    }
+}
+
 impl Cowfile {
     /// Parses a `Cowfile` (or `Dockerfile`) from text, applying optional `--build-arg KEY=VAL` overrides.
     pub fn parse(input: &str, build_args: &[(String, String)]) -> io::Result<Self> {
@@ -256,6 +302,33 @@ impl Cowfile {
         }
     }
 
+    /// Extracts runtime defaults (`ENV`, `WORKDIR`, `CMD`, `ENTRYPOINT`) to persist alongside the built snapshot.
+    pub fn runtime_config(&self) -> CowfileRuntime {
+        let mut env: Vec<(String, String)> = Vec::new();
+        let mut workdir: Option<String> = None;
+        for step in &self.steps {
+            match step {
+                BuildStep::Env { key, value } => {
+                    if let Some((_, existing)) = env.iter_mut().find(|(k, _)| k == key) {
+                        *existing = value.clone();
+                    } else {
+                        env.push((key.clone(), value.clone()));
+                    }
+                }
+                BuildStep::Workdir(wd) => {
+                    workdir = Some(wd.clone());
+                }
+                BuildStep::Copy { .. } | BuildStep::Run(_) => {}
+            }
+        }
+        CowfileRuntime {
+            env,
+            workdir,
+            cmd: self.cmd.clone(),
+            entrypoint: self.entrypoint.clone(),
+        }
+    }
+
     /// Resolves the target snapshot name from CLI override, `NAME` directive, or context directory name.
     pub fn resolve_target_name(
         &self,
@@ -341,6 +414,16 @@ impl Cowfile {
                     hash_path_recursive(&host_src, &host_src, &mut hasher)?;
                 }
             }
+        }
+        if let Some(ref cmd) = self.cmd {
+            hasher.update(b"CMD ");
+            hasher.update(cmd.as_bytes());
+            hasher.update(b"\n");
+        }
+        if let Some(ref ep) = self.entrypoint {
+            hasher.update(b"ENTRYPOINT ");
+            hasher.update(ep.as_bytes());
+            hasher.update(b"\n");
         }
         Ok(hasher.finalize_hex())
     }
@@ -511,6 +594,32 @@ pub fn write_cached_build_hash(snapshot_dir: &Path, hash: &str) -> io::Result<()
     let tmp = snapshot_dir.join(format!(".cowfile.sha256.tmp-{}", std::process::id()));
     fs::write(&tmp, format!("{hash}\n"))?;
     fs::rename(&tmp, snapshot_dir.join("cowfile.sha256"))
+}
+
+const RUNTIME_CONFIG_FILE: &str = "cowfile.runtime.json";
+
+/// Reads the persisted `cowfile.runtime.json` sidecar from a snapshot directory, if present.
+pub fn read_runtime_config(snapshot_dir: &Path) -> Option<CowfileRuntime> {
+    let bytes = fs::read(snapshot_dir.join(RUNTIME_CONFIG_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Writes `cowfile.runtime.json` atomically into a snapshot directory, or removes any stale
+/// sidecar when `cfg` is empty.
+pub fn write_runtime_config(snapshot_dir: &Path, cfg: &CowfileRuntime) -> io::Result<()> {
+    let target = snapshot_dir.join(RUNTIME_CONFIG_FILE);
+    if cfg.is_empty() {
+        match fs::remove_file(&target) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tmp = snapshot_dir.join(format!(".{RUNTIME_CONFIG_FILE}.tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, target)
 }
 
 struct TempDirGuard(PathBuf);
@@ -1037,5 +1146,64 @@ CMD ["python3", "app.py"]
 
         let cf = Cowfile::parse("FROM alpine\nCOPY ../secret /app/secret\n", &[]).unwrap();
         assert!(cf.compute_build_hash(&dir).is_err());
+    }
+
+    #[test]
+    fn runtime_config_merges_env_wraps_workdir_and_roundtrips() {
+        let dir = temp_staging_dir("cowfile-runtime").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let src = r#"
+FROM python:3.12-slim
+ENV APP_ENV=staging APP_VERSION=1.0.0
+ENV APP_ENV=production
+WORKDIR /app
+CMD ["python3", "server.py"]
+"#;
+        let cf = Cowfile::parse(src, &[]).unwrap();
+        let rt = cf.runtime_config();
+        assert_eq!(
+            rt.env,
+            vec![
+                ("APP_ENV".into(), "production".into()),
+                ("APP_VERSION".into(), "1.0.0".into()),
+            ]
+        );
+        assert_eq!(rt.workdir.as_deref(), Some("/app"));
+        assert_eq!(rt.cmd.as_deref(), Some("'python3' 'server.py'"));
+        assert!(!rt.is_empty());
+
+        let mut env = vec!["TERM=xterm-256color".into(), "APP_ENV=local".into()];
+        rt.merge_env(&mut env);
+        assert_eq!(
+            env,
+            vec![
+                "TERM=xterm-256color".to_owned(),
+                "APP_ENV=production".to_owned(),
+                "APP_VERSION=1.0.0".to_owned(),
+            ]
+        );
+        assert_eq!(
+            rt.wrap_exec_command("python3 server.py"),
+            "cd '/app' && python3 server.py"
+        );
+
+        write_runtime_config(&dir, &rt).unwrap();
+        assert_eq!(read_runtime_config(&dir), Some(rt));
+
+        // Writing an empty config removes the sidecar.
+        write_runtime_config(&dir, &CowfileRuntime::default()).unwrap();
+        assert_eq!(read_runtime_config(&dir), None);
+
+        // Changing CMD invalidates the build hash.
+        let cf_other_cmd = Cowfile::parse(
+            "FROM python:3.12-slim\nENV APP_ENV=staging APP_VERSION=1.0.0\nENV APP_ENV=production\nWORKDIR /app\nCMD [\"python3\", \"other.py\"]\n",
+            &[],
+        )
+        .unwrap();
+        assert_ne!(
+            cf.compute_build_hash(&dir).unwrap(),
+            cf_other_cmd.compute_build_hash(&dir).unwrap()
+        );
     }
 }
