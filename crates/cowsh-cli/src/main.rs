@@ -30,16 +30,6 @@ use cowsh_vmm::{
     snapshot::{self, IfExists, SnapshotGicCompat},
 };
 
-const HYPERVISOR_ENTITLEMENTS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.hypervisor</key>
-    <true/>
-</dict>
-</plist>
-"#;
-
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
@@ -78,7 +68,7 @@ fn try_self_sign_and_reexec() {
             "cowsh-entitlements-{}-{nanos}.plist",
             std::process::id()
         ));
-        if fs::write(&plist, HYPERVISOR_ENTITLEMENTS_PLIST).is_err() {
+        if fs::write(&plist, self_manage::ENTITLEMENTS_PLIST).is_err() {
             return;
         }
         let status = Command::new("/usr/bin/codesign")

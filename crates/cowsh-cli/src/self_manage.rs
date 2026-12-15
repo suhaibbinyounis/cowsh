@@ -10,7 +10,15 @@ use cowsh_sdk::pool;
 use cowsh_sdk::store::Store;
 
 const RELEASE_REPO_URL: &str = "https://github.com/suhaibbinyounis/cowsh/releases";
-const ENTITLEMENTS_PLIST: &str = include_str!("../../../entitlements.plist");
+pub(crate) const ENTITLEMENTS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.hypervisor</key>
+    <true/>
+</dict>
+</plist>
+"#;
 
 pub fn update(
     store: &Store,
