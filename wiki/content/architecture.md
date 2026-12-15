@@ -50,7 +50,7 @@ When the optional worker pool is running, a lightweight coordinator listens on a
 
 ## Workspace Crates
 
-`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.5.0`):
+`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.5.1`):
 
 | Crate | Purpose |
 | --- | --- |
