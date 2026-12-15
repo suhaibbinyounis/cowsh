@@ -1,20 +1,25 @@
 ---
 title: Matrix Testing & MCP
-subtitle: Run commands concurrently across multiple Linux distros with cowsh matrix, or connect AI coding agents via cowsh mcp.
-keywords: [matrix, parallel, testing, CI, MCP, Model Context Protocol, AI agents, cowsh_exec, cowsh_matrix, JSON]
+subtitle: Run commands concurrently across multiple Linux distros with cowsh matrix, or connect AI coding agents via the built-in JSON-RPC 2.0 MCP server.
+keywords: [matrix, parallel testing, CI, MCP, Model Context Protocol, AI agents, cowsh_exec, cowsh_matrix, cowsh_list_snapshots, cowsh_pool_status, JSON-RPC]
 related:
   - distros-and-cowfile | Distros & Cowfile
+  - sdk | Rust SDK
   - cli | CLI & Environment
 ---
 
 ## Parallel Matrix Testing
 
-`cowsh matrix` runs a single command concurrently across multiple Linux distro snapshots. Each target runs in its own isolated microVM with its own Copy-on-Write disk and optional isolated copy of your project directory.
+`cowsh matrix` executes a single command concurrently across multiple Linux distro snapshots. Because Apple's `Hypervisor.framework` permits only one VM per OS process, `cowsh matrix` spawns one isolated child `cowsh` process per target, bounded by `--jobs`, so every target runs simultaneously with its own Copy-on-Write memory and APFS-cloned disk.
 
 ```bash
 # Test across three distros in parallel
 cowsh matrix -t alpine,debian,ubuntu --copy . -- "cargo test"
 ```
+
+### How `--copy` Isolation Works
+
+When you pass `--copy <host_dir>`, `cowsh` packs the host path once into an in-memory POSIX `ustar` archive (filtering out any `--exclude` patterns) and streams it into each target VM over stdin before running your command. Each distro gets an independent writable copy with zero risk of cross-target race conditions or host directory mutation.
 
 ### Common Matrix Patterns
 
@@ -25,8 +30,8 @@ cowsh matrix -t alpine,debian,ubuntu --auto-create --copy . -- "pytest -q"
 # Stop remaining targets as soon as one fails
 cowsh matrix -t alpine,debian,fedora --fail-fast -- "make check"
 
-# Set working directory, environment variables, and per-target timeout
-cowsh matrix -t alpine,debian -w /workspace -e CI=1 --timeout 60 --copy . -- "./test.sh"
+# Set working directory, environment variables, exclusions, and per-target timeout
+cowsh matrix -t alpine,debian -w /workspace -e CI=1 --exclude target --exclude .git --timeout 60 --copy . -- "./test.sh"
 
 # Emit structured JSON for CI scripts or tooling
 cowsh matrix -t alpine,debian --json -- "uname -a"
@@ -50,18 +55,55 @@ cowsh matrix --copy . -- "sh ./scripts/verify.sh"
 | Flag | Description |
 | --- | --- |
 | `-t, --targets <list>` | Comma-separated snapshot or distro names (e.g. `alpine,debian,ubuntu`) |
-| `--copy <host_dir>` | Copy a host directory into an isolated workspace inside each target VM |
-| `-w, --workdir <path>` | Working directory inside each guest VM |
-| `-e, --env <KEY=VAL>` | Pass environment variables into every target (repeatable) |
-| `-j, --jobs <N>` | Maximum concurrent VMs |
-| `--fail-fast` | Cancel remaining targets on first non-zero exit |
+| `--copy <host_dir>` | Pack and extract a host directory into an isolated workspace inside each target VM |
+| `--exclude <pattern>` | Exclude paths from `--copy` (repeatable, e.g. `--exclude target --exclude .git`) |
+| `-w, --workdir <path>` | Absolute working directory inside each guest VM |
+| `-e, --env <KEY=VAL>` | Export environment variables in every target (repeatable) |
+| `-j, --jobs <N>` | Maximum concurrent microVMs (`0` for auto) |
+| `--fail-fast` | Cancel remaining queued targets on first failure |
 | `--auto-create` | Pull and freeze missing distro snapshots automatically |
+| `--net` | Enable user-space NAT networking inside each target VM |
 | `--timeout <secs>` | Per-target execution timeout in seconds |
-| `--json` | Output structured JSON summary with per-target exit code, duration, stdout, and stderr |
+| `--json` | Emit a structured `MatrixReport` JSON document |
+
+### JSON Output Schema (`--json`)
+
+`cowsh matrix --json` serializes the `cowsh_sdk::MatrixReport` struct directly:
+
+```json
+{
+  "command": "uname -sr",
+  "total": 2,
+  "passed": 2,
+  "failed": 0,
+  "cancelled": 0,
+  "duration_ms": 41,
+  "results": [
+    {
+      "target": "alpine",
+      "status": "passed",
+      "exit_code": 0,
+      "duration_ms": 18,
+      "stdout": "Linux 6.12.11\n",
+      "stderr": ""
+    },
+    {
+      "target": "debian",
+      "status": "passed",
+      "exit_code": 0,
+      "duration_ms": 22,
+      "stdout": "Linux 6.12.11\n",
+      "stderr": ""
+    }
+  ]
+}
+```
+
+Per-target `status` is one of `passed`, `failed`, `timed_out`, `cancelled`, or `error`.
 
 ## MCP Server for AI Agents
 
-`cowsh mcp` runs a Model Context Protocol (MCP) server over `stdio`, giving AI coding agents isolated Linux sandboxes with millisecond startup and zero host filesystem risk.
+`cowsh mcp` runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` (protocol version `2024-11-05`). It gives AI coding agents hardware-isolated ARM64 Linux sandboxes with millisecond startup, zero host filesystem exposure, automatic warm-pool dispatch, a `512 KiB` per-stream output cap, and clamped timeouts (`0.1s` to `300s`, default `30s`).
 
 ```bash
 cowsh mcp
@@ -84,9 +126,39 @@ Add `cowsh` to any MCP-compatible client configuration (Claude Desktop, Cursor, 
 
 ### Exposed MCP Tools
 
-| Tool | Purpose |
-| --- | --- |
-| `cowsh_exec` | Execute a command inside an isolated microVM snapshot with optional `--net`, `ram_mb`, `cpus`, `workdir`, `env`, and `timeout_secs`. Returns `exit_code`, `stdout`, `stderr`, and `duration_ms`. |
-| `cowsh_matrix` | Run a command concurrently across multiple snapshots or distros with `targets`, `copy`, `workdir`, `env`, `fail_fast`, `auto_create`, and `timeout_secs`. |
-| `cowsh_list_snapshots` | List all available snapshots with RAM size, vCPU count, disk attachment, and status. |
-| `cowsh_pool_status` | Report active worker pool state, standby worker count, hit counters, and socket health. |
+#### `cowsh_exec`
+
+Execute a shell command inside a fresh, hardware-isolated Copy-on-Write ARM64 Linux microVM. Automatically uses the warm VM pool when running and `net` is `false`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `command` | `string` | Yes | Shell command to execute inside the Linux microVM |
+| `snapshot` | `string` | No | Frozen snapshot name (defaults to the active default snapshot) |
+| `timeout_secs` | `number` | No | Timeout in seconds (`0.1` to `300`, default `30`) |
+| `net` | `boolean` | No | Enable user-space NAT networking (default `false`) |
+| `stdin` | `string` | No | Optional UTF-8 stdin payload passed to the command |
+
+Returns JSON with `exit_code`, `used_pool`, `stdout`, and `stderr`.
+
+#### `cowsh_matrix`
+
+Run a shell command in parallel across multiple frozen snapshots or distros and return the full `MatrixReport`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `targets` | `string[]` | Yes | Snapshot or distro names to run against |
+| `command` | `string` | Yes | Shell command to execute inside each target microVM |
+| `jobs` | `integer` | No | Maximum concurrent microVMs (default auto) |
+| `fail_fast` | `boolean` | No | Cancel remaining targets on first failure (default `false`) |
+| `net` | `boolean` | No | Enable user-space NAT networking (default `false`) |
+| `timeout_secs` | `number` | No | Per-target timeout in seconds (`0.1` to `300`, default `30`) |
+| `workdir` | `string` | No | Absolute guest working directory |
+| `env` | `string[]` | No | `KEY=VALUE` environment variables exported in each guest |
+
+#### `cowsh_list_snapshots`
+
+Takes no parameters. Returns an array of snapshots with `name`, `ram_mib`, `disk_mib`, `vcpu_count`, `vmm_version`, and `created_at_unix`.
+
+#### `cowsh_pool_status`
+
+Accepts an optional `snapshot` string (defaults to the active default snapshot). Returns live `PoolStatus` telemetry (`ready`, `warming`, `busy`, `hits`, memory footprint) or `{"running": false, "snapshot": "..."}` when no pool is active.

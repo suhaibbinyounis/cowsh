@@ -1,19 +1,21 @@
 ---
-title: Architecture & SDK
-subtitle: Apple Silicon Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, and the embeddable cowsh-sdk Rust crate.
-keywords: [architecture, Hypervisor.framework, ARM64, IPA, GICv3, COWSHST7, VirtIO, vsock, blk, net, fs, cowsh-sdk, Rust]
+title: Architecture & Internals
+subtitle: Apple Silicon Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, CWPL v4 framing, and the 5-crate Rust workspace.
+keywords: [architecture, Hypervisor.framework, ARM64, IPA, GICv3, COWSHST7, CWPL v4, VirtIO-MMIO, vsock, blk, net, fs, Rust workspace]
 related:
+  - sdk | Rust SDK
   - worker-pool | Worker Pool & Benchmarks
   - storage-and-networking | Disks, Diffs & Networking
 ---
 
 ## Hypervisor.framework VMM
 
-`cowsh` is a native ARM64 virtual machine monitor written in Rust directly on top of Apple's [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor). It boots a standard uncompressed ARM64 Linux `6.12.11` `Image` with a flat Flattened Device Tree (FDT) generated at runtime by `cowsh-fdt`.
+`cowsh` is a native ARM64 virtual machine monitor written in Rust directly on top of Apple's [Hypervisor.framework](https://developer.apple.com/documentation/hypervisor). It boots a standard uncompressed ARM64 Linux `6.12.11` `Image` with a deterministic Flattened Device Tree (FDT) generated at runtime by `cowsh-fdt`.
 
 - **SMP support:** `1` to `8` vCPUs with GICv3 interrupt controller (`GICD` + per-vCPU `GICR`).
 - **Timekeeping:** Guest virtual timers (`CNTV_CTL_EL0` / `CNTV_CVAL_EL0`) are rebased cleanly across snapshot freeze and thaw so monotonic clocks never jump backwards or stall.
-- **Entropy:** Guest CSPRNG is reseeded on every thaw so cloned VMs never share random number streams or TLS nonces.
+- **Entropy:** Guest CSPRNG is reseeded on every thaw so cloned VMs never share random number streams, UUIDs, or TLS nonces.
+- **Process boundary:** Apple's `Hypervisor.framework` permits one VM per OS process. Concurrent workloads (`cowsh pool` and `cowsh matrix`) achieve parallelism cleanly across isolated OS processes.
 
 ## Guest IPA Memory Map
 
@@ -25,10 +27,11 @@ Snapshots live under `~/.cowsh/snapshots/<name>/` and are published atomically v
 
 | File | Role |
 | --- | --- |
-| `base.mem` | Sparse guest RAM file mapped with `MAP_PRIVATE` on thaw (zero-copy until written) |
-| `state.bin` | Binary `COWSHST7` state blob: all vCPU general/system/SIMD registers, GICv3 distributor/redistributor state, PL011 state, and VirtIO-MMIO v2 device rings |
+| `base.mem` | Sparse guest RAM file mapped with `MAP_PRIVATE` on thaw (zero-copy host page sharing until written) |
+| `state.bin` | Binary `COWSHST7` state blob: all vCPU general, system, and SIMD registers, GICv3 distributor/redistributor state, PL011 UART state, and VirtIO-MMIO v2 device rings |
 | `disk.ext4` | Optional sparse `ext4` rootfs or data disk cloned per session via APFS `fclonefileat(2)` |
-| `manifest.json` | Snapshot metadata: RAM size, vCPU count, kernel/initramfs digests, env vars, workdir, and disk mode |
+| `manifest.json` | Snapshot metadata: RAM size, vCPU count, kernel/initramfs digests, VMM version, env vars, workdir, and disk mode |
+| `cowfile.sha256` | Optional deterministic build hash written by `cowsh build` for instant no-op cache hits |
 
 ## VirtIO-MMIO v2 Devices
 
@@ -41,32 +44,33 @@ All guest I/O runs over VirtIO-MMIO v2 slots (`0x0A00_0000` to `0x0A00_3000`, SP
 
 Dual PL011 UARTs (`0x0900_0000` / `0x0901_0000`) handle early kernel boot logs and provide a control fallback path.
 
-## Rust SDK and Workspace
+## Worker Pool Wire Protocol (`CWPL v4`)
 
-`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io:
+When the optional worker pool is running, a lightweight coordinator listens on a Unix domain socket under `~/.cowsh/pools/<snapshot>.sock`. Standby workers pre-thaw the snapshot into private `MAP_PRIVATE` RAM, pause before running user code, and wait for a single `CWPL v4` request frame carrying the command payload, environment variables, timeout, and caller file descriptors passed via `SCM_RIGHTS`. Each worker executes once and exits so memory and disk state are never shared across invocations.
+
+## Workspace Crates
+
+`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.5.0`):
 
 | Crate | Purpose |
 | --- | --- |
 | `cowsh` | CLI binary (`cowsh`), interactive shell, `Cowfile` builder, `matrix` runner, and `mcp` server |
-| `cowsh-sdk` | High-level embeddable Rust SDK (`Sandbox`, `PoolClient`, `Cowfile`, `MatrixRunner`) |
+| `cowsh-sdk` | Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `oci`, and `ext4` helpers) |
 | `cowsh-vmm` | ARM64 microVM engine, snapshot freeze/thaw (`COWSHST7`), VirtIO devices, user-space NAT, pure-Rust `ext4` |
 | `cowsh-hv` | Safe Rust bindings to Apple Silicon `Hypervisor.framework` |
 | `cowsh-fdt` | Deterministic ARM64 Flattened Device Tree (FDT) builder |
 
 ### Embed `cowsh-sdk` in Rust
 
-```toml
-[dependencies]
-cowsh-sdk = "0.5"
-```
+For full API examples covering `Cowsh::exec`, `2.3 ms` `PoolClient` dispatch, `FreezeConfig` warm branching, `Cowfile` hashing, `MatrixConfig`, and pure-Rust `ext4` diffs, see the [Rust SDK Guide](./sdk.md).
 
 ```rust
-use cowsh_sdk::{ExecRequest, PoolClient};
+use cowsh_sdk::{Cowsh, ExecOptions};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = PoolClient::connect_default()?;
-    let out = client.exec(&ExecRequest::new("uname -a"))?;
-    println!("exit={} stdout={}", out.exit_code, out.stdout);
+fn main() -> std::io::Result<()> {
+    let sdk = Cowsh::open()?;
+    let out = sdk.exec("default", "uname -a", &ExecOptions::new())?;
+    println!("exit={} stdout={}", out.exit_code, String::from_utf8_lossy(&out.stdout));
     Ok(())
 }
 ```

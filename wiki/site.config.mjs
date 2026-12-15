@@ -44,7 +44,7 @@ export const CATEGORIES = [
         title: "cowsh",
         navLabel: "Overview",
         summary:
-          "Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon with APFS-cloned disks, Cowfile builds, parallel matrix runs, and native MCP.",
+          "Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon with APFS-cloned disks, Cowfile builds, parallel matrix runs, Rust SDK, and native MCP.",
       },
       {
         slug: "install",
@@ -64,21 +64,21 @@ export const CATEGORIES = [
         title: "Distros & Cowfile",
         navLabel: "Distros & Cowfile",
         summary:
-          "Pull real Linux distros or OCI images, build cached snapshots from Cowfile or Dockerfile, bind host directories, and persist changes.",
+          "Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image, build SHA-256 cached snapshots from Cowfile or Dockerfile, mount host folders, and persist changes.",
       },
       {
         slug: "matrix-and-mcp",
         title: "Matrix Testing & MCP",
         navLabel: "Matrix & MCP",
         summary:
-          "Run one command across multiple Linux distros in parallel with cowsh matrix, or connect AI coding agents via the built-in MCP server.",
+          "Run one command across multiple Linux distros in parallel with cowsh matrix, or connect AI coding agents via the built-in JSON-RPC 2.0 MCP server.",
       },
       {
         slug: "storage-and-networking",
         title: "Disks, Diffs & Networking",
         navLabel: "Disks, Diffs & Networking",
         summary:
-          "APFS Copy-on-Write ext4 disks, filesystem diffs and commits, warm runtime branching, user-space NAT, and host port forwarding.",
+          "APFS Copy-on-Write ext4 disks, pure-Rust filesystem diffs and cache-coherent commits, warm runtime branching, user-space NAT, and host port forwarding.",
       },
     ],
   },
@@ -92,6 +92,13 @@ export const CATEGORIES = [
         navLabel: "CLI & Environment",
         summary:
           "Complete command syntax, flags, resource bounds, exit codes, and COWSH_* environment variables.",
+      },
+      {
+        slug: "sdk",
+        title: "Rust SDK (cowsh-sdk)",
+        navLabel: "Rust SDK",
+        summary:
+          "Embed millisecond Linux microVMs in Rust with Cowsh, 2.3 ms PoolClient dispatch, FreezeConfig warm branching, Cowfile hashing, MatrixConfig, OCI import, and ext4 diffs.",
       },
       {
         slug: "worker-pool",
@@ -108,10 +115,10 @@ export const CATEGORIES = [
     pages: [
       {
         slug: "architecture",
-        title: "Architecture & SDK",
-        navLabel: "Architecture & SDK",
+        title: "Architecture & Internals",
+        navLabel: "Architecture & Internals",
         summary:
-          "Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, and the embeddable cowsh-sdk Rust crate.",
+          "Apple Silicon Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, and the 5-crate Rust workspace.",
       },
     ],
   },
@@ -128,5 +135,5 @@ export const LEGACY_REDIRECTS = [
   { from: "virtio-and-protocols", to: "architecture/#virtio-mmio-v2-devices" },
   { from: "storage-and-rootfs", to: "storage-and-networking/" },
   { from: "benchmarks-and-ci", to: "worker-pool/#benchmarks" },
-  { from: "contributing", to: "architecture/#rust-sdk-and-workspace" },
+  { from: "contributing", to: "architecture/#workspace-crates" },
 ];

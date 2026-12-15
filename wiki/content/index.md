@@ -1,7 +1,7 @@
 ---
 title: cowsh
-subtitle: Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon with APFS-cloned disks, Cowfile builds, parallel matrix runs, and native MCP.
-keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Copy-on-Write, Cowfile, matrix, MCP]
+subtitle: Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon with APFS-cloned disks, Cowfile builds, parallel matrix runs, Rust SDK, and native MCP.
+keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Copy-on-Write, Cowfile, matrix, MCP, cowsh-sdk, Rust]
 ---
 
 {{stats-hero}}
@@ -11,8 +11,9 @@ keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Co
 `cowsh` boots real ARM64 Linux (`6.12.11`) microVMs directly on Apple Silicon via `Hypervisor.framework`, freezes them into sparse memory snapshots, and restores isolated shells in milliseconds.
 
 - **Hardware isolation in milliseconds:** Every shell runs inside its own ARM64 Linux VM with `MAP_PRIVATE` Copy-on-Write memory and an APFS-cloned disk. Exit discards all mutations automatically.
-- **Real Linux distros and Cowfiles:** Pull Alpine, Debian, Ubuntu, Fedora, Arch, or any ARM64 OCI image. Build cached snapshots from a `Cowfile` or `Dockerfile` with `cowsh build`.
+- **Real Linux distros and Cowfiles:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image. Build SHA-256 cached snapshots from a `Cowfile` or `Dockerfile` with `cowsh build`.
 - **Parallel cross-distro testing:** Run a single test suite across multiple Linux distros concurrently with `cowsh matrix`, with isolated project copies and machine-readable JSON output.
+- **Embeddable Rust SDK & MCP:** Embed `cowsh-sdk` directly in Rust (`2.3 ms` pooled execution) or run `cowsh mcp` to give AI coding agents hardware-isolated Linux sandboxes.
 - **Zero-daemon default, optional warm pool:** Works standalone with zero background services (`12.8 ms` thaw), or attach the built-in `CWPL v4` worker pool for `6.7 ms` CLI execution (`2.3 ms` direct).
 
 ## Core Capabilities
@@ -43,3 +44,21 @@ cowsh matrix -t alpine,debian,ubuntu --copy . -- "pytest -q"
 ## Documentation Map
 
 {{category-portal}}
+
+## Frequently Asked Questions
+
+### How is cowsh different from Docker Desktop on macOS?
+
+Docker Desktop runs a single long-lived Linux VM and shares its kernel across containers using namespaces. `cowsh` runs a dedicated, hardware-isolated ARM64 Linux microVM per invocation directly on Apple's `Hypervisor.framework` with zero background daemon required, restoring from sparse Copy-on-Write memory snapshots in `12.8 ms` (`6.7 ms` pooled, `2.3 ms` via `cowsh-sdk`).
+
+### Does cowsh require root privileges or a background daemon?
+
+No. `cowsh` runs completely unprivileged on macOS 15+ Apple Silicon using the standard `com.apple.security.hypervisor` ad-hoc entitlement, APFS `fclonefileat(2)` clones, pure-Rust `ext4` images, and a user-space NAT stack. The `CWPL v4` worker pool is strictly opt-in.
+
+### Can cowsh build existing Dockerfiles?
+
+Yes. `cowsh build` supports both `Cowfile` and standard `Dockerfile` syntax (`FROM`, `ARG`, `RUN`, `COPY`, `WORKDIR`, `ENV`, `CMD`, `ENTRYPOINT`, `LABEL`, plus accepted Dockerfile no-ops like `EXPOSE` and `USER`) and compiles them into SHA-256 cached microVM snapshots.
+
+### Can I embed cowsh inside a Rust application or AI agent?
+
+Yes. Add `cowsh-sdk = "0.5"` in Rust for programmatic snapshot execution, `2.3 ms` `PoolClient` dispatch, warm branching, `Cowfile` hashing, parallel `MatrixConfig` runs, and pure-Rust `ext4` diffs (see [Rust SDK](./sdk.md)). For AI agents like Claude Desktop or Cursor, run `cowsh mcp` for a ready-to-use JSON-RPC 2.0 MCP server (see [Matrix & MCP](./matrix-and-mcp.md)).

@@ -111,7 +111,7 @@ function highlightLine(line, lang) {
   const rustKw =
     /^(pub|fn|let|mut|const|struct|enum|impl|use|mod|crate|if|else|match|for|while|loop|return|unsafe|extern|as|in|where|self|Self|true|false|Some|None|Ok|Err)\b/;
   const shKw = /^(export|if|then|else|fi|for|do|done|while|case|esac|in|function|trap)\b/;
-  const cowfileKw = /^(FROM|RUN|COPY|ENV|WORKDIR|PORT|NET|RAM|CPUS|PERSIST|MATRIX|CMD|ENTRYPOINT|EXPOSE)\b/;
+  const cowfileKw = /^(FROM|NAME|ARG|MEMORY|CPUS|DISK|NET|RUN|COPY|ENV|WORKDIR|MATRIX|CMD|ENTRYPOINT|LABEL|EXPOSE|USER|VOLUME|STOPSIGNAL|SHELL|HEALTHCHECK)\b/;
 
   let out = "";
   let i = 0;
@@ -502,7 +502,7 @@ function renderRelatedLinks(meta, rootPrefix) {
   </section>`;
 }
 
-function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImageUrl, lastmod }) {
+function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImageUrl, lastmod, keywordsStr }) {
   const authorObj = {
     "@id": SITE.authorId,
     "@type": "Person",
@@ -517,8 +517,10 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
         "@type": "WebSite",
         "@id": `${origin}/#website`,
         name: SITE.name,
+        alternateName: "cowsh",
         url: `${origin}/`,
         description: subtitle,
+        inLanguage: "en",
         publisher: authorObj,
       },
       {
@@ -526,27 +528,98 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
         "@id": `${origin}/#software`,
         name: "cowsh",
         applicationCategory: "DeveloperApplication",
+        applicationSubCategory: "Virtualization / MicroVM",
         operatingSystem: "macOS 15.0+ (Apple Silicon)",
+        softwareRequirements: "Apple Silicon Mac (arm64), macOS 15.0+, APFS",
         softwareVersion: SITE.version,
         description: subtitle,
         url: `${origin}/`,
+        downloadUrl: SITE.repoUrl,
+        installUrl: `${origin}/install/`,
         codeRepository: SITE.repoUrl,
+        programmingLanguage: "Rust",
+        offers: {
+          "@type": "Offer",
+          price: "0",
+          priceCurrency: "USD",
+        },
+        featureList: [
+          "Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon Hypervisor.framework",
+          "APFS fclonefileat(2) CoW ext4 disks with pure-Rust filesystem diffs and atomic commits",
+          "Cowfile and Dockerfile builds with deterministic SHA-256 content-hash caching",
+          "Parallel cross-distro testing via cowsh matrix",
+          "Built-in JSON-RPC 2.0 MCP server for AI coding agents",
+          "Embeddable cowsh-sdk Rust crate with 2.3 ms CWPL v4 PoolClient dispatch",
+        ],
         license: "https://www.apache.org/licenses/LICENSE-2.0",
         image: ogImageUrl,
         author: authorObj,
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "@id": `${origin}/#source`,
+        name: "cowsh",
+        codeRepository: SITE.repoUrl,
+        programmingLanguage: "Rust",
+        runtimePlatform: "Apple Silicon macOS (Hypervisor.framework)",
+        version: SITE.version,
+        author: authorObj,
+      },
+      {
+        "@type": "FAQPage",
+        "@id": `${origin}/#faq`,
+        mainEntity: [
+          {
+            "@type": "Question",
+            name: "How is cowsh different from Docker Desktop on macOS?",
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: "Docker Desktop runs a single long-lived Linux VM and shares its kernel across containers using namespaces. cowsh runs a dedicated, hardware-isolated ARM64 Linux microVM per invocation directly on Apple's Hypervisor.framework with zero background daemon required, restoring from sparse Copy-on-Write memory snapshots in 12.8 ms (6.7 ms pooled, 2.3 ms via cowsh-sdk).",
+            },
+          },
+          {
+            "@type": "Question",
+            name: "Does cowsh require root privileges or a background daemon?",
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: "No. cowsh runs completely unprivileged on macOS 15+ Apple Silicon using the standard com.apple.security.hypervisor ad-hoc entitlement, APFS fclonefileat(2) clones, pure-Rust ext4 images, and a user-space NAT stack. The CWPL v4 worker pool is strictly opt-in.",
+            },
+          },
+          {
+            "@type": "Question",
+            name: "Can cowsh build existing Dockerfiles?",
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: "Yes. cowsh build supports both Cowfile and standard Dockerfile syntax (FROM, ARG, RUN, COPY, WORKDIR, ENV, CMD, ENTRYPOINT, LABEL, plus accepted Dockerfile no-ops like EXPOSE and USER) and compiles them into SHA-256 cached microVM snapshots.",
+            },
+          },
+          {
+            "@type": "Question",
+            name: "Can I embed cowsh inside a Rust application or AI agent?",
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: "Yes. Add cowsh-sdk = 0.5 in Rust for programmatic snapshot execution, 2.3 ms PoolClient dispatch, warm branching, Cowfile hashing, parallel MatrixConfig runs, and pure-Rust ext4 diffs. For AI agents like Claude Desktop or Cursor, run cowsh mcp for a ready-to-use JSON-RPC 2.0 MCP server.",
+            },
+          },
+        ],
       }
     );
   } else {
     graph.push(
       {
         "@type": "TechArticle",
+        "@id": `${canonicalUrl}#article`,
         headline: title,
         description: subtitle,
         url: canonicalUrl,
+        mainEntityOfPage: canonicalUrl,
+        articleSection: pageMeta.categoryLabel,
+        keywords: keywordsStr || undefined,
         dateModified: lastmod,
         author: authorObj,
         publisher: authorObj,
         isPartOf: { "@id": `${origin}/#website` },
+        about: { "@id": `${origin}/#software` },
         image: ogImageUrl,
         inLanguage: "en",
       },
@@ -558,6 +631,30 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
         ],
       }
     );
+    if (pageMeta.slug === "install") {
+      graph.push({
+        "@type": "HowTo",
+        name: "Install cowsh on Apple Silicon macOS",
+        description: subtitle,
+        step: [
+          {
+            "@type": "HowToStep",
+            name: "Install the cowsh binary",
+            text: "Run cargo install cowsh (or brew install suhaibbinyounis/tap/cowsh).",
+          },
+          {
+            "@type": "HowToStep",
+            name: "Verify hypervisor support and entitlements",
+            text: "Run cowsh doctor to confirm Apple Silicon Hypervisor.framework support and base Linux 6.12.11 kernel setup.",
+          },
+          {
+            "@type": "HowToStep",
+            name: "Run your first isolated Linux microVM",
+            text: "Execute cowsh -c \"uname -a\" to boot and run a command inside an ephemeral ARM64 Linux microVM.",
+          },
+        ],
+      });
+    }
   }
   const safeJson = JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replaceAll(
     "<",
@@ -596,6 +693,7 @@ function renderPageHtml({
     origin,
     ogImageUrl,
     lastmod,
+    keywordsStr,
   });
   const tocHtml = renderTocList(headings);
   const relatedHtml = isHome ? "" : renderRelatedLinks(meta, rootPrefix);
@@ -641,6 +739,7 @@ function renderPageHtml({
     { slug: "install", label: "Install" },
     { slug: "distros-and-cowfile", label: "Guides" },
     { slug: "cli", label: "CLI" },
+    { slug: "sdk", label: "SDK" },
     { slug: "architecture", label: "Architecture" },
   ]
     .map((item) => {
@@ -663,11 +762,13 @@ function renderPageHtml({
   <meta name="description" content="${escapeHtml(subtitle)}">
   ${keywordsStr ? `<meta name="keywords" content="${escapeHtml(keywordsStr)}">` : ""}
   <meta name="author" content="${escapeHtml(SITE.author)}">
+  <meta name="application-name" content="${escapeHtml(SITE.shortName)}">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
   <meta name="theme-color" content="#090d14" media="(prefers-color-scheme: dark)">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
   <link rel="sitemap" type="application/xml" title="Sitemap" href="${escapeHtml(origin)}/sitemap.xml">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="${escapeHtml(origin)}/llms.txt">
   <link rel="icon" type="image/svg+xml" href="${rootPrefix}assets/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="${rootPrefix}assets/apple-touch-icon.png">
   <link rel="manifest" href="${rootPrefix}assets/site.webmanifest">
@@ -678,9 +779,12 @@ function renderPageHtml({
   <meta property="og:description" content="${escapeHtml(subtitle)}">
   <meta property="og:url" content="${escapeHtml(canonicalUrl)}">
   <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
+  <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="cowsh: Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon">
+  ${!isHome ? `<meta property="article:modified_time" content="${escapeHtml(lastmod)}">
+  <meta property="article:section" content="${escapeHtml(pageMeta.categoryLabel)}">` : ""}
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${escapeHtml(fullTitle)}">
   <meta name="twitter:description" content="${escapeHtml(subtitle)}">
@@ -1041,6 +1145,8 @@ function verifyDist(emittedHtmlFiles) {
     "CNAME",
     "robots.txt",
     "sitemap.xml",
+    "llms.txt",
+    "llms-full.txt",
     "version.json",
     "sw.js",
     "assets/og-image.png",
@@ -1071,7 +1177,7 @@ function verifyDist(emittedHtmlFiles) {
   }
 }
 
-function writeSeoFiles(sitemapEntries) {
+function writeSeoFiles(sitemapEntries, compiledPages) {
   const origin = SITE.defaultOrigin.replace(/\/$/, "");
   const urlNodes = sitemapEntries
     .map(
@@ -1094,8 +1200,45 @@ ${urlNodes}
 Allow: /
 
 Sitemap: ${origin}/sitemap.xml
+# LLM index: ${origin}/llms.txt
+# Full LLM docs: ${origin}/llms-full.txt
 `;
   fs.writeFileSync(path.join(DIST_DIR, "robots.txt"), robotsTxt);
+
+  const llmsSections = CATEGORIES.map((cat) => {
+    const lines = cat.pages.map((p) => {
+      const url = `${origin}/${p.slug === "index" ? "" : `${p.slug}/`}`;
+      return `- [${p.title}](${url}): ${p.summary}`;
+    });
+    return `## ${cat.label}\n\n${lines.join("\n")}`;
+  }).join("\n\n");
+
+  const llmsTxt = `# ${SITE.shortName} (v${SITE.version})
+
+> ${SITE.tagline}. Built on Apple Silicon Hypervisor.framework with Linux ${SITE.kernelVersion}, ${SITE.snapshotFormat} snapshots, APFS CoW ext4 disks, ${SITE.poolProtocol} worker pool, Cowfile builds, parallel matrix testing, cowsh-sdk Rust crate, and native MCP.
+
+- Documentation: ${origin}/
+- Full Markdown Docs: ${origin}/llms-full.txt
+- Source Repository: ${SITE.repoUrl}
+- License: ${SITE.license}
+
+${llmsSections}
+`;
+  fs.writeFileSync(path.join(DIST_DIR, "llms.txt"), llmsTxt);
+
+  const llmsFullBody = compiledPages
+    .map(({ pageMeta, compiled }) => {
+      const mdPath = path.join(CONTENT_DIR, `${pageMeta.slug}.md`);
+      const raw = fs.readFileSync(mdPath, "utf8");
+      const { body } = parseFrontmatter(raw);
+      const cleanBody = body
+        .replace(/\{\{[a-z0-9:-]+\}\}\s*/g, "")
+        .trim();
+      const url = `${origin}/${pageMeta.slug === "index" ? "" : `${pageMeta.slug}/`}`;
+      return `# ${compiled.title}\n\nURL: ${url}\nSummary: ${compiled.subtitle}\n\n${cleanBody}`;
+    })
+    .join("\n\n================================================================================\n\n");
+  fs.writeFileSync(path.join(DIST_DIR, "llms-full.txt"), `${llmsFullBody}\n`);
 }
 
 function build() {
@@ -1193,7 +1336,7 @@ function build() {
     redirectFiles.push(rFile);
   }
 
-  writeSeoFiles(sitemapEntries);
+  writeSeoFiles(sitemapEntries, compiledPages);
 
   const notFoundPath = path.join(DIST_DIR, "404.html");
   fs.writeFileSync(notFoundPath, renderNotFoundHtml(styleAsset));
@@ -1201,7 +1344,7 @@ function build() {
 
   verifyDist(emittedHtmlFiles);
   console.log(
-    `Built ${ALL_PAGES.length} docs pages + ${redirectFiles.length} redirects (build=${buildId}, v${SITE.version}, ${searchIndex.length} search entries) into ${DIST_DIR}`
+    `Built ${ALL_PAGES.length} docs pages + ${redirectFiles.length} redirects + llms.txt/llms-full.txt (build=${buildId}, v${SITE.version}, ${searchIndex.length} search entries) into ${DIST_DIR}`
   );
 }
 

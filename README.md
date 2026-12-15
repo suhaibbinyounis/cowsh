@@ -49,10 +49,10 @@ cowsh matrix -t alpine,debian,ubuntu --copy . -- "pytest -q"
 ## What It Does
 
 - **Millisecond snapshot thaw:** Freeze once, restore isolated VMs in `12.8 ms` daemonless or `6.7 ms` via the optional `CWPL v4` worker pool (`2.3 ms` via `cowsh-sdk` `PoolClient`).
-- **Real Linux distros & OCI images:** Pull Alpine, Debian, Ubuntu, Fedora, Arch, or any ARM64 OCI image with `cowsh distro create`.
-- **Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a layer-cached microVM snapshot with `cowsh build -t myapp .`.
+- **Real Linux distros & OCI images:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with `cowsh distro create` (with SHA-256 layer verification and pure-Rust `ext4` packing).
+- **Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a SHA-256 cached microVM snapshot with `cowsh build -t myapp .`.
 - **Parallel cross-distro matrix:** Run one test suite across multiple distros concurrently with `cowsh matrix`, isolated project copies, `--fail-fast`, and `--json`.
-- **APFS CoW disks & diffs:** Instant `fclonefileat(2)` disk clones, host mounts (`-v`), `--persist`, and exact filesystem inspection with `cowsh diff` and `cowsh snapshot commit`.
+- **APFS CoW disks & diffs:** Instant `fclonefileat(2)` disk clones, host mounts (`-v`), `--persist`, and exact pure-Rust filesystem inspection with `cowsh diff` and `cowsh snapshot commit`.
 - **User-space NAT & port forwarding:** Air-gapped by default; opt into outbound networking with `--net` and expose guest ports to macOS localhost with `-p 8080:8000`.
 - **Native MCP server & Rust SDK:** Run `cowsh mcp` to give AI coding agents isolated Linux execution (`cowsh_exec`, `cowsh_matrix`, `cowsh_list_snapshots`, `cowsh_pool_status`), or embed `cowsh-sdk` directly in Rust.
 
@@ -75,9 +75,10 @@ Initial snapshot freeze (`cowsh freeze`) completes in **216 ms** with a `29 MiB`
 
 ```dockerfile
 FROM alpine
-NET on
-RAM 512
+MEMORY 512M
 CPUS 2
+DISK 2G
+NET on
 
 RUN apk add --no-cache python3 git
 WORKDIR /app
@@ -90,12 +91,32 @@ cowsh build -t myapp .
 cowsh -s myapp
 ```
 
+## Embed in Rust (`cowsh-sdk`)
+
+```toml
+[dependencies]
+cowsh-sdk = "0.5"
+```
+
+```rust
+use cowsh_sdk::{Cowsh, ExecOptions};
+
+fn main() -> std::io::Result<()> {
+    let sdk = Cowsh::open()?;
+    let out = sdk.exec("alpine", "uname -sr", &ExecOptions::new())?;
+    println!("exit={} pooled={} out={}", out.exit_code, out.used_pool, String::from_utf8_lossy(&out.stdout));
+    Ok(())
+}
+```
+
+See the [Rust SDK guide](wiki/content/sdk.md) and full docs at [cowsh.suhaib.in](https://cowsh.suhaib.in) for `2.3 ms` `PoolClient` dispatch, `FreezeConfig` warm branching, `Cowfile` hashing, `MatrixConfig`, and pure-Rust `ext4` diffs.
+
 ## Workspace & Crates
 
 All five crates are published on crates.io (`0.5.0`):
 
 - `cowsh`: CLI binary, `Cowfile` builder, `matrix` runner, and `mcp` server
-- `cowsh-sdk`: Embeddable Rust SDK (`Sandbox`, `PoolClient`, `Cowfile`, `MatrixRunner`)
+- `cowsh-sdk`: Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `oci`, `ext4` helpers)
 - `cowsh-vmm`: ARM64 VMM, `COWSHST7` snapshots, VirtIO-MMIO v2 devices, user-space NAT, pure-Rust `ext4`
 - `cowsh-hv`: Safe Rust bindings for Apple Silicon `Hypervisor.framework`
 - `cowsh-fdt`: Deterministic ARM64 Flattened Device Tree builder
