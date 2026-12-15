@@ -16,7 +16,7 @@ Add `cowsh-sdk` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-cowsh-sdk = "0.5"
+cowsh-sdk = "0.8"
 ```
 
 > [!IMPORTANT]

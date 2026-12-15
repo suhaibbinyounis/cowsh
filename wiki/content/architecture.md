@@ -50,12 +50,12 @@ When the optional worker pool is running, a lightweight coordinator listens on a
 
 ## Workspace Crates
 
-`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.7.0`):
+`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.8.0`):
 
 | Crate | Purpose |
 | --- | --- |
-| `cowsh` | CLI binary (`cowsh`), interactive shell, `Cowfile` builder, `matrix` runner, and `mcp` server |
-| `cowsh-sdk` | Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `oci`, and `ext4` helpers) |
+| `cowsh` | CLI binary (`cowsh`), interactive shell, `Cowfile` builder, `matrix`, `shim`, `ide`, `app`, and `mcp` server |
+| `cowsh-sdk` | Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `shim`, `ide`, `app`/`GuiBridge`, `oci`, and `ext4` helpers) |
 | `cowsh-vmm` | ARM64 microVM engine, snapshot freeze/thaw (`COWSHST7`), VirtIO devices, user-space NAT, pure-Rust `ext4` |
 | `cowsh-hv` | Safe Rust bindings to Apple Silicon `Hypervisor.framework` |
 | `cowsh-fdt` | Deterministic ARM64 Flattened Device Tree (FDT) builder |

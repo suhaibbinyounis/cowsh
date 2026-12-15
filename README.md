@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://cowsh.suhaib.in">Documentation</a> ·
   <a href="wiki/content/sdk.md">Rust SDK</a> ·
-  <a href="docs/release-0.5.0.md">Release v0.5.0</a> ·
+  <a href="docs/release-0.8.0.md">Release v0.8.0</a> ·
   <a href="LICENSE">License</a>
 </p>
 
@@ -53,19 +53,38 @@ cowsh -c "uname -a"
 cowsh distro create alpine
 cowsh -s alpine -c "cat /etc/os-release"
 
+# Live-mount your current macOS folder into a thawed Linux snapshot over virtio-fs
+cowsh --mount .:/work -c "ls -la /work"
+
+# Expose any Linux tool directly on your macOS PATH
+cowsh shim add gcc -d debian
+eval "$(cowsh shim path)"
+
+# Connect VS Code, Cursor, or Zed to a live-mounted Linux snapshot
+cowsh ide ssh-config --install
+cowsh ide up . -d debian --open cursor
+
+# Run Linux X11 GUI apps on macOS (via XQuartz) or generate Spotlight .app launchers
+cowsh -d debian --gui -c "xclock"
+cowsh app sync debian
+
 # Run a command across multiple distros in parallel
-cowsh matrix -t alpine,debian,ubuntu --copy . -- "pytest -q"
+cowsh matrix -d alpine,debian,ubuntu --copy .:/work -w /work -- "pytest -q"
 ```
 
 ## What It Does
 
 - **Millisecond snapshot thaw:** Freeze once, restore isolated VMs in `12.8 ms` daemonless or `6.7 ms` via the optional `CWPL v4` worker pool (`2.3 ms` via `cowsh-sdk` `PoolClient`).
-- **Real Linux distros & OCI images:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with `cowsh distro create` (with SHA-256 layer verification and pure-Rust `ext4` packing).
-- **Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a SHA-256 cached microVM snapshot with `cowsh build -t myapp .`.
+- **Live host directory mounts (`virtio-fs`):** Attach macOS project folders zero-copy into thawed or cold-booted guests with `--mount HOST:GUEST[:ro]`, with strict host root confinement and `:ro` enforcement.
+- **Transparent macOS `PATH` shims (`cowsh shim`):** Run Linux tools like `gcc`, `pytest`, or `strace` directly from your macOS shell with automatic `$PWD` `virtio-fs` mounting and host-to-guest path rewriting.
+- **IDE Remote-SSH bridges (`cowsh ide`):** Launch a `virtio-fs`-mounted Linux snapshot with auto-generated Ed25519 keys, localhost SSH forwarding, and one-command VS Code, Cursor, or Zed attachment.
+- **Linux X11 GUI forwarding & native `.app` launchers (`--gui`, `cowsh app`):** Bridge Linux X11 apps to macOS XQuartz over an in-process pure-Rust proxy (`DISPLAY=10.0.2.2:<D>`) and generate Spotlight-indexable macOS `.app` bundles under `~/Applications/cowsh Apps/`.
+- **Real Linux distros & OCI images:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with `cowsh distro create` (with verified persistent OCI layer caching and pure-Rust `ext4` packing).
+- **Multi-stage Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a SHA-256 cached microVM snapshot with `cowsh build -t myapp .`.
 - **Parallel cross-distro matrix:** Run one test suite across multiple distros concurrently with `cowsh matrix`, isolated project copies, `--fail-fast`, and `--json`.
-- **APFS CoW disks & diffs:** Instant `fclonefileat(2)` disk clones, host mounts (`-v`), `--persist`, and exact pure-Rust filesystem inspection with `cowsh diff` and `cowsh snapshot commit`.
-- **User-space NAT & port forwarding:** Air-gapped by default; opt into outbound networking with `--net` and expose guest ports to macOS localhost with `-p 8080:8000`.
-- **Native MCP server & Rust SDK:** Run `cowsh mcp` to give AI coding agents isolated Linux execution (`cowsh_exec`, `cowsh_matrix`, `cowsh_list_snapshots`, `cowsh_pool_status`), or embed `cowsh-sdk` directly in Rust.
+- **APFS CoW disks & diffs:** Instant `fclonefileat(2)` disk clones, synced volumes (`-v`), `--persist`, and exact pure-Rust filesystem inspection with `cowsh diff` and `cowsh snapshot commit`.
+- **User-space NAT, egress allowlists & port forwarding:** Air-gapped by default; opt into outbound networking with `--net`, restrict egress domains/IPs/CIDRs with `--net-allow`, and forward ports with `-p 8080:8000`.
+- **Native MCP server & SDKs:** Run `cowsh mcp` for AI coding agents (stateless + stateful sessions), embed `cowsh-sdk` in Rust, or use the zero-dependency Python and TypeScript SDKs in `sdks/`.
 
 ## Benchmarks
 
@@ -106,7 +125,7 @@ cowsh -s myapp
 
 ```toml
 [dependencies]
-cowsh-sdk = "0.5"
+cowsh-sdk = "0.8"
 ```
 
 ```rust
@@ -124,7 +143,7 @@ See the [Rust SDK guide](wiki/content/sdk.md) and full docs at [cowsh.suhaib.in]
 
 ## Workspace & Crates
 
-All five crates are published on crates.io (`0.5.0`):
+All five crates are published on crates.io (`0.8.0`):
 
 - `cowsh`: CLI binary, `Cowfile` builder, `matrix` runner, and `mcp` server
 - `cowsh-sdk`: Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `oci`, `ext4` helpers)
