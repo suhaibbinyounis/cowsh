@@ -1,7 +1,7 @@
 ---
 title: Architecture & VM Lifecycle
 subtitle: Direct Apple Hypervisor.framework VMM design, IPA memory map, boot/freeze/thaw lifecycle, vTimer drift rebase, and CSPRNG reseeding
-applies_to: cowsh v0.4.1
+applies_to: cowsh v0.5.0
 platform: macOS 15.0+ · ARM64 EL1/EL0 Guest (1..=8 vCPUs)
 crates: crates/cowsh-hv, crates/cowsh-fdt, crates/cowsh-vmm, crates/cowsh-sdk
 protocol: Hypervisor.framework · GICv3 · PSCI SMP

@@ -1,7 +1,7 @@
 ---
 title: Install, Update & Uninstall
 subtitle: Installing, updating, and removing cowsh on Apple Silicon, refreshing snapshots and base images, verifying Hypervisor entitlements, and compiling from source
-applies_to: cowsh v0.4.1
+applies_to: cowsh v0.5.0
 platform: macOS 15.0+ (Sequoia) · Apple Silicon (M1–M4+)
 crates: cowsh-sdk, cowsh-cli, guest/cowsh-init
 protocol: com.apple.security.hypervisor · Homebrew Formula · base-0.3.0

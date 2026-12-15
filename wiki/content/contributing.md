@@ -1,7 +1,7 @@
 ---
 title: SDK, Testing & Documentation Sync
 subtitle: Embeddable cowsh-sdk Rust library, workspace crate layout, running E2E tests, custom domain hosting, and keeping this wiki synchronized
-applies_to: cowsh v0.4.1
+applies_to: cowsh v0.5.0
 platform: macOS 15.0+ · Rust Workspace + Node Wiki SSG
 crates: cowsh-hv, cowsh-fdt, cowsh-vmm, cowsh-sdk, cowsh-cli, guest/cowsh-init
 protocol: GitHub Pages · AGENTS.md · cowsh-wiki-maintainer skill

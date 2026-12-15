@@ -8,7 +8,7 @@ Docker Desktop, OrbStack, and Lima keep one persistent shared-kernel VM running 
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
-[![Latest release](https://img.shields.io/badge/latest%20release-v0.4.1-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.4.1)
+[![Latest release](https://img.shields.io/badge/latest%20release-v0.5.0-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.5.0)
 [![Wiki](https://img.shields.io/badge/docs-cowsh.suhaib.in-1793d1?style=flat-square)](https://cowsh.suhaib.in/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
@@ -22,7 +22,7 @@ Created by [Suhaib Bin Younis](https://suhaibbinyounis.com/) · [Personal notes]
 
 ## Release status
 
-**Release `0.4.1`** builds on `0.4.0` with default snapshot selection, complete uninstall and snapshot-removal cleanup, and faster distro/ext4 workflows:
+**Release `0.5.0`** builds on `0.4.0` with default snapshot selection, complete uninstall and snapshot-removal cleanup, and faster distro/ext4 workflows:
 
 - **Default snapshot selection (`cowsh distro use <name>`, `cowsh snapshot default [name|--reset]`)** stored in `$COWSH_HOME/default-snapshot` so `cowsh`, `cowsh -c`, and `cowsh pool` target your preferred distro without repeating `-d`.
 - **First-class Linux distros (`cowsh distro list|create|use|rm`, `-d`/`--distro`, `--persist`)** with curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`), lean non-interactive `apt` defaults, `C.UTF-8` locale normalization, faster 256 KiB chunked `ext4` packing, and clean-exit auto-commit.
@@ -58,7 +58,7 @@ Install without `sudo` or pin a specific release tag using environment variables
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | \
-  COWSH_VERSION=v0.4.1 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
+  COWSH_VERSION=v0.5.0 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Run a command, open a shell, or set up a full Linux distro as your default:
@@ -133,7 +133,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 | **Lima / Colima** | General Linux VMs + containerd/Docker | Flexible VM customization | Persistent disks, virtiofs/9p, SSH, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Per-container / embedded microVMs | Native Apple platform integration | OCI / disk images via host frameworks | `Virtualization.framework` |
 | **`libkrun`** | Embeddable microVM library | Embedding Linux VMs in tools | VirtIO block, filesystem, networking | `Hypervisor.framework` |
-| **`cowsh` (`0.4.1`)** | CoW snapshot thaw + warm branching + distros | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `-v` volumes + OCI/distros + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` |
+| **`cowsh` (`0.5.0`)** | CoW snapshot thaw + warm branching + distros | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `-v` volumes + OCI/distros + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` |
 
 #### VM lifecycle and memory sharing
 
@@ -148,7 +148,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 
 ## Capabilities and limits
 
-`cowsh` (`0.4.1`) includes:
+`cowsh` (`0.5.0`) includes:
 
 - Transactional `COWSHST7` snapshots (`format_version = 7`, `device_layout_version = 4`) supporting `1..=8` ARM64 vCPUs via PSCI SMP (`CPU_ON`, `CPU_OFF`, `AFFINITY_INFO`), SHA-256 integrity checks (`base.mem`, `base.state`, optional `base.ext4`), CRC32 state framing, GICv3 redistributor/ICC validation, `O_NOFOLLOW` symlink rejection, and `cowsh snapshot verify`.
 - Warm runtime freezing & branching (`cowsh freeze --from-running` and `--from-snapshot BASE`), keeping setup files, packages, and resident processes ready in RAM across interactive or `-c` scripted provisioning.

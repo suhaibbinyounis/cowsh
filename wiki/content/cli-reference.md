@@ -1,7 +1,7 @@
 ---
 title: CLI & Environment Reference
 subtitle: Every cowsh subcommand, command-line flag, allowed numeric range, environment variable, and exit status
-applies_to: cowsh v0.4.1
+applies_to: cowsh v0.5.0
 platform: macOS 15.0+ · Apple Silicon
 crates: crates/cowsh-cli/src/{args.rs, main.rs, self_manage.rs} · crates/cowsh-sdk/src/
 protocol: POSIX Exit Codes · SIGINT/SIGTERM/SIGWINCH

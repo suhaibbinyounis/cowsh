@@ -1,7 +1,7 @@
 ---
 title: Snapshots & Binary Formats
 subtitle: $COWSH_HOME layout, transactional atomic publishing, manifest.json compatibility rules, sparse base.mem, and COWSHST7 state encoding
-applies_to: cowsh v0.4.1
+applies_to: cowsh v0.5.0
 platform: APFS / POSIX Filesystem
 crates: crates/cowsh-vmm/src/{snapshot.rs, memory.rs, sha256.rs}
 protocol: COWSHST7 · format_version=7 · device_layout_version=4

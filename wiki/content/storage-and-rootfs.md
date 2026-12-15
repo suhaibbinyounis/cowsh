@@ -1,7 +1,7 @@
 ---
 title: Copy-on-Write Storage, Diffs & Rootfs
 subtitle: Pure-Rust sparse ext4 creation, APFS fclonefileat(2) cloning, --keep-disk diff/commit/discard workflows, and automatic chroot rootfs switching
-applies_to: cowsh v0.4.1
+applies_to: cowsh v0.5.0
 platform: APFS (with non-APFS copy fallback) · Linux ext4/ext2
 crates: crates/cowsh-vmm/src/{ext4.rs, ext4_diff.rs, disk.rs, devices/virtio_blk.rs} · guest/cowsh-init
 protocol: virtio-blk (Slot 1 · 0x0A00_4000 · SPI 17)
