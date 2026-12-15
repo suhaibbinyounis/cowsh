@@ -1,21 +1,27 @@
 {
   "name": "cowsh Documentation",
   "short_name": "cowsh",
-  "description": "Snapshot-restored Copy-on-Write ARM64 Linux microVM documentation for Apple Silicon.",
+  "description": "Millisecond Copy-on-Write ARM64 Linux microVM documentation for Apple Silicon.",
   "start_url": "/",
   "display": "browser",
-  "theme_color": "#1793d1",
-  "background_color": "#0b0f17",
+  "theme_color": "#090d14",
+  "background_color": "#090d14",
   "icons": [
     {
-      "src": "favicon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml"
+      "src": "favicon-32x32.png",
+      "sizes": "32x32",
+      "type": "image/png"
     },
     {
       "src": "apple-touch-icon.png",
       "sizes": "180x180",
       "type": "image/png"
+    },
+    {
+      "src": "logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
     }
   ]
 }

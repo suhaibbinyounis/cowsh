@@ -213,17 +213,12 @@ kbd {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
+  display: block;
+  width: 30px;
+  height: 30px;
   border-radius: 7px;
-  background: linear-gradient(135deg, #38bdf8, #0284c7);
-  color: #04101b;
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  font-weight: 800;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .brand-name {
@@ -434,6 +429,23 @@ kbd {
   padding: 12px 0 32px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 32px;
+}
+
+.hero-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.hero-logo {
+  display: block;
+  width: 58px;
+  height: 58px;
+  border-radius: 14px;
+  object-fit: contain;
+  flex-shrink: 0;
+  box-shadow: 0 8px 24px rgba(56, 189, 248, 0.16);
 }
 
 .hero-eyebrow {

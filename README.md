@@ -1,10 +1,21 @@
-# cowsh
+<p align="center">
+  <img src="assets/logo.png" alt="cowsh official logo" width="112" height="112">
+</p>
 
-**Millisecond Copy-on-Write ARM64 Linux microVMs for Apple Silicon.**
+<h1 align="center">cowsh</h1>
+
+<p align="center">
+  <strong>Millisecond Copy-on-Write ARM64 Linux microVMs for Apple Silicon.</strong>
+</p>
+
+<p align="center">
+  <a href="https://cowsh.suhaib.in">Documentation</a> ·
+  <a href="wiki/content/sdk.md">Rust SDK</a> ·
+  <a href="docs/release-0.5.0.md">Release v0.5.0</a> ·
+  <a href="LICENSE">License</a>
+</p>
 
 `cowsh` boots real ARM64 Linux (`6.12.11`) directly on Apple's `Hypervisor.framework`, freezes live VMs into sparse memory snapshots, and restores isolated shells in milliseconds. Every session gets private `MAP_PRIVATE` memory and an instant APFS-cloned `ext4` disk. No Docker daemon. No root.
-
-[Documentation](https://cowsh.suhaib.in) · [Release v0.5.0](docs/release-0.5.0.md) · [License](LICENSE)
 
 ## Install
 

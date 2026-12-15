@@ -227,9 +227,12 @@ function renderPortalGrid(rootPrefix) {
 
 function renderHomeHero(rootPrefix) {
   return `<section class="home-hero" aria-labelledby="top">
-    <div class="hero-eyebrow">
-      <span class="hero-pill">v${escapeHtml(SITE.version)}</span>
-      <span>Apple Silicon · macOS 15+ · Linux ${escapeHtml(SITE.kernelVersion)}</span>
+    <div class="hero-brand-row">
+      <img class="hero-logo" src="${rootPrefix}assets/logo-128.png" alt="cowsh official logo" width="58" height="58" decoding="async">
+      <div class="hero-eyebrow" style="margin-bottom:0">
+        <span class="hero-pill">v${escapeHtml(SITE.version)}</span>
+        <span>Apple Silicon · macOS 15+ · Linux ${escapeHtml(SITE.kernelVersion)}</span>
+      </div>
     </div>
     <h1 id="top">Millisecond Linux microVMs on Apple Silicon.</h1>
     <p class="hero-lead">Snapshot-restored Copy-on-Write ARM64 Linux shells with APFS-cloned disks, Cowfile builds, parallel distro matrix runs, and a built-in MCP server. No Docker daemon. No root.</p>
@@ -553,6 +556,7 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
         ],
         license: "https://www.apache.org/licenses/LICENSE-2.0",
         image: ogImageUrl,
+        logo: `${origin}/assets/logo.png`,
         author: authorObj,
       },
       {
@@ -769,7 +773,9 @@ function renderPageHtml({
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
   <link rel="sitemap" type="application/xml" title="Sitemap" href="${escapeHtml(origin)}/sitemap.xml">
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="${escapeHtml(origin)}/llms.txt">
-  <link rel="icon" type="image/svg+xml" href="${rootPrefix}assets/favicon.svg">
+  <link rel="icon" href="${rootPrefix}favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="${rootPrefix}assets/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="512x512" href="${rootPrefix}assets/logo.png">
   <link rel="apple-touch-icon" sizes="180x180" href="${rootPrefix}assets/apple-touch-icon.png">
   <link rel="manifest" href="${rootPrefix}assets/site.webmanifest">
   <meta property="og:type" content="${ogType}">
@@ -816,7 +822,7 @@ ${ANALYTICS_HEAD_HTML}
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
         </button>
         <a class="brand" href="${pageUrl("index", rootPrefix)}">
-          <span class="brand-mark" aria-hidden="true">&gt;_</span>
+          <img class="brand-mark" src="${rootPrefix}assets/logo-128.png" alt="" width="30" height="30" decoding="async">
           <span class="brand-name">cowsh</span>
         </a>
         <span class="version-badge">v${escapeHtml(SITE.version)}</span>
@@ -955,7 +961,8 @@ function renderNotFoundHtml(styleAsset) {
   <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow">
   <title>Page Not Found | ${escapeHtml(SITE.name)}</title>
-  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="icon" href="./favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32x32.png">
   <link rel="stylesheet" href="./assets/${escapeHtml(styleAsset)}">
 ${ANALYTICS_HEAD_HTML}
 </head>
