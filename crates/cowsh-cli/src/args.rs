@@ -15,6 +15,7 @@ pub enum Action {
         cold: bool,
         disk: Option<PathBuf>,
         volume: Option<VolumeMount>,
+        mount: Option<VolumeMount>,
         keep_disk: bool,
         persist: bool,
         memory_mb: usize,
@@ -61,6 +62,41 @@ pub enum Action {
     },
     CacheInfo,
     CachePrune,
+    ShimAdd {
+        command: String,
+        alias: Option<String>,
+        snapshot: Option<String>,
+        guest_dir: String,
+        net: bool,
+        read_only: bool,
+    },
+    ShimList,
+    ShimRemove {
+        alias: String,
+    },
+    ShimPath,
+    ShimExec {
+        alias: String,
+        args: Vec<String>,
+    },
+    IdeUp {
+        host_path: PathBuf,
+        name: Option<String>,
+        snapshot: Option<String>,
+        port: Option<u16>,
+        guest_dir: String,
+        read_only: bool,
+        foreground: bool,
+        open: Option<String>,
+    },
+    IdeList,
+    IdeDown {
+        name: Option<String>,
+        all: bool,
+    },
+    IdeSshConfig {
+        install: bool,
+    },
     DiskCreate {
         path: PathBuf,
         size_mb: u64,
@@ -189,6 +225,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             cold: false,
             disk: None,
             volume: None,
+            mount: None,
             keep_disk: false,
             persist: false,
             memory_mb: 128,
@@ -204,6 +241,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("mcp") => no_extra(args, Action::Mcp),
         Some("cache") => parse_cache(args),
+        Some("shim") => parse_shim(args),
+        Some("ide") => parse_ide(args),
         Some("distro") => parse_distro(args),
         Some("matrix") => parse_matrix(args),
         Some("build") => parse_build(args),
@@ -227,6 +266,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut cold = false;
     let mut disk = None;
     let mut volume = None;
+    let mut mount = None;
     let mut keep_disk = false;
     let mut persist = false;
     let mut memory_mb = 128usize;
@@ -252,7 +292,14 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 if volume.is_some() {
                     return Err("only one `-v`/`--volume` mount is currently supported".into());
                 }
-                volume = Some(parse_volume_mount(&spec)?);
+                volume = Some(parse_mount_spec(&spec, "--volume")?);
+            }
+            "--mount" => {
+                let spec = args.next().ok_or("missing HOST:GUEST[:ro] for --mount")?;
+                if mount.is_some() {
+                    return Err("only one `--mount` directory is currently supported".into());
+                }
+                mount = Some(parse_mount_spec(&spec, "--mount")?);
             }
             "--keep-disk" => keep_disk = true,
             "--persist" => persist = true,
@@ -336,6 +383,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         cold,
         disk,
         volume,
+        mount,
         keep_disk,
         persist,
         memory_mb,
@@ -348,21 +396,21 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     })
 }
 
-fn parse_volume_mount(raw: &str) -> Result<VolumeMount, String> {
+fn parse_mount_spec(raw: &str, flag: &str) -> Result<VolumeMount, String> {
     let parts: Vec<&str> = raw.split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         return Err(format!(
-            "invalid volume spec `{raw}`; expected HOST_DIR:GUEST_PATH[:ro|rw]"
+            "invalid mount spec `{raw}` for `{flag}`; expected HOST_DIR:GUEST_PATH[:ro|rw]"
         ));
     }
     let host = parts[0].trim();
     let guest = parts[1].trim();
     if host.is_empty() {
-        return Err(format!("empty host path in `--volume {raw}`"));
+        return Err(format!("empty host path in `{flag} {raw}`"));
     }
     if !guest.starts_with('/') || guest.contains('\0') {
         return Err(format!(
-            "guest mount path `{guest}` in `--volume {raw}` must be an absolute Linux path"
+            "guest mount path `{guest}` in `{flag} {raw}` must be an absolute Linux path"
         ));
     }
     let read_only = match parts.get(2).copied() {
@@ -370,7 +418,7 @@ fn parse_volume_mount(raw: &str) -> Result<VolumeMount, String> {
         Some("ro") => true,
         Some(mode) => {
             return Err(format!(
-                "invalid volume mode `{mode}` in `--volume {raw}`; expected `ro` or `rw`"
+                "invalid mount mode `{mode}` in `{flag} {raw}`; expected `ro` or `rw`"
             ));
         }
     };
@@ -558,6 +606,194 @@ fn parse_cache(mut args: impl Iterator<Item = String>) -> Result<Action, String>
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown cache command `{cmd}`")),
         None => Err("expected `info` or `prune` after `cache`".into()),
+    }
+}
+
+fn parse_shim(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("add") => {
+            let mut command: Option<String> = None;
+            let mut alias: Option<String> = None;
+            let mut snapshot: Option<String> = None;
+            let mut guest_dir = cowsh_sdk::DEFAULT_SHIM_GUEST_DIR.to_owned();
+            let mut net = false;
+            let mut read_only = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--as" => {
+                        alias = Some(args.next().ok_or("missing value for --as")?);
+                    }
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--guest-dir" => {
+                        guest_dir = args.next().ok_or("missing path for --guest-dir")?;
+                    }
+                    "--net" => net = true,
+                    "--ro" | "--read-only" => read_only = true,
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `shim add`"));
+                    }
+                    _ => {
+                        if command.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument `{arg}` for `shim add`"
+                            ));
+                        }
+                        command = Some(arg);
+                    }
+                }
+            }
+            let command = command.ok_or("missing guest command for `cowsh shim add`")?;
+            Ok(Action::ShimAdd {
+                command,
+                alias,
+                snapshot,
+                guest_dir,
+                net,
+                read_only,
+            })
+        }
+        Some("list" | "ls") => no_extra(args, Action::ShimList),
+        Some("rm" | "remove") => {
+            let alias = args.next().ok_or("missing alias for `cowsh shim rm`")?;
+            no_extra(args, Action::ShimRemove { alias })
+        }
+        Some("path") => no_extra(args, Action::ShimPath),
+        Some("exec") => {
+            let alias = args.next().ok_or("missing alias for `cowsh shim exec`")?;
+            let mut passthrough = Vec::new();
+            if let Some(first) = args.next() {
+                if first != "--" {
+                    passthrough.push(first);
+                }
+                passthrough.extend(args);
+            }
+            Ok(Action::ShimExec {
+                alias,
+                args: passthrough,
+            })
+        }
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown shim command `{cmd}`")),
+        None => Err("expected `add`, `list`, `rm`, `path`, or `exec` after `shim`".into()),
+    }
+}
+
+fn parse_ide(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("up" | "start") => {
+            let mut host_path: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut snapshot: Option<String> = None;
+            let mut port: Option<u16> = None;
+            let mut guest_dir = cowsh_sdk::DEFAULT_IDE_GUEST_DIR.to_owned();
+            let mut read_only = false;
+            let mut foreground = false;
+            let mut open: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--name" => {
+                        name = Some(args.next().ok_or("missing value for --name")?);
+                    }
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--port" => {
+                        let raw = args.next().ok_or("missing port number for --port")?;
+                        let p: u16 = raw
+                            .parse()
+                            .map_err(|_| format!("invalid port `{raw}` for --port"))?;
+                        if p == 0 {
+                            return Err("--port must be 1..=65535".into());
+                        }
+                        port = Some(p);
+                    }
+                    "--guest-dir" => {
+                        guest_dir = args.next().ok_or("missing path for --guest-dir")?;
+                    }
+                    "--ro" | "--read-only" => read_only = true,
+                    "--foreground" => foreground = true,
+                    "--open" => {
+                        let editor = args.next().ok_or("missing editor for --open")?;
+                        match editor.as_str() {
+                            "vscode" | "code" | "cursor" | "zed" => open = Some(editor),
+                            _ => {
+                                return Err(format!(
+                                    "unsupported --open editor `{editor}`; expected `vscode`, `cursor`, or `zed`"
+                                ));
+                            }
+                        }
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `ide up`"));
+                    }
+                    _ => {
+                        if host_path.is_some() {
+                            return Err(format!("unexpected extra argument `{arg}` for `ide up`"));
+                        }
+                        host_path = Some(PathBuf::from(arg));
+                    }
+                }
+            }
+            Ok(Action::IdeUp {
+                host_path: host_path.unwrap_or_else(|| PathBuf::from(".")),
+                name,
+                snapshot,
+                port,
+                guest_dir,
+                read_only,
+                foreground,
+                open,
+            })
+        }
+        Some("list" | "ls" | "status") => no_extra(args, Action::IdeList),
+        Some("down" | "stop") => {
+            let mut name: Option<String> = None;
+            let mut all = false;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--all" => all = true,
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `ide down`"));
+                    }
+                    _ => {
+                        if name.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument `{arg}` for `ide down`"
+                            ));
+                        }
+                        name = Some(arg);
+                    }
+                }
+            }
+            if all && name.is_some() {
+                return Err("`ide down --all` cannot be combined with a session name".into());
+            }
+            if !all && name.is_none() {
+                return Err("specify a session name or `--all` after `ide down`".into());
+            }
+            Ok(Action::IdeDown { name, all })
+        }
+        Some("ssh-config") => {
+            let mut install = false;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--install" => install = true,
+                    _ => return Err(format!("unknown option `{arg}` for `ide ssh-config`")),
+                }
+            }
+            Ok(Action::IdeSshConfig { install })
+        }
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown ide command `{cmd}`")),
+        None => Err("expected `up`, `list`, `down`, or `ssh-config` after `ide`".into()),
     }
 }
 
@@ -1419,6 +1655,10 @@ USAGE:
     cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
     cowsh snapshot list|default [NAME|--reset]|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
     cowsh cache info|prune
+    cowsh shim add COMMAND [--as ALIAS] [-s|-d SNAPSHOT] [--guest-dir PATH] [--net] [--ro]
+    cowsh shim list|rm ALIAS|path
+    cowsh ide up [PATH] [--name NAME] [-s|-d SNAPSHOT] [--port PORT] [--guest-dir PATH] [--ro] [--open vscode|cursor|zed]
+    cowsh ide list|down NAME|--all|ssh-config [--install]
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
@@ -1431,7 +1671,8 @@ OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: active default snapshot, initially `default`)
     -d, --distro NAME     Alias for `-s NAME` (run a frozen Linux distro snapshot)
     -c COMMAND            Run a command instead of an interactive shell
-    -v, --volume H:G[:ro] Sync host directory H into guest path G (writes sync back on exit unless :ro)
+    --mount H:G[:ro]      Live-mount host directory H at guest path G over VirtIO-fs (zero-copy, works on thaw & --cold)
+    -v, --volume H:G[:ro] Sync host directory H into guest path G via ext4 snapshot (writes sync back on exit unless :ro)
     --persist             Auto-commit disk changes back into the snapshot on clean (exit 0) exit
     --cold                Boot Linux for this run instead of using a snapshot
     --image OCI_REF       Pull a linux/arm64 OCI image (e.g. alpine:3.21) into a sparse ext4 disk on `freeze`
@@ -1787,6 +2028,20 @@ mod tests {
         assert!(parse_vec(&["-v", "/tmp/proj:/app:bogus", "-c", "ls"]).is_err());
         assert!(parse_vec(&["-v", "/tmp/a:/a", "-v", "/tmp/b:/b", "-c", "ls"]).is_err());
         assert!(parse_vec(&["-v", "/tmp/a:/a", "--disk", "d.ext4", "--cold"]).is_err());
+        match parse_vec(&["--mount", "/tmp/proj:/work:ro", "-c", "ls"]).unwrap() {
+            Action::Run { mount, .. } => {
+                assert_eq!(
+                    mount,
+                    Some(VolumeMount {
+                        host_path: PathBuf::from("/tmp/proj"),
+                        guest_path: "/work".into(),
+                        read_only: true,
+                    })
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["--mount", "/tmp/a:/a", "--mount", "/tmp/b:/b"]).is_err());
 
         match parse_vec(&[
             "freeze",
@@ -2101,5 +2356,113 @@ mod tests {
         ));
         assert!(parse_vec(&["cache"]).is_err());
         assert!(parse_vec(&["cache", "bogus"]).is_err());
+
+        match parse_vec(&[
+            "shim",
+            "add",
+            "gcc",
+            "--as",
+            "lgcc",
+            "-d",
+            "debian",
+            "--guest-dir",
+            "/src",
+            "--net",
+            "--ro",
+        ])
+        .unwrap()
+        {
+            Action::ShimAdd {
+                command,
+                alias,
+                snapshot,
+                guest_dir,
+                net,
+                read_only,
+            } => {
+                assert_eq!(command, "gcc");
+                assert_eq!(alias.as_deref(), Some("lgcc"));
+                assert_eq!(snapshot.as_deref(), Some("debian"));
+                assert_eq!(guest_dir, "/src");
+                assert!(net);
+                assert!(read_only);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(
+            parse_vec(&["shim", "list"]).unwrap(),
+            Action::ShimList
+        ));
+        assert!(matches!(
+            parse_vec(&["shim", "path"]).unwrap(),
+            Action::ShimPath
+        ));
+        match parse_vec(&["shim", "rm", "lgcc"]).unwrap() {
+            Action::ShimRemove { alias } => assert_eq!(alias, "lgcc"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["shim", "exec", "lgcc", "--", "-O2", "main.c"]).unwrap() {
+            Action::ShimExec { alias, args } => {
+                assert_eq!(alias, "lgcc");
+                assert_eq!(args, vec!["-O2", "main.c"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["shim"]).is_err());
+        assert!(parse_vec(&["shim", "add"]).is_err());
+
+        match parse_vec(&[
+            "ide",
+            "up",
+            "/tmp/repo",
+            "--name",
+            "repo",
+            "-d",
+            "debian",
+            "--port",
+            "22220",
+            "--open",
+            "cursor",
+        ])
+        .unwrap()
+        {
+            Action::IdeUp {
+                host_path,
+                name,
+                snapshot,
+                port,
+                guest_dir,
+                read_only,
+                foreground,
+                open,
+            } => {
+                assert_eq!(host_path, PathBuf::from("/tmp/repo"));
+                assert_eq!(name.as_deref(), Some("repo"));
+                assert_eq!(snapshot.as_deref(), Some("debian"));
+                assert_eq!(port, Some(22220));
+                assert_eq!(guest_dir, "/work");
+                assert!(!read_only);
+                assert!(!foreground);
+                assert_eq!(open.as_deref(), Some("cursor"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(
+            parse_vec(&["ide", "list"]).unwrap(),
+            Action::IdeList
+        ));
+        assert!(matches!(
+            parse_vec(&["ide", "down", "--all"]).unwrap(),
+            Action::IdeDown {
+                name: None,
+                all: true
+            }
+        ));
+        assert!(matches!(
+            parse_vec(&["ide", "ssh-config", "--install"]).unwrap(),
+            Action::IdeSshConfig { install: true }
+        ));
+        assert!(parse_vec(&["ide", "down"]).is_err());
+        assert!(parse_vec(&["ide", "up", "--open", "notepad"]).is_err());
     }
 }

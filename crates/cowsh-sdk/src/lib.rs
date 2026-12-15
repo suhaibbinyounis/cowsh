@@ -1,12 +1,16 @@
 pub mod cowfile;
 pub mod fetch;
+pub mod ide;
 pub mod matrix;
 pub mod oci;
 pub mod pool;
+pub mod shim;
 pub mod store;
 
 pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, CowfileStage, ResolvedBase};
+pub use ide::{DEFAULT_IDE_GUEST_DIR, DEFAULT_IDE_GUEST_PORT, IdeSession};
 pub use matrix::{MatrixConfig, MatrixCopySpec, MatrixReport, MatrixStatus, MatrixTargetResult};
+pub use shim::{DEFAULT_SHIM_GUEST_DIR, ShimSpec};
 pub use store::OciCacheStats;
 
 use std::fs::{self, File};
@@ -26,7 +30,9 @@ pub use cowsh_vmm::ext4_diff::{
 };
 pub use cowsh_vmm::protocol::{WakeMode, WakePacket};
 pub use cowsh_vmm::snapshot::{SNAPSHOT_FORMAT_VERSION, SnapshotGicCompat, SnapshotManifest};
-pub use cowsh_vmm::{FreezeDisk, FreezeOptions, NetAllowRule, NetPolicy, RunIo, WarmFreezeSetup};
+pub use cowsh_vmm::{
+    FreezeDisk, FreezeOptions, NetAllowRule, NetPolicy, RunIo, SharedDir, WarmFreezeSetup,
+};
 
 use cowsh_vmm::layout::DEFAULT_RAM_SIZE;
 use cowsh_vmm::snapshot::{self, IfExists};
@@ -170,6 +176,91 @@ pub fn is_plain_default_snapshot_dir(dir: &Path, manifest_bytes: &[u8]) -> bool 
     standard_kernel && standard_initrd
 }
 
+/// Live host directory mount exposed to the guest over VirtIO-fs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMount {
+    pub host_path: PathBuf,
+    pub guest_path: String,
+    pub read_only: bool,
+}
+
+impl HostMount {
+    /// Creates a live read-write VirtIO-fs mount from `host_path` to `guest_path`.
+    pub fn new(host_path: impl Into<PathBuf>, guest_path: impl Into<String>) -> Self {
+        Self {
+            host_path: host_path.into(),
+            guest_path: guest_path.into(),
+            read_only: false,
+        }
+    }
+
+    /// Creates a live read-only VirtIO-fs mount from `host_path` to `guest_path`.
+    pub fn read_only(host_path: impl Into<PathBuf>, guest_path: impl Into<String>) -> Self {
+        Self {
+            host_path: host_path.into(),
+            guest_path: guest_path.into(),
+            read_only: true,
+        }
+    }
+}
+
+pub(crate) fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Validates a `HostMount` and converts it into a `SharedDir` backed by tag `"host"`.
+pub fn validate_host_mount(mount: &HostMount) -> io::Result<SharedDir> {
+    if !mount.guest_path.starts_with('/') || mount.guest_path.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "guest mount path `{}` must be an absolute Linux path",
+                mount.guest_path
+            ),
+        ));
+    }
+    let meta = fs::metadata(&mount.host_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("mount host path `{}`: {err}", mount.host_path.display()),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "mount host path `{}` is not a directory",
+                mount.host_path.display()
+            ),
+        ));
+    }
+    Ok(SharedDir {
+        host_path: mount.host_path.clone(),
+        tag: "host".to_owned(),
+        read_only: mount.read_only,
+    })
+}
+
+/// Wraps a guest shell command to mount VirtIO-fs tag `"host"` at `guest_path`,
+/// run `command` preserving its exit code, and unmount cleanly on exit.
+pub fn wrap_virtiofs_mount_command(guest_path: &str, read_only: bool, command: &str) -> String {
+    let quoted = shell_single_quote(guest_path);
+    let ro_opt = if read_only { "-o ro " } else { "" };
+    format!(
+        "mkdir -p {quoted} && mount -t virtiofs {ro_opt}host {quoted} || exit $?; ( {command} ); __cowsh_rc=$?; umount {quoted} 2>/dev/null || true; exit $__cowsh_rc"
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecOptions {
     pub stdin: Option<Vec<u8>>,
@@ -178,6 +269,7 @@ pub struct ExecOptions {
     pub net: bool,
     pub net_allow: Vec<String>,
     pub publish: Vec<(u16, u16)>,
+    pub mount: Option<HostMount>,
     pub timeout: Option<Duration>,
     pub env: Option<Vec<String>>,
     pub rows: u16,
@@ -193,6 +285,7 @@ impl ExecOptions {
             net: false,
             net_allow: Vec::new(),
             publish: Vec::new(),
+            mount: None,
             timeout: None,
             env: None,
             rows: 24,
@@ -206,6 +299,7 @@ pub struct ColdOptions {
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
     pub disk: Option<PathBuf>,
+    pub mount: Option<HostMount>,
     pub ram_size: usize,
     pub vcpu_count: u32,
     pub net: bool,
@@ -224,6 +318,7 @@ impl Default for ColdOptions {
             kernel: None,
             initrd: None,
             disk: None,
+            mount: None,
             ram_size: DEFAULT_RAM_SIZE,
             vcpu_count: 1,
             net: false,
@@ -360,9 +455,17 @@ impl Cowsh {
             }
             merged
         };
-        let effective_cmd = runtime
+        let mut effective_cmd = runtime
             .as_ref()
             .map_or_else(|| command.to_owned(), |rt| rt.wrap_exec_command(command));
+        let shared_dir = if let Some(ref mount) = opts.mount {
+            let shared = validate_host_mount(mount)?;
+            effective_cmd =
+                wrap_virtiofs_mount_command(&mount.guest_path, mount.read_only, &effective_cmd);
+            Some(shared)
+        } else {
+            None
+        };
         let net_policy = NetPolicy::from_allowlist(&opts.net_allow)?;
         let net_active = opts.net || !opts.publish.is_empty() || !opts.net_allow.is_empty();
 
@@ -370,6 +473,7 @@ impl Cowsh {
             && !opts.keep_disk
             && opts.publish.is_empty()
             && opts.net_allow.is_empty()
+            && shared_dir.is_none()
             && let Some(outcome) = try_exec_captured(
                 &self.store,
                 snapshot,
@@ -405,6 +509,7 @@ impl Cowsh {
                     signal_fd: None,
                     resize_fd: None,
                     cold_disk: None,
+                    shared_dir,
                     disk_tmp_dir: Some(self.store.tmp_dir()),
                     keep_disk: opts.keep_disk,
                     timeout: opts.timeout,
@@ -444,10 +549,17 @@ impl Cowsh {
 
         let rows = if opts.rows == 0 { 24 } else { opts.rows };
         let cols = if opts.cols == 0 { 80 } else { opts.cols };
+        let (effective_cmd, shared_dir) = if let Some(ref mount) = opts.mount {
+            let shared = validate_host_mount(mount)?;
+            let wrapped = wrap_virtiofs_mount_command(&mount.guest_path, mount.read_only, command);
+            (wrapped, Some(shared))
+        } else {
+            (command.to_owned(), None)
+        };
         let net_policy = NetPolicy::from_allowlist(&opts.net_allow)?;
         let net_active = opts.net || !opts.publish.is_empty() || !opts.net_allow.is_empty();
         let mut wake =
-            make_wake_packet_with_net(WakeMode::Exec, net_active, command.to_owned(), rows, cols)?;
+            make_wake_packet_with_net(WakeMode::Exec, net_active, effective_cmd, rows, cols)?;
         wake.env = opts.env.clone().unwrap_or_else(collect_safe_env);
 
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
@@ -465,6 +577,7 @@ impl Cowsh {
                 signal_fd: None,
                 resize_fd: None,
                 cold_disk: opts.disk.clone(),
+                shared_dir,
                 disk_tmp_dir: None,
                 keep_disk: false,
                 timeout: opts.timeout,
@@ -553,6 +666,7 @@ impl Cowsh {
                         signal_fd: None,
                         resize_fd: None,
                         cold_disk: None,
+                        shared_dir: None,
                         disk_tmp_dir: None,
                         keep_disk: false,
                         timeout: opts.timeout,
@@ -600,6 +714,7 @@ impl Cowsh {
                             signal_fd: None,
                             resize_fd: None,
                             cold_disk: None,
+                            shared_dir: None,
                             disk_tmp_dir: None,
                             keep_disk: false,
                             timeout: opts.timeout,
@@ -1031,5 +1146,27 @@ mod tests {
             _ => panic!("expected incompatible non-auto-upgradeable custom RAM snapshot"),
         }
         let _ = fs::remove_dir_all(&dir_ram);
+    }
+
+    #[test]
+    fn host_mount_validation_and_command_wrapping() {
+        let dir = temp_snapshot_dir("host-mount");
+        let rw = HostMount::new(&dir, "/work");
+        let shared = validate_host_mount(&rw).unwrap();
+        assert_eq!(shared.tag, "host");
+        assert!(!shared.read_only);
+
+        let wrapped = wrap_virtiofs_mount_command("/work", false, "ls -la");
+        assert!(wrapped.contains("mount -t virtiofs host '/work'"));
+        assert!(wrapped.contains("( ls -la )"));
+        assert!(wrapped.contains("umount '/work'"));
+
+        let wrapped_ro = wrap_virtiofs_mount_command("/mnt/my dir", true, "cat /mnt/my\\ dir/a");
+        assert!(wrapped_ro.contains("mount -t virtiofs -o ro host '/mnt/my dir'"));
+
+        let bad_guest = HostMount::new(&dir, "relative/path");
+        assert!(validate_host_mount(&bad_guest).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

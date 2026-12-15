@@ -123,6 +123,62 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             cache_prune()?;
             Ok(0)
         }
+        Action::ShimAdd {
+            command,
+            alias,
+            snapshot,
+            guest_dir,
+            net,
+            read_only,
+        } => {
+            shim_add(command, alias, snapshot, guest_dir, net, read_only)?;
+            Ok(0)
+        }
+        Action::ShimList => {
+            shim_list()?;
+            Ok(0)
+        }
+        Action::ShimRemove { alias } => {
+            shim_remove(&alias)?;
+            Ok(0)
+        }
+        Action::ShimPath => {
+            shim_path()?;
+            Ok(0)
+        }
+        Action::ShimExec { alias, args } => shim_exec(&alias, &args, process_start),
+        Action::IdeUp {
+            host_path,
+            name,
+            snapshot,
+            port,
+            guest_dir,
+            read_only,
+            foreground,
+            open,
+        } => ide_up(
+            host_path,
+            name,
+            snapshot,
+            port,
+            guest_dir,
+            read_only,
+            foreground,
+            open,
+            process_start,
+        ),
+        Action::IdeList => {
+            ide_list()?;
+            Ok(0)
+        }
+        Action::IdeDown { name, all } => {
+            ide_down(name.as_deref(), all)?;
+            Ok(0)
+        }
+        Action::IdeSshConfig { install } => {
+            ide_ssh_config(install)?;
+            Ok(0)
+        }
         Action::DistroList => {
             distro_list()?;
             Ok(0)
@@ -401,6 +457,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             cold,
             disk,
             volume,
+            mount,
             keep_disk,
             persist,
             memory_mb,
@@ -416,6 +473,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             cold,
             disk,
             volume,
+            mount,
             keep_disk,
             persist,
             memory_mb,
@@ -585,6 +643,7 @@ fn freeze(
                 signal_fd: Some(t.signal_fd()),
                 resize_fd: t.resize_fd(),
                 cold_disk: None,
+                shared_dir: None,
                 disk_tmp_dir: None,
                 keep_disk: false,
                 timeout,
@@ -763,6 +822,7 @@ fn run_guest(
     cold: bool,
     disk: Option<PathBuf>,
     volume: Option<VolumeMount>,
+    mount: Option<VolumeMount>,
     keep_disk: bool,
     persist: bool,
     memory_mb: usize,
@@ -836,10 +896,27 @@ fn run_guest(
         }
     }
 
+    let mount_shared_dir = if let Some(ref m) = mount {
+        Some(cowsh_sdk::validate_host_mount(&cowsh_sdk::HostMount {
+            host_path: m.host_path.clone(),
+            guest_path: m.guest_path.clone(),
+            read_only: m.read_only,
+        })?)
+    } else {
+        None
+    };
+
     if !effective_cold {
         ensure_snapshot(name, &store)?;
     }
     let interactive = effective_command.is_none();
+    if interactive && let Some(ref m) = mount {
+        let ro_opt = if m.read_only { "-o ro " } else { "" };
+        eprintln!(
+            "cowsh: virtio-fs attached (tag \"host\"); inside the shell run: mkdir -p {g} && mount -t virtiofs {ro_opt}host {g}",
+            g = m.guest_path
+        );
+    }
     let mut term = TerminalSession::start(interactive)?;
     let rows = term.rows;
     let cols = term.cols;
@@ -858,7 +935,12 @@ fn run_guest(
         let ram_size = ram_bytes_from_mb(memory_mb)?;
         let kernel_bytes = fs::read(kernel)?;
         let initrd_bytes = fs::read(initrd)?;
-        let wake = make_wake_packet_with_net(mode, net_active, cmd_str, rows, cols)?;
+        let cold_cmd = if !interactive && let Some(ref m) = mount {
+            cowsh_sdk::wrap_virtiofs_mount_command(&m.guest_path, m.read_only, &cmd_str)
+        } else {
+            cmd_str
+        };
+        let wake = make_wake_packet_with_net(mode, net_active, cold_cmd, rows, cols)?;
         let io_cfg = RunIo {
             stdout: Box::new(io::stdout()),
             stderr: Box::new(io::stderr()),
@@ -868,6 +950,7 @@ fn run_guest(
             signal_fd: Some(term.signal_fd()),
             resize_fd: term.resize_fd(),
             cold_disk: effective_disk,
+            shared_dir: mount_shared_dir,
             disk_tmp_dir: None,
             keep_disk: false,
             timeout,
@@ -891,16 +974,21 @@ fn run_guest(
         if let Some(ref rt) = runtime {
             rt.merge_env(&mut env);
         }
-        let effective_cmd = if !interactive {
+        let mut effective_cmd = if !interactive {
             runtime
                 .as_ref()
                 .map_or_else(|| cmd_str.clone(), |rt| rt.wrap_exec_command(&cmd_str))
         } else {
             cmd_str
         };
+        if !interactive && let Some(ref m) = mount {
+            effective_cmd =
+                cowsh_sdk::wrap_virtiofs_mount_command(&m.guest_path, m.read_only, &effective_cmd);
+        }
         let use_pool = !preserve_disk
             && publish.is_empty()
             && net_allow.is_empty()
+            && mount_shared_dir.is_none()
             && std::env::var_os("COWSH_NO_POOL").is_none();
         let pooled = if use_pool {
             match pool::try_exec_with_net(
@@ -953,6 +1041,7 @@ fn run_guest(
                 signal_fd: Some(term.signal_fd()),
                 resize_fd: term.resize_fd(),
                 cold_disk: None,
+                shared_dir: mount_shared_dir,
                 disk_tmp_dir: Some(store.root().join("tmp")),
                 keep_disk: preserve_disk,
                 timeout,
@@ -1261,6 +1350,7 @@ fn pool_exec(
             Some(snapshot),
             Some(cmd_str),
             false,
+            None,
             None,
             None,
             false,
@@ -2857,6 +2947,454 @@ fn repo_root() -> PathBuf {
         .join("../..")
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+}
+
+fn shim_add(
+    command: String,
+    alias: Option<String>,
+    snapshot: Option<String>,
+    guest_dir: String,
+    net: bool,
+    read_only: bool,
+) -> io::Result<()> {
+    let store = Store::open()?;
+    let alias = match alias {
+        Some(a) => a,
+        None => cowsh_sdk::shim::default_alias_for_command(&command)?,
+    };
+    let cowsh_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cowsh"));
+    let spec = cowsh_sdk::ShimSpec {
+        command,
+        snapshot,
+        guest_dir,
+        net,
+        read_only,
+    };
+    let path = cowsh_sdk::shim::add_shim(&store, &alias, spec.clone(), &cowsh_bin)?;
+    let snap_label = spec.snapshot.as_deref().unwrap_or("(default)");
+    println!(
+        "Created shim `{alias}` -> `{}` (snapshot: {snap_label}, mount: {}, {})",
+        spec.command,
+        spec.guest_dir,
+        if spec.read_only { "ro" } else { "rw" }
+    );
+    println!("  script: {}", path.display());
+    if !shims_dir_on_path(&store.shims_dir()) {
+        println!("  hint:   add shims to PATH with: eval \"$(cowsh shim path)\"");
+    }
+    Ok(())
+}
+
+fn shim_list() -> io::Result<()> {
+    let store = Store::open()?;
+    let shims = cowsh_sdk::shim::list_shims(&store)?;
+    if shims.is_empty() {
+        println!("No shims registered in {}", store.shims_dir().display());
+        println!("Create one with: cowsh shim add gcc -d debian");
+        return Ok(());
+    }
+    println!(
+        "{:<16} {:<20} {:<14} {:<6} {:<5} GUEST DIR",
+        "ALIAS", "COMMAND", "SNAPSHOT", "MODE", "NET"
+    );
+    for (alias, spec) in shims {
+        println!(
+            "{:<16} {:<20} {:<14} {:<6} {:<5} {}",
+            alias,
+            spec.command,
+            spec.snapshot.as_deref().unwrap_or("(default)"),
+            if spec.read_only { "ro" } else { "rw" },
+            if spec.net { "yes" } else { "no" },
+            spec.guest_dir
+        );
+    }
+    if !shims_dir_on_path(&store.shims_dir()) {
+        println!(
+            "\nNote: {} is not on PATH. Run: eval \"$(cowsh shim path)\"",
+            store.shims_dir().display()
+        );
+    }
+    Ok(())
+}
+
+fn shim_remove(alias: &str) -> io::Result<()> {
+    let store = Store::open()?;
+    if cowsh_sdk::shim::remove_shim(&store, alias)? {
+        println!("Removed shim `{alias}`");
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("shim `{alias}` is not registered"),
+        ))
+    }
+}
+
+fn shim_path() -> io::Result<()> {
+    let store = Store::open()?;
+    let dir = store.shims_dir();
+    let quoted = shell_single_quote(&dir.to_string_lossy());
+    println!("export PATH={quoted}:\"$PATH\"");
+    Ok(())
+}
+
+fn shim_exec(
+    alias: &str,
+    args: &[String],
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let spec = cowsh_sdk::shim::get_shim(&store, alias)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("shim `{alias}` is not registered; see `cowsh shim list`"),
+        )
+    })?;
+    let cwd = std::env::current_dir()?;
+    let guest_cmd = cowsh_sdk::shim::build_shim_guest_command(&spec, args, &cwd);
+    run_guest(
+        spec.snapshot.as_deref(),
+        Some(guest_cmd),
+        false,
+        None,
+        None,
+        Some(VolumeMount {
+            host_path: cwd,
+            guest_path: spec.guest_dir,
+            read_only: spec.read_only,
+        }),
+        false,
+        false,
+        128,
+        1,
+        spec.net,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        process_start,
+    )
+}
+
+fn shims_dir_on_path(shims_dir: &Path) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|p| p == shims_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ide_up(
+    host_path: PathBuf,
+    name: Option<String>,
+    snapshot: Option<String>,
+    port: Option<u16>,
+    guest_dir: String,
+    read_only: bool,
+    foreground: bool,
+    open: Option<String>,
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let canon_host = fs::canonicalize(&host_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("IDE host path `{}`: {err}", host_path.display()),
+        )
+    })?;
+    if !canon_host.is_dir() {
+        return Err(invalid_input(format!(
+            "IDE host path `{}` is not a directory",
+            canon_host.display()
+        ))
+        .into());
+    }
+    if !guest_dir.starts_with('/') || guest_dir.contains('\0') {
+        return Err(invalid_input(format!(
+            "IDE guest directory `{guest_dir}` must be an absolute Linux path"
+        ))
+        .into());
+    }
+    let session_name = match name {
+        Some(n) => {
+            cowsh_sdk::store::validate_name(&n)?;
+            n
+        }
+        None => cowsh_sdk::ide::derive_session_name(&canon_host)?,
+    };
+    let snap_name = snapshot.unwrap_or_else(|| store.active_default_snapshot());
+    ensure_snapshot(&snap_name, &store)?;
+
+    let sdir = cowsh_sdk::ide::session_dir(&store, &session_name)?;
+    let (key_path, pubkey) = cowsh_sdk::ide::ensure_ssh_keypair(&sdir)?;
+
+    if foreground {
+        let host_port = port.ok_or_else(|| invalid_input("--foreground requires --port"))?;
+        let guest_cmd = cowsh_sdk::ide::build_sshd_guest_command(
+            &pubkey,
+            cowsh_sdk::DEFAULT_IDE_GUEST_PORT,
+            &guest_dir,
+        );
+        return run_guest(
+            Some(&snap_name),
+            Some(guest_cmd),
+            false,
+            None,
+            None,
+            Some(VolumeMount {
+                host_path: canon_host,
+                guest_path: guest_dir,
+                read_only,
+            }),
+            false,
+            false,
+            128,
+            1,
+            true,
+            Vec::new(),
+            vec![(host_port, cowsh_sdk::DEFAULT_IDE_GUEST_PORT)],
+            None,
+            false,
+            process_start,
+        );
+    }
+
+    if let Some(existing) = cowsh_sdk::ide::load_session(&store, &session_name)?
+        && cowsh_sdk::ide::is_pid_alive(existing.pid)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "IDE session `{session_name}` is already running (PID {}, host {}, port {}); stop it with `cowsh ide down {session_name}`",
+                existing.pid, existing.host_alias, existing.host_port
+            ),
+        )
+        .into());
+    }
+
+    let host_port = match port {
+        Some(p) => p,
+        None => cowsh_sdk::ide::pick_free_local_port()?,
+    };
+    let log_path = sdir.join("vm.log");
+    let log_file = fs::File::create(&log_path)?;
+    let log_err = log_file.try_clone()?;
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("ide")
+        .arg("up")
+        .arg(&canon_host)
+        .args(["--name", &session_name, "-s", &snap_name])
+        .args(["--port", &host_port.to_string(), "--guest-dir", &guest_dir])
+        .arg("--foreground");
+    if read_only {
+        cmd.arg("--ro");
+    }
+    cmd.env("COWSH_NO_POOL", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+
+    let host_alias = cowsh_sdk::ide::ssh_host_alias(&session_name);
+    let session = cowsh_sdk::IdeSession {
+        name: session_name.clone(),
+        host_alias: host_alias.clone(),
+        snapshot: snap_name,
+        host_path: canon_host.clone(),
+        guest_dir: guest_dir.clone(),
+        read_only,
+        host_port,
+        guest_port: cowsh_sdk::DEFAULT_IDE_GUEST_PORT,
+        pid,
+        key_path,
+        log_path: log_path.clone(),
+    };
+    cowsh_sdk::ide::save_session(&store, &session)?;
+
+    // Wait up to 8s for sshd/dropbear to accept TCP connections on 127.0.0.1:host_port.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], host_port));
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            let _ = cowsh_sdk::ide::remove_session(&store, &session_name);
+            let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "IDE session `{session_name}` exited early ({status}). Log:\n{}",
+                log_tail.trim()
+            ))
+            .into());
+        }
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = cowsh_sdk::ide::remove_session(&store, &session_name);
+        let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "timed out waiting for SSH on 127.0.0.1:{host_port}. Log:\n{}",
+                log_tail.trim()
+            ),
+        )
+        .into());
+    }
+
+    let cfg_path = cowsh_sdk::ide::ssh_config_path(&store);
+    println!("IDE session `{session_name}` is ready (PID {pid})");
+    println!("  SSH host: {host_alias} (127.0.0.1:{host_port})");
+    println!(
+        "  Mount:    {} -> {} ({})",
+        canon_host.display(),
+        guest_dir,
+        if read_only { "ro" } else { "rw" }
+    );
+    println!("  VS Code:  code --remote ssh-remote+{host_alias} {guest_dir}");
+    println!("  Cursor:   cursor --remote ssh-remote+{host_alias} {guest_dir}");
+    println!("  Zed:      zed ssh://{host_alias}{guest_dir}");
+    println!("  SSH:      ssh -F {} {host_alias}", cfg_path.display());
+    println!("  Setup:    cowsh ide ssh-config --install (one-time ~/.ssh/config Include)");
+
+    if let Some(editor) = open {
+        let status = match editor.as_str() {
+            "vscode" | "code" => Command::new("code")
+                .args(["--remote", &format!("ssh-remote+{host_alias}"), &guest_dir])
+                .status(),
+            "cursor" => Command::new("cursor")
+                .args(["--remote", &format!("ssh-remote+{host_alias}"), &guest_dir])
+                .status(),
+            "zed" => Command::new("zed")
+                .arg(format!("ssh://{host_alias}{guest_dir}"))
+                .status(),
+            _ => Ok(std::process::ExitStatus::default()),
+        };
+        if let Err(err) = status {
+            eprintln!("cowsh ide: could not launch `{editor}`: {err}");
+        }
+    }
+    Ok(0)
+}
+
+fn ide_list() -> io::Result<()> {
+    let store = Store::open()?;
+    let sessions = cowsh_sdk::ide::list_sessions(&store)?;
+    if sessions.is_empty() {
+        println!("No IDE sessions recorded.");
+        println!("Start one with: cowsh ide up . -d debian");
+        return Ok(());
+    }
+    println!(
+        "{:<16} {:<9} {:<20} {:<7} {:<12} MOUNT",
+        "NAME", "STATUS", "SSH HOST", "PORT", "SNAPSHOT"
+    );
+    for s in sessions {
+        let status = if cowsh_sdk::ide::is_pid_alive(s.pid) {
+            "running"
+        } else {
+            "stopped"
+        };
+        println!(
+            "{:<16} {:<9} {:<20} {:<7} {:<12} {} -> {}",
+            s.name,
+            status,
+            s.host_alias,
+            s.host_port,
+            s.snapshot,
+            s.host_path.display(),
+            s.guest_dir
+        );
+    }
+    Ok(())
+}
+
+fn terminate_pid(pid: u32) {
+    if pid == 0 || !cowsh_sdk::ide::is_pid_alive(pid) {
+        return;
+    }
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !cowsh_sdk::ide::is_pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+fn ide_down(name: Option<&str>, all: bool) -> io::Result<()> {
+    let store = Store::open()?;
+    if all {
+        let sessions = cowsh_sdk::ide::list_sessions(&store)?;
+        if sessions.is_empty() {
+            println!("No IDE sessions to stop.");
+            return Ok(());
+        }
+        for s in sessions {
+            terminate_pid(s.pid);
+            let _ = cowsh_sdk::ide::remove_session(&store, &s.name);
+            println!("Stopped IDE session `{}`", s.name);
+        }
+        return Ok(());
+    }
+    let target = name.ok_or_else(|| invalid_input("missing IDE session name"))?;
+    let Some(s) = cowsh_sdk::ide::load_session(&store, target)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("IDE session `{target}` not found"),
+        ));
+    };
+    terminate_pid(s.pid);
+    cowsh_sdk::ide::remove_session(&store, target)?;
+    println!("Stopped IDE session `{target}`");
+    Ok(())
+}
+
+fn ide_ssh_config(install: bool) -> io::Result<()> {
+    let store = Store::open()?;
+    let cfg_path = cowsh_sdk::ide::write_ssh_config(&store)?;
+    if install {
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HOME is not set; cannot locate ~/.ssh/config",
+            )
+        })?;
+        let user_cfg = PathBuf::from(home).join(".ssh/config");
+        let changed = cowsh_sdk::ide::install_ssh_config_include(&user_cfg, &cfg_path)?;
+        if changed {
+            println!(
+                "Added `Include \"{}\"` to {}",
+                cfg_path.display(),
+                user_cfg.display()
+            );
+        } else {
+            println!(
+                "{} already includes {}",
+                user_cfg.display(),
+                cfg_path.display()
+            );
+        }
+    } else {
+        let content = fs::read_to_string(&cfg_path)?;
+        print!("{content}");
+        println!("\n# To enable automatically in VS Code / Cursor / Zed / ssh:");
+        println!("#   cowsh ide ssh-config --install");
+    }
+    Ok(())
 }
 
 fn invalid_input(message: impl ToString) -> io::Error {

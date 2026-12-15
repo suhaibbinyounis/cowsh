@@ -20,6 +20,8 @@ related:
 | `cowsh distro <subcmd>` | Manage Linux distro snapshots (`list`, `create`, `remove`) |
 | `cowsh snapshot <subcmd>` | Manage snapshots (`list`, `default`, `inspect`, `verify`, `commit`, `rm`) |
 | `cowsh cache <subcmd>` | Inspect or prune the content-addressed OCI layer cache (`info`, `prune`) |
+| `cowsh shim <subcmd>` | Create transparent macOS `PATH` shims for Linux tools (`add`, `list`, `rm`, `path`) |
+| `cowsh ide <subcmd>` | Launch Remote-SSH IDE bridges with live `virtio-fs` mounts (`up`, `list`, `down`, `ssh-config`) |
 | `cowsh disk <subcmd>` | Manage sparse `ext4` disks (`create`, `import`, `resize`, `discard`) |
 | `cowsh diff <base> <clone>` | Diff a session's CoW disk against its parent snapshot |
 | `cowsh pool <subcmd>` | Manage the pre-warmed worker pool (`start`, `stop`, `status`, `exec`) |
@@ -40,6 +42,7 @@ related:
 | `--net` | `false` | Enable outbound user-space NAT networking (works with warm pool too) |
 | `--net-allow <rule>` | none | Restrict NAT egress to domains/wildcards/IPs/CIDRs; blocks private LAN & metadata (implies `--net`, repeatable) |
 | `-p, --publish <host:guest>` | none | Forward a macOS localhost port to a guest port (implies `--net`, repeatable) |
+| `--mount <host:guest[:ro]>` | none | Live-mount a macOS host directory over `virtio-fs` (zero-copy; works on thawed snapshots & `--cold`) |
 | `-v, --volume <host:guest[:ro]>` | none | Sync a host directory into the guest via sparse `ext4` (writes sync back on exit unless `:ro`) |
 | `-w, --workdir <path>` | snapshot default | Set working directory inside the guest |
 | `-e, --env <KEY=VAL>` | none | Set guest environment variable (repeatable) |

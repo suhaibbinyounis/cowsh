@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/
 To pin a specific release version:
 
 ```bash
-COWSH_VERSION=v0.6.0 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
+COWSH_VERSION=v0.7.0 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
 ```
 
 ## Verify Your Setup

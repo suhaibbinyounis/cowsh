@@ -2174,6 +2174,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         signal_fd: signal_owned.as_ref().map(AsRawFd::as_raw_fd),
         resize_fd: resize_owned.as_ref().map(AsRawFd::as_raw_fd),
         cold_disk: None,
+        shared_dir: None,
         disk_tmp_dir: None,
         keep_disk: false,
         timeout: req.timeout,

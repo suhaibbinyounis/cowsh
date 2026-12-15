@@ -420,6 +420,7 @@ fn handle_tool_call(
                 net: net || !net_allow.is_empty(),
                 net_allow,
                 publish: Vec::new(),
+                mount: None,
                 timeout: Some(Duration::from_secs_f64(timeout_secs)),
                 env,
                 rows: 24,

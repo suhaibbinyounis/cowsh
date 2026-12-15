@@ -40,7 +40,7 @@ All guest I/O runs over VirtIO-MMIO v2 slots (`0x0A00_0000` to `0x0A00_3000`, SP
 - **`virtio-vsock` (Slot 0, IRQ 48):** Framed host-guest command execution, interactive PTY I/O, `SIGWINCH` terminal resize propagation, signal forwarding, and exit code delivery.
 - **`virtio-blk` (Slot 1, IRQ 49):** Sparse `ext4` disk backend with APFS Copy-on-Write clones per session.
 - **`virtio-net` (Slot 2, IRQ 50):** Opt-in (`--net`) user-space TCP/UDP/DNS NAT and `-p` host-to-guest port forwarding.
-- **`virtio-fs` (Slot 3, IRQ 51):** Host directory bind mounts (`-v host:guest[:ro]`).
+- **`virtio-fs` (Slot 3, IRQ 51):** Live host directory mounts (`--mount host:guest[:ro]`) backed by an in-VMM FUSE v7.31 server with strict root confinement and thaw-time dynamic attachment.
 
 Dual PL011 UARTs (`0x0900_0000` / `0x0901_0000`) handle early kernel boot logs and provide a control fallback path.
 
@@ -50,7 +50,7 @@ When the optional worker pool is running, a lightweight coordinator listens on a
 
 ## Workspace Crates
 
-`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.6.0`):
+`cowsh` is structured as a 5-crate Rust workspace, all published on crates.io (`0.7.0`):
 
 | Crate | Purpose |
 | --- | --- |

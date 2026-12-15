@@ -29,6 +29,7 @@ use cowsh_hv::{
 };
 
 pub use crate::devices::net_nat::{NetAllowRule, NetPolicy};
+pub use crate::devices::virtio_fs::SharedDir;
 
 use crate::devices::DeviceBus;
 use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
@@ -36,8 +37,9 @@ use crate::exit::{PsciHandler, RunExit, WfiWake, handle_exit};
 use crate::ext4::{create_ext4_image, validate_disk_size};
 use crate::layout::{
     GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE, VIRTIO_BLK_SPI,
-    VIRTIO_NET_BASE, VIRTIO_NET_INTID, VIRTIO_NET_SIZE, VIRTIO_NET_SPI, VIRTIO_VSOCK_BASE,
-    VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
+    VIRTIO_FS_BASE, VIRTIO_FS_INTID, VIRTIO_FS_SIZE, VIRTIO_FS_SPI, VIRTIO_NET_BASE,
+    VIRTIO_NET_SIZE, VIRTIO_NET_SPI, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI,
+    VSOCK_CONTROL_PORT,
 };
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
@@ -98,6 +100,7 @@ pub struct RunIo {
     pub signal_fd: Option<RawFd>,
     pub resize_fd: Option<RawFd>,
     pub cold_disk: Option<PathBuf>,
+    pub shared_dir: Option<SharedDir>,
     pub disk_tmp_dir: Option<PathBuf>,
     pub keep_disk: bool,
     pub timeout: Option<Duration>,
@@ -115,6 +118,7 @@ impl Default for RunIo {
             signal_fd: None,
             resize_fd: None,
             cold_disk: None,
+            shared_dir: None,
             disk_tmp_dir: None,
             keep_disk: false,
             timeout: None,
@@ -784,7 +788,7 @@ impl Machine {
         }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= VIRTIO_NET_INTID
+            || spi_end <= VIRTIO_FS_INTID
             || params.vtimer_intid == 0
         {
             return Err(io::Error::new(
@@ -984,6 +988,7 @@ impl Machine {
             state.vsock.as_ref(),
             state.blk.as_ref(),
             state.net.as_ref(),
+            state.fs.as_ref(),
         );
         self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
@@ -1373,10 +1378,12 @@ pub fn boot_and_freeze_with_options(
         vcpu_count,
         params,
         staged_disk.is_some(),
+        true,
         options.stdout,
         Box::new(io::sink()),
         Box::new(io::sink()),
     )?;
+    machine.devices.lock().unwrap().fs.advertise_idle();
     if let Some((ref disk_path, disk_len)) = staged_disk {
         let disk_file = OpenOptions::new().read(true).write(true).open(disk_path)?;
         machine
@@ -1525,7 +1532,7 @@ fn capture_and_commit_snapshot(
 ) -> io::Result<SnapshotManifest> {
     let vcpus = machine.capture_vcpu_snapshots()?;
     let gic_state = machine.gic.save_state().map_err(io::Error::other)?;
-    let (mailbox_ipa, uart0, uart1, vsock, blk, net) = {
+    let (mailbox_ipa, uart0, uart1, vsock, blk, net, fs) = {
         let mut dev = machine.devices.lock().unwrap();
         dev.uart0.set_muted(false);
         dev.blk.flush_backing()?;
@@ -1536,7 +1543,9 @@ fn capture_and_commit_snapshot(
         let vsock = (dev.uart1.vsock_ready() || dev.vsock.is_ready()).then(|| dev.vsock.snapshot());
         let blk = dev.blk.is_attached().then(|| dev.blk.snapshot());
         let net = dev.net.is_ready().then(|| dev.net.snapshot());
+        let fs = dev.fs.is_ready().then(|| dev.fs.snapshot());
         dev.blk.detach_and_flush()?;
+        dev.fs.detach();
         (
             mailbox_ipa,
             dev.uart0.snapshot(),
@@ -1544,6 +1553,7 @@ fn capture_and_commit_snapshot(
             vsock,
             blk,
             net,
+            fs,
         )
     };
     let state = SnapshotState::capture(
@@ -1557,6 +1567,7 @@ fn capture_and_commit_snapshot(
         vsock,
         blk,
         net,
+        fs,
     );
     let (disk_file, disk_sha256, disk_size) = if let Some((disk_path, disk_len)) = staged_disk {
         (
@@ -1743,6 +1754,7 @@ pub fn cold_boot_and_run_with_net_policy(
         ram_size,
         vcpu_count,
         cold_disk.is_some(),
+        io_cfg.shared_dir.is_some(),
         io_cfg.stdout,
         Box::new(io::sink()),
         io_cfg.stderr,
@@ -1754,6 +1766,9 @@ pub fn cold_boot_and_run_with_net_policy(
             .unwrap()
             .blk
             .attach_disk(disk_file, disk_len, false);
+    }
+    if let Some(ref shared) = io_cfg.shared_dir {
+        machine.devices.lock().unwrap().fs.attach_dir(shared)?;
     }
     let debug_boot = std::env::var_os("COWSH_DEBUG").is_some();
     if !debug_boot {
@@ -1826,7 +1841,11 @@ pub fn cold_boot_and_run_with_net_policy(
         deadline,
         None,
     )?;
-    machine.devices.lock().unwrap().blk.detach_and_flush()?;
+    {
+        let mut dev = machine.devices.lock().unwrap();
+        dev.blk.detach_and_flush()?;
+        dev.fs.detach();
+    }
     Ok(code)
 }
 
@@ -1837,6 +1856,7 @@ fn boot_machine(
     ram_size: usize,
     vcpu_count: u32,
     attach_blk: bool,
+    attach_fs: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
@@ -1849,6 +1869,7 @@ fn boot_machine(
         vcpu_count,
         params,
         attach_blk,
+        attach_fs,
         uart_stdout,
         vsock_stdout,
         vsock_stderr,
@@ -1863,6 +1884,7 @@ fn boot_machine_with_params(
     vcpu_count: u32,
     params: cowsh_hv::GicParams,
     attach_blk: bool,
+    attach_fs: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
@@ -1887,6 +1909,13 @@ fn boot_machine_with_params(
             base: VIRTIO_BLK_BASE,
             size: VIRTIO_BLK_SIZE,
             spi: VIRTIO_BLK_SPI,
+        });
+    }
+    if attach_fs {
+        active_slots.push(VirtioMmioSlot {
+            base: VIRTIO_FS_BASE,
+            size: VIRTIO_FS_SIZE,
+            spi: VIRTIO_FS_SPI,
         });
     }
     let loaded = load_linux_and_fdt(
@@ -2123,6 +2152,15 @@ impl PrewarmedVm {
             } else {
                 dev.net.disable_nat();
             }
+            if let Some(ref shared) = io_cfg.shared_dir {
+                if !dev.fs.is_ready() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "snapshot does not have virtio-fs enabled; re-freeze it with `cowsh freeze --force` or pass `--cold`",
+                    ));
+                }
+                dev.fs.attach_dir(shared)?;
+            }
         }
 
         let t_wake = self.trace.as_ref().map(|_| Instant::now());
@@ -2163,8 +2201,12 @@ impl PrewarmedVm {
             self.trace.as_mut(),
         )?;
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
-        if self.preserved_disk_path.is_some() {
-            let _ = self.machine.devices.lock().unwrap().blk.detach_and_flush();
+        {
+            let mut dev = self.machine.devices.lock().unwrap();
+            if self.preserved_disk_path.is_some() {
+                let _ = dev.blk.detach_and_flush();
+            }
+            dev.fs.detach();
         }
         drop(self.machine);
         let report = self.trace.take().map(|mut tr| {

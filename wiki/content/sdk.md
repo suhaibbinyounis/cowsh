@@ -69,7 +69,7 @@ fn main() -> std::io::Result<()> {
 
 ### Automatic Pool Dispatch & Fallback
 
-`Cowsh::exec` uses the warm worker pool automatically whenever `opts.use_pool` is `true`, `opts.keep_disk` is `false`, `opts.publish` is empty, and `opts.net_allow` is empty (including when `opts.net` is `true`). If no pool is running or all workers are busy, it transparently falls back to an in-process daemonless CoW thaw (`12.8 ms` median on M4).
+`Cowsh::exec` uses the warm worker pool automatically whenever `opts.use_pool` is `true`, `opts.keep_disk` is `false`, `opts.publish` is empty, `opts.net_allow` is empty, and `opts.mount` is `None` (including when `opts.net` is `true`). If no pool is running or all workers are busy, it transparently falls back to an in-process daemonless CoW thaw (`12.8 ms` median on M4).
 
 ### `ExecOptions` & `ExecOutput`
 
@@ -81,6 +81,7 @@ fn main() -> std::io::Result<()> {
 | `ExecOptions::net` | `bool` | `false` (enable user-space TCP/UDP/DNS NAT) |
 | `ExecOptions::net_allow` | `Vec<String>` | `[]` (egress allowlist rules: domains, wildcards, IPs, or CIDRs; blocks LAN/metadata and implies `net = true`) |
 | `ExecOptions::publish` | `Vec<(u16, u16)>` | `[]` (`(host_port, guest_port)` localhost bindings) |
+| `ExecOptions::mount` | `Option<HostMount>` | `None` (live zero-copy `virtio-fs` host directory mount; also available on `ColdOptions::mount`) |
 | `ExecOptions::timeout` | `Option<Duration>` | `None` (kills guest cleanly if exceeded) |
 | `ExecOptions::env` | `Option<Vec<String>>` | `None` (`KEY=VALUE` entries exported in guest) |
 | `ExecOptions::rows` / `cols` | `u16` / `u16` | `24` / `80` (PTY window size) |
