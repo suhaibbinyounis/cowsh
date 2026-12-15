@@ -72,18 +72,33 @@ By default, every microVM boots completely air-gapped with no `virtio-net` devic
 
 ### Outbound User-Space NAT
 
-Pass `--net` to attach a `virtio-net` device backed by `cowsh`'s built-in user-space TCP/UDP/DNS NAT stack. Outbound connections terminate on normal unprivileged host sockets, so no root privileges, `vmnet` entitlements, or host network bridges are required.
+Pass `--net` to attach a `virtio-net` device backed by `cowsh`'s built-in user-space TCP/UDP/DNS NAT stack. Outbound connections terminate on normal unprivileged host sockets, so no root privileges, `vmnet` entitlements, or host network bridges are required. Host DNS resolvers are discovered automatically via macOS `scutil --dns` (with `/etc/resolv.conf` and `1.1.1.1` fallback), and `--net` also works over the pre-warmed worker pool (`CWPL v4`).
 
 ```bash
 cowsh -s alpine --net -c "curl -sI https://cowsh.suhaib.in | head -n 5"
 ```
 
-### Host-to-Guest Port Forwarding
+### Egress Allowlists (`--net-allow`)
 
-Expose a service listening inside the guest onto macOS `127.0.0.1` with `-p <host_port>:<guest_port>` (repeatable):
+For untrusted agent code or CI jobs that only need specific registries or APIs, restrict outbound traffic with `--net-allow` (repeatable or comma-separated; implies `--net`):
 
 ```bash
-cowsh -s alpine --net -p 8080:8000 -c "python3 -m http.server 8000"
+# Allow only PyPI and GitHub; block all other hosts, private LANs, and cloud metadata
+cowsh -s alpine --net-allow pypi.org,*.pythonhosted.org,*.github.com \
+  -c "pip install --no-cache-dir requests"
+```
+
+When `--net-allow` is set, the in-VMM NAT stack:
+- Blocks private RFC 1918 LANs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`), CGNAT (`100.64.0.0/10`), and link-local/cloud metadata (`169.254.0.0/16`) unless explicitly allowed by IP or CIDR.
+- Snoops guest DNS A-record responses to bind resolved IPs dynamically to matching domain and wildcard (`*.example.com`) rules.
+- Immediately returns a TCP `RST` for blocked outbound SYNs (and drops blocked UDP) instead of hanging until timeout.
+
+### Host-to-Guest Port Forwarding
+
+Expose a service listening inside the guest onto macOS `127.0.0.1` with `-p <host_port>:<guest_port>` (repeatable, implies `--net`):
+
+```bash
+cowsh -s alpine -p 8080:8000 -c "python3 -m http.server 8000"
 ```
 
 Traffic sent to `127.0.0.1:8080` on macOS is forwarded directly into guest port `8000` through the user-space NAT stack.

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -215,9 +216,18 @@ pub fn create_ext4_image(path: &Path, size_bytes: u64) -> io::Result<()> {
 }
 
 enum SourceNodeKind {
-    Dir { children: Vec<SourceEntry> },
-    File { host_path: PathBuf, size: u64 },
-    Symlink { target: Vec<u8> },
+    Dir {
+        children: Vec<SourceEntry>,
+    },
+    File {
+        host_path: PathBuf,
+        size: u64,
+        /// `(st_dev, st_ino)` for files with `st_nlink > 1` so hardlinks share one ext4 inode.
+        hardlink_id: Option<(u64, u64)>,
+    },
+    Symlink {
+        target: Vec<u8>,
+    },
 }
 
 struct SourceEntry {
@@ -237,6 +247,7 @@ fn scan_source_dir(
     dir: &Path,
     is_root: bool,
     stats: &mut TreeStats,
+    seen_hardlinks: &mut HashSet<(u64, u64)>,
 ) -> io::Result<Vec<SourceEntry>> {
     let mut raw_entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     raw_entries.sort_by_key(|e| e.file_name());
@@ -273,17 +284,22 @@ fn scan_source_dir(
             SourceNodeKind::Symlink { target }
         } else if ftype.is_dir() {
             stats.inodes += 1;
-            let sub_children = scan_source_dir(&path, false, stats)?;
+            let sub_children = scan_source_dir(&path, false, stats, seen_hardlinks)?;
             SourceNodeKind::Dir {
                 children: sub_children,
             }
         } else if ftype.is_file() {
             let size = meta.len();
-            stats.inodes += 1;
-            stats.blocks += file_total_blocks(size);
+            let hardlink_id = (meta.nlink() > 1).then_some((meta.dev(), meta.ino()));
+            let is_new_inode = hardlink_id.is_none_or(|id| seen_hardlinks.insert(id));
+            if is_new_inode {
+                stats.inodes += 1;
+                stats.blocks += file_total_blocks(size);
+            }
             SourceNodeKind::File {
                 host_path: path,
                 size,
+                hardlink_id,
             }
         } else {
             // Skip sockets, FIFOs, and special device nodes.
@@ -362,6 +378,7 @@ struct Ext4Builder {
     total_free_inodes: u32,
     now_secs: u32,
     io_buf: Vec<u8>,
+    hardlinks: HashMap<(u64, u64), u32>,
 }
 
 impl Ext4Builder {
@@ -489,6 +506,7 @@ impl Ext4Builder {
             total_free_inodes,
             now_secs: now_unix_secs(),
             io_buf: vec![0u8; EXT4_WRITE_CHUNK_BLOCKS * EXT_BLOCK_SIZE],
+            hardlinks: HashMap::new(),
         })
     }
 
@@ -542,6 +560,12 @@ impl Ext4Builder {
         let idx = ((ino - 1) % self.inodes_per_group) as usize;
         let off = idx * usize::from(EXT4_INODE_SIZE);
         &mut self.groups[g].itable[off..off + usize::from(EXT4_INODE_SIZE)]
+    }
+
+    fn increment_inode_links(&mut self, ino: u32) {
+        let ibuf = self.inode_slice_mut(ino);
+        let cur = u16::from_le_bytes([ibuf[0x1a], ibuf[0x1b]]);
+        put_u16(ibuf, 0x1a, cur.saturating_add(1));
     }
 
     fn write_blocks_for_data(&mut self, data_blocks: &[u32]) -> io::Result<([u32; 15], u32)> {
@@ -716,9 +740,24 @@ impl Ext4Builder {
                     dir_entries.push((child_ino, child.name.clone(), EXT4_FT_DIR));
                     subdir_count = subdir_count.saturating_add(1);
                 }
-                SourceNodeKind::File { host_path, size } => {
-                    let child_ino =
-                        self.populate_file(host_path, *size, child.mode_perm, child.mtime)?;
+                SourceNodeKind::File {
+                    host_path,
+                    size,
+                    hardlink_id,
+                } => {
+                    let child_ino = if let Some(id) = hardlink_id
+                        && let Some(&existing_ino) = self.hardlinks.get(id)
+                    {
+                        self.increment_inode_links(existing_ino);
+                        existing_ino
+                    } else {
+                        let ino =
+                            self.populate_file(host_path, *size, child.mode_perm, child.mtime)?;
+                        if let Some(id) = hardlink_id {
+                            self.hardlinks.insert(*id, ino);
+                        }
+                        ino
+                    };
                     dir_entries.push((child_ino, child.name.clone(), EXT4_FT_REG_FILE));
                 }
                 SourceNodeKind::Symlink { target } => {
@@ -861,7 +900,8 @@ pub fn create_ext4_from_dir(
         ));
     }
     let mut stats = TreeStats::default();
-    let root_children = scan_source_dir(src_dir, true, &mut stats)?;
+    let mut seen_hardlinks = HashSet::new();
+    let root_children = scan_source_dir(src_dir, true, &mut stats, &mut seen_hardlinks)?;
 
     let final_size = match size_bytes {
         Some(req) => {
@@ -1207,6 +1247,62 @@ mod tests {
             .find(|e| e.path == "/long_link")
             .expect("missing /long_link");
         assert_eq!(long_link.new_target.as_deref(), Some(long_target.as_str()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deduplicates_hardlinked_files_into_shared_inode() {
+        let root = std::env::temp_dir().join(format!("cowsh-ext4-hl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let single_src = root.join("single");
+        let linked_src = root.join("linked");
+        fs::create_dir_all(&single_src).unwrap();
+        fs::create_dir_all(&linked_src).unwrap();
+
+        // 64 KiB payload (16 data blocks + 1 indirect block = 17 blocks).
+        let payload: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(single_src.join("busybox"), &payload).unwrap();
+        fs::write(linked_src.join("busybox"), &payload).unwrap();
+        fs::hard_link(linked_src.join("busybox"), linked_src.join("sh")).unwrap();
+        fs::hard_link(linked_src.join("busybox"), linked_src.join("ls")).unwrap();
+
+        let img_size = 16 * 1024 * 1024;
+        let single_img = root.join("single.ext4");
+        let linked_img = root.join("linked.ext4");
+        create_ext4_from_dir(&single_img, &single_src, Some(img_size)).unwrap();
+        create_ext4_from_dir(&linked_img, &linked_src, Some(img_size)).unwrap();
+        validate_ext4_image(&linked_img).unwrap();
+
+        let read_sb_free = |p: &Path| -> (u32, u32) {
+            let mut f = File::open(p).unwrap();
+            let mut sb = [0u8; 1024];
+            f.seek(SeekFrom::Start(EXT4_SUPER_OFFSET)).unwrap();
+            f.read_exact(&mut sb).unwrap();
+            (
+                u32::from_le_bytes(sb[0x0c..0x10].try_into().unwrap()),
+                u32::from_le_bytes(sb[0x10..0x14].try_into().unwrap()),
+            )
+        };
+        let (single_free_blks, single_free_inos) = read_sb_free(&single_img);
+        let (linked_free_blks, linked_free_inos) = read_sb_free(&linked_img);
+
+        // All 3 hardlinked entries share 1 inode and 17 blocks instead of 3 inodes and 51 blocks.
+        assert_eq!(linked_free_inos, single_free_inos);
+        assert_eq!(linked_free_blks, single_free_blks);
+
+        // Verify all 3 paths are visible with identical size.
+        let empty_img = root.join("empty.ext4");
+        create_ext4_image(&empty_img, img_size).unwrap();
+        let report = diff_ext4(&empty_img, &linked_img, false).unwrap();
+        for name in ["/busybox", "/sh", "/ls"] {
+            let entry = report
+                .entries
+                .iter()
+                .find(|e| e.path == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(entry.new_size, Some(payload.len() as u64));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -20,6 +20,7 @@ pub enum Action {
         memory_mb: usize,
         cpus: Option<u32>,
         net: bool,
+        net_allow: Vec<String>,
         publish: Vec<(u16, u16)>,
         timeout_secs: Option<f64>,
         trace_startup: bool,
@@ -54,9 +55,12 @@ pub enum Action {
         from_snapshot: Option<String>,
         command: Option<String>,
         net: bool,
+        net_allow: Vec<String>,
         publish: Vec<(u16, u16)>,
         timeout_secs: Option<f64>,
     },
+    CacheInfo,
+    CachePrune,
     DiskCreate {
         path: PathBuf,
         size_mb: u64,
@@ -190,6 +194,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             memory_mb: 128,
             cpus: None,
             net: false,
+            net_allow: Vec::new(),
             publish: Vec::new(),
             timeout_secs: None,
             trace_startup: false,
@@ -198,6 +203,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("--version" | "-V") => Ok(Action::Version),
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("mcp") => no_extra(args, Action::Mcp),
+        Some("cache") => parse_cache(args),
         Some("distro") => parse_distro(args),
         Some("matrix") => parse_matrix(args),
         Some("build") => parse_build(args),
@@ -226,6 +232,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut memory_mb = 128usize;
     let mut cpus = None;
     let mut net = false;
+    let mut net_allow = Vec::new();
     let mut publish = Vec::new();
     let mut timeout_secs = None;
     let mut trace_startup = false;
@@ -256,6 +263,16 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
             }
             "--net" => net = true,
+            "--net-allow" => {
+                let raw = args.next().ok_or("missing rule for --net-allow")?;
+                for part in raw.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        net_allow.push(t.to_owned());
+                    }
+                }
+                net = true;
+            }
             "-p" | "--publish" => {
                 let spec = args.next().ok_or("missing HOST:GUEST for --publish")?;
                 publish.push(parse_port_forward(&spec)?);
@@ -324,6 +341,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         memory_mb,
         cpus,
         net,
+        net_allow,
         publish,
         timeout_secs,
         trace_startup,
@@ -405,6 +423,7 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     let mut from_snapshot = None;
     let mut command = None;
     let mut net = false;
+    let mut net_allow = Vec::new();
     let mut publish = Vec::new();
     let mut timeout_secs = None;
     let mut name_seen = false;
@@ -421,6 +440,16 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             }
             "-c" => command = Some(args.next().ok_or("missing command after -c")?),
             "--net" => net = true,
+            "--net-allow" => {
+                let raw = args.next().ok_or("missing rule for --net-allow")?;
+                for part in raw.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        net_allow.push(t.to_owned());
+                    }
+                }
+                net = true;
+            }
             "-p" | "--publish" => {
                 let spec = args.next().ok_or("missing HOST:GUEST for --publish")?;
                 publish.push(parse_port_forward(&spec)?);
@@ -496,9 +525,9 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             "`--timeout` on `freeze` requires `--from-running` or `--from-snapshot`".into(),
         );
     }
-    if net && !from_running && from_snapshot.is_none() {
+    if (net || !net_allow.is_empty()) && !from_running && from_snapshot.is_none() {
         return Err(
-            "`--net` / `--publish` on `freeze` requires `--from-running` or `--from-snapshot`"
+            "`--net` / `--net-allow` / `--publish` on `freeze` requires `--from-running` or `--from-snapshot`"
                 .into(),
         );
     }
@@ -516,9 +545,20 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
         from_snapshot,
         command,
         net,
+        net_allow,
         publish,
         timeout_secs,
     })
+}
+
+fn parse_cache(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("info" | "status") => no_extra(args, Action::CacheInfo),
+        Some("prune" | "clean") => no_extra(args, Action::CachePrune),
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown cache command `{cmd}`")),
+        None => Err("expected `info` or `prune` after `cache`".into()),
+    }
 }
 
 const MAX_DISK_SIZE_MB: u64 = 64 * 1024;
@@ -1378,6 +1418,7 @@ USAGE:
     cowsh disk discard PATH
     cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
     cowsh snapshot list|default [NAME|--reset]|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
+    cowsh cache info|prune
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
@@ -1409,6 +1450,7 @@ OPTIONS:
     -m, --memory MB       Guest RAM size in MiB (default: 128)
     --cpus N              Number of guest vCPUs (1..=8, default: 1; with `--cold` or `freeze`)
     --net                 Enable user-space NAT networking (`eth0` at 10.0.2.15, gateway 10.0.2.2)
+    --net-allow RULE      Restrict NAT egress to allowed domains/IPs/CIDRs (blocks LAN/metadata; implies `--net`)
     -p, --publish H:G     Forward host localhost port H to guest port G (implies `--net`)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
     --trace-startup       Print phase-by-phase restore, exit, IPC hops, and memory fault timings to stderr
@@ -2029,5 +2071,35 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(parse_vec(&["build", "--build-arg", "NOEQUALS"]).is_err());
+    }
+
+    #[test]
+    fn parses_net_allow_and_cache_commands() {
+        match parse_vec(&[
+            "--net-allow",
+            "pypi.org,*.github.com",
+            "--net-allow",
+            "1.1.1.1",
+            "-c",
+            "curl https://pypi.org",
+        ])
+        .unwrap()
+        {
+            Action::Run { net, net_allow, .. } => {
+                assert!(net);
+                assert_eq!(net_allow, vec!["pypi.org", "*.github.com", "1.1.1.1"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(
+            parse_vec(&["cache", "info"]).unwrap(),
+            Action::CacheInfo
+        ));
+        assert!(matches!(
+            parse_vec(&["cache", "prune"]).unwrap(),
+            Action::CachePrune
+        ));
+        assert!(parse_vec(&["cache"]).is_err());
+        assert!(parse_vec(&["cache", "bogus"]).is_err());
     }
 }

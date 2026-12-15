@@ -3,6 +3,7 @@ mod mcp;
 mod self_manage;
 mod tty;
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -20,10 +21,11 @@ use args::{Action, VolumeMount};
 use cowsh_sdk::store::{self, Store};
 use cowsh_sdk::{
     Cowsh, Ext4DiffChange, Ext4EntryKind, SnapshotCompatStatus, apply_ext4_diff_to_host,
-    create_ext4_from_dir, diff_ext4, fetch, inspect_snapshot_compat, oci, pool, resize_ext4_image,
+    create_ext4_from_dir, diff_ext4, extract_ext4_to_dir, fetch, inspect_snapshot_compat, oci,
+    pool, resize_ext4_image,
 };
 use cowsh_vmm::{
-    FreezeDisk, FreezeOptions, RunIo, WarmFreezeSetup, boot_and_freeze_with_options,
+    FreezeDisk, FreezeOptions, NetPolicy, RunIo, WarmFreezeSetup, boot_and_freeze_with_options,
     ext4::create_ext4_image,
     freeze_from_snapshot, make_wake_packet, make_wake_packet_with_net,
     protocol::WakeMode,
@@ -111,6 +113,14 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         }
         Action::Mcp => {
             mcp::run_stdio()?;
+            Ok(0)
+        }
+        Action::CacheInfo => {
+            cache_info()?;
+            Ok(0)
+        }
+        Action::CachePrune => {
+            cache_prune()?;
             Ok(0)
         }
         Action::DistroList => {
@@ -277,6 +287,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             from_snapshot,
             command,
             net,
+            net_allow,
             publish,
             timeout_secs,
         } => {
@@ -294,6 +305,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 from_snapshot,
                 command,
                 net,
+                net_allow,
                 publish,
                 timeout_secs,
             )?;
@@ -394,6 +406,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             memory_mb,
             cpus,
             net,
+            net_allow,
             publish,
             timeout_secs,
             trace_startup,
@@ -408,6 +421,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             memory_mb,
             cpus.unwrap_or(1),
             net,
+            net_allow,
             publish,
             timeout_secs,
             trace_startup,
@@ -519,6 +533,7 @@ fn freeze(
     from_snapshot: Option<String>,
     command: Option<String>,
     net: bool,
+    net_allow: Vec<String>,
     publish: Vec<(u16, u16)>,
     timeout_secs: Option<f64>,
 ) -> io::Result<()> {
@@ -537,6 +552,7 @@ fn freeze(
     let start = Instant::now();
 
     let warm_mode = from_running || from_snapshot.is_some();
+    let net_policy = NetPolicy::from_allowlist(&net_allow)?;
     let mut term = if warm_mode {
         Some(TerminalSession::start(command.is_none())?)
     } else {
@@ -549,7 +565,7 @@ fn freeze(
         } else {
             WakeMode::WarmSetupExec
         };
-        let net_active = net || !publish.is_empty();
+        let net_active = net || !publish.is_empty() || !net_allow.is_empty();
         let wake = make_wake_packet_with_net(
             mode,
             net_active,
@@ -575,6 +591,7 @@ fn freeze(
                 trace_startup: None,
             },
             publish,
+            net_policy,
         })
     } else {
         None
@@ -751,6 +768,7 @@ fn run_guest(
     memory_mb: usize,
     cpus: u32,
     net: bool,
+    net_allow: Vec<String>,
     publish: Vec<(u16, u16)>,
     timeout_secs: Option<f64>,
     trace_startup: bool,
@@ -830,7 +848,8 @@ fn run_guest(
     } else {
         WakeMode::Exec
     };
-    let net_active = net || !publish.is_empty();
+    let net_policy = NetPolicy::from_allowlist(&net_allow)?;
+    let net_active = net || !publish.is_empty() || !net_allow.is_empty();
     let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
     let preserve_disk = keep_disk || persist;
@@ -854,7 +873,7 @@ fn run_guest(
             timeout,
             trace_startup: trace_start,
         };
-        cowsh_vmm::cold_boot_and_run_with_options(
+        cowsh_vmm::cold_boot_and_run_with_net_policy(
             &kernel_bytes,
             Some(&initrd_bytes),
             ram_size,
@@ -862,6 +881,7 @@ fn run_guest(
             wake,
             io_cfg,
             &publish,
+            net_policy,
         )
         .map(|code| (code, None))
     } else {
@@ -878,9 +898,12 @@ fn run_guest(
         } else {
             cmd_str
         };
-        let use_pool = !preserve_disk && !net_active && std::env::var_os("COWSH_NO_POOL").is_none();
+        let use_pool = !preserve_disk
+            && publish.is_empty()
+            && net_allow.is_empty()
+            && std::env::var_os("COWSH_NO_POOL").is_none();
         let pooled = if use_pool {
-            match pool::try_exec(
+            match pool::try_exec_with_net(
                 &store,
                 name,
                 mode,
@@ -892,6 +915,7 @@ fn run_guest(
                 libc::STDOUT_FILENO,
                 libc::STDERR_FILENO,
                 true,
+                net,
                 Some(term.signal_fd()),
                 term.resize_fd(),
                 timeout,
@@ -934,8 +958,8 @@ fn run_guest(
                 timeout,
                 trace_startup: trace_start,
             };
-            cowsh_vmm::thaw_and_run_with_net(&dir, wake, io_cfg, &publish).and_then(
-                |(code, preserved)| {
+            cowsh_vmm::thaw_and_run_with_net_policy(&dir, wake, io_cfg, &publish, net_policy)
+                .and_then(|(code, preserved)| {
                     if preserve_disk && preserved.is_none() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -946,8 +970,7 @@ fn run_guest(
                         eprintln!("Preserved CoW disk clone at {}", path.display());
                     }
                     Ok((code, preserved))
-                },
-            )
+                })
         }
     };
     term.restore()?;
@@ -1245,6 +1268,7 @@ fn pool_exec(
             128,
             1,
             false,
+            Vec::new(),
             Vec::new(),
             timeout_secs,
             trace_startup,
@@ -1681,6 +1705,7 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
             None,
             None,
             false,
+            Vec::new(),
             Vec::new(),
             None,
         )?;
@@ -2134,6 +2159,7 @@ fn distro_create(
         None,
         false,
         Vec::new(),
+        Vec::new(),
         None,
     )?;
     println!(
@@ -2374,105 +2400,175 @@ fn build_command(
         return Ok(());
     }
 
-    let base = cowsh_sdk::cowfile::resolve_base(&store, &cowfile.from)?;
-    let effective_net = net.unwrap_or_else(|| cowfile.effective_net());
     let timeout = timeout_secs.map(Duration::from_secs_f64);
     let sdk = Cowsh::with_home(store.root());
     let mut _oci_tmp_guard = TempFilesGuard::default();
+    let mut _stage_dirs_guard = TempDirsGuard::default();
+    let mut stage_roots: HashMap<String, PathBuf> = HashMap::new();
+    let stage_count = cowfile.stages.len();
 
-    let (stdout, stderr) = match base {
-        cowsh_sdk::ResolvedBase::Snapshot(base_snap) => {
-            if base_snap == "default" {
-                ensure_snapshot("default", &store)?;
-            }
-            let (script, stdin_tar) = cowfile.compile_warm_setup(&context)?;
-            println!(
-                "Building snapshot `{target_name}` from snapshot `{base_snap}` ({})...",
-                cowfile_path.display()
-            );
-            let cfg = cowsh_sdk::FreezeConfig {
-                from_snapshot: Some(base_snap),
-                setup_command: Some(script),
-                setup_stdin: stdin_tar,
-                net: effective_net,
-                force: true,
-                timeout,
-                ..cowsh_sdk::FreezeConfig::default()
-            };
-            let (_manifest, out, err) = sdk.freeze_with_output(&target_name, &cfg)?;
-            (out, err)
+    for (stage_idx, stage) in cowfile.stages.iter().enumerate() {
+        let is_final = stage_idx + 1 == stage_count;
+        let stage_target = if is_final {
+            target_name.clone()
+        } else {
+            format!("cowsh-stage-{}-{stage_idx}", std::process::id())
+        };
+        let stage_snap_dir = store.snapshot(&stage_target)?;
+        if !is_final {
+            _stage_dirs_guard.push(stage_snap_dir.clone());
         }
-        cowsh_sdk::ResolvedBase::OciImage {
-            image_ref,
-            default_ram_mb,
-            default_disk_mb,
-        } => {
-            let ram_mb = memory_mb.or(cowfile.memory_mb).unwrap_or(default_ram_mb);
-            let disk_mb = disk_size_mb
-                .or(cowfile.disk_size_mb)
-                .unwrap_or(default_disk_mb);
-            let vcpu_count = cpus.or(cowfile.cpus).unwrap_or(1);
-            let ram_size = ram_bytes_from_mb(ram_mb)?;
-            let disk_bytes = disk_mb
-                .checked_mul(1024 * 1024)
-                .ok_or_else(|| invalid_input("disk size overflow"))?;
+        let stage_label = stage
+            .alias
+            .as_deref()
+            .map(|a| format!("stage `{a}`"))
+            .unwrap_or_else(|| format!("stage {stage_idx}"));
+        let effective_net = net.unwrap_or_else(|| stage.effective_net(cowfile.net));
+        let base = cowsh_sdk::cowfile::resolve_base(&store, &stage.from)?;
 
-            println!(
-                "Building snapshot `{target_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {vcpu_count} vCPU)..."
-            );
+        let (stdout, stderr) = match base {
+            cowsh_sdk::ResolvedBase::Snapshot(base_snap) => {
+                if base_snap == "default" {
+                    ensure_snapshot("default", &store)?;
+                }
+                let (script, stdin_tar) = cowsh_sdk::cowfile::compile_stage_warm_setup(
+                    &stage.steps,
+                    &context,
+                    &stage_roots,
+                )?;
+                if cowfile.is_multi_stage() && !is_final {
+                    println!(
+                        "Building {stage_label} from snapshot `{base_snap}` ({})...",
+                        cowfile_path.display()
+                    );
+                } else {
+                    println!(
+                        "Building snapshot `{target_name}` from snapshot `{base_snap}` ({})...",
+                        cowfile_path.display()
+                    );
+                }
+                let cfg = cowsh_sdk::FreezeConfig {
+                    from_snapshot: Some(base_snap),
+                    setup_command: Some(script),
+                    setup_stdin: stdin_tar,
+                    net: effective_net,
+                    force: true,
+                    timeout,
+                    ..cowsh_sdk::FreezeConfig::default()
+                };
+                let (_manifest, out, err) = sdk.freeze_with_output(&stage_target, &cfg)?;
+                (out, err)
+            }
+            cowsh_sdk::ResolvedBase::OciImage {
+                image_ref,
+                default_ram_mb,
+                default_disk_mb,
+            } => {
+                let ram_mb = memory_mb.or(cowfile.memory_mb).unwrap_or(default_ram_mb);
+                let disk_mb = disk_size_mb
+                    .or(cowfile.disk_size_mb)
+                    .unwrap_or(default_disk_mb);
+                let vcpu_count = cpus.or(cowfile.cpus).unwrap_or(1);
+                let ram_size = ram_bytes_from_mb(ram_mb)?;
+                let disk_bytes = disk_mb
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| invalid_input("disk size overflow"))?;
+
+                if cowfile.is_multi_stage() && !is_final {
+                    println!(
+                        "Building {stage_label} from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {vcpu_count} vCPU)..."
+                    );
+                } else {
+                    println!(
+                        "Building snapshot `{target_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {vcpu_count} vCPU)..."
+                    );
+                }
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let oci_disk = store.tmp_dir().join(format!(
+                    "cowfile-oci-{}-{stage_idx}-{nanos}.ext4",
+                    std::process::id()
+                ));
+                _oci_tmp_guard.push(oci_disk.clone());
+                oci::import_oci_image_to_ext4(
+                    &image_ref,
+                    &oci_disk,
+                    Some(disk_bytes),
+                    &mut io::stderr(),
+                )?;
+
+                let (kernel, initrd) = resolve_base_images(&store)?;
+                let (from_running, setup_command, setup_stdin) = if stage.needs_warm_setup() {
+                    let (script, tar) = cowsh_sdk::cowfile::compile_stage_warm_setup(
+                        &stage.steps,
+                        &context,
+                        &stage_roots,
+                    )?;
+                    (true, Some(script), tar)
+                } else {
+                    (false, None, None)
+                };
+
+                let cfg = cowsh_sdk::FreezeConfig {
+                    kernel: Some(kernel),
+                    initrd: Some(initrd),
+                    disk: FreezeDisk::File(oci_disk),
+                    ram_size,
+                    vcpu_count,
+                    force: true,
+                    from_running,
+                    from_snapshot: None,
+                    setup_command,
+                    setup_stdin,
+                    net: effective_net,
+                    net_allow: Vec::new(),
+                    publish: Vec::new(),
+                    timeout,
+                };
+                let (_manifest, out, err) = sdk.freeze_with_output(&stage_target, &cfg)?;
+                (out, err)
+            }
+        };
+
+        if !stdout.is_empty() {
+            io::stdout().write_all(&stdout)?;
+            if !stdout.ends_with(b"\n") {
+                println!();
+            }
+        }
+        if !stderr.is_empty() {
+            io::stderr().write_all(&stderr)?;
+            if !stderr.ends_with(b"\n") {
+                eprintln!();
+            }
+        }
+
+        if !is_final {
+            let stage_ext4 = stage_snap_dir.join("base.ext4");
+            if !stage_ext4.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("intermediate build {stage_label} did not produce a base.ext4 disk"),
+                )
+                .into());
+            }
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let oci_disk = store
-                .tmp_dir()
-                .join(format!("cowfile-oci-{}-{nanos}.ext4", std::process::id()));
-            _oci_tmp_guard.push(oci_disk.clone());
-            oci::import_oci_image_to_ext4(
-                &image_ref,
-                &oci_disk,
-                Some(disk_bytes),
-                &mut io::stderr(),
-            )?;
-
-            let (kernel, initrd) = resolve_base_images(&store)?;
-            let (from_running, setup_command, setup_stdin) = if cowfile.needs_warm_setup() {
-                let (script, tar) = cowfile.compile_warm_setup(&context)?;
-                (true, Some(script), tar)
-            } else {
-                (false, None, None)
-            };
-
-            let cfg = cowsh_sdk::FreezeConfig {
-                kernel: Some(kernel),
-                initrd: Some(initrd),
-                disk: FreezeDisk::File(oci_disk),
-                ram_size,
-                vcpu_count,
-                force: true,
-                from_running,
-                from_snapshot: None,
-                setup_command,
-                setup_stdin,
-                net: effective_net,
-                publish: Vec::new(),
-                timeout,
-            };
-            let (_manifest, out, err) = sdk.freeze_with_output(&target_name, &cfg)?;
-            (out, err)
-        }
-    };
-
-    if !stdout.is_empty() {
-        io::stdout().write_all(&stdout)?;
-        if !stdout.ends_with(b"\n") {
-            println!();
-        }
-    }
-    if !stderr.is_empty() {
-        io::stderr().write_all(&stderr)?;
-        if !stderr.ends_with(b"\n") {
-            eprintln!();
+            let extract_dir = store.tmp_dir().join(format!(
+                "cowfile-stage-root-{}-{stage_idx}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&extract_dir)?;
+            _stage_dirs_guard.push(extract_dir.clone());
+            extract_ext4_to_dir(&stage_ext4, &extract_dir)?;
+            stage_roots.insert(stage_idx.to_string(), extract_dir.clone());
+            if let Some(ref alias) = stage.alias {
+                stage_roots.insert(alias.clone(), extract_dir);
+            }
         }
     }
 
@@ -2480,6 +2576,49 @@ fn build_command(
     cowsh_sdk::cowfile::write_runtime_config(&snap_dir, &cowfile.runtime_config())?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     println!("Built snapshot `{target_name}` in {elapsed_ms:.0} ms (hash {short_hash})");
+    Ok(())
+}
+
+#[derive(Default)]
+struct TempDirsGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempDirsGuard {
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempDirsGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn cache_info() -> io::Result<()> {
+    let sdk = Cowsh::open()?;
+    let stats = sdk.cache_info()?;
+    println!("OCI layer cache: {}", stats.path.display());
+    println!("  blobs: {}", stats.blob_count);
+    println!(
+        "  size:  {:.2} MiB ({} bytes)",
+        format_mib(stats.total_bytes),
+        stats.total_bytes
+    );
+    Ok(())
+}
+
+fn cache_prune() -> io::Result<()> {
+    let sdk = Cowsh::open()?;
+    let stats = sdk.cache_prune()?;
+    println!(
+        "Pruned {} cached OCI layer blob(s), reclaimed {:.2} MiB",
+        stats.blob_count,
+        format_mib(stats.total_bytes)
+    );
     Ok(())
 }
 

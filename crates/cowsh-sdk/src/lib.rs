@@ -5,8 +5,9 @@ pub mod oci;
 pub mod pool;
 pub mod store;
 
-pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, ResolvedBase};
+pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, CowfileStage, ResolvedBase};
 pub use matrix::{MatrixConfig, MatrixCopySpec, MatrixReport, MatrixStatus, MatrixTargetResult};
+pub use store::OciCacheStats;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -25,15 +26,17 @@ pub use cowsh_vmm::ext4_diff::{
 };
 pub use cowsh_vmm::protocol::{WakeMode, WakePacket};
 pub use cowsh_vmm::snapshot::{SNAPSHOT_FORMAT_VERSION, SnapshotGicCompat, SnapshotManifest};
-pub use cowsh_vmm::{FreezeDisk, FreezeOptions, RunIo, WarmFreezeSetup};
+pub use cowsh_vmm::{FreezeDisk, FreezeOptions, NetAllowRule, NetPolicy, RunIo, WarmFreezeSetup};
 
 use cowsh_vmm::layout::DEFAULT_RAM_SIZE;
 use cowsh_vmm::snapshot::{self, IfExists};
 use cowsh_vmm::{
-    boot_and_freeze_with_options, cold_boot_and_run_with_options, collect_safe_env,
-    freeze_from_snapshot, make_wake_packet_with_net, thaw_and_run_with_net,
+    boot_and_freeze_with_options, cold_boot_and_run_with_net_policy, collect_safe_env,
+    freeze_from_snapshot, make_wake_packet_with_net, thaw_and_run_with_net_policy,
 };
-use pool::{PoolStatus, query_status, start_daemon, stop_all_running, stop_if_running, try_exec};
+use pool::{
+    PoolStatus, query_status, start_daemon, stop_all_running, stop_if_running, try_exec_with_net,
+};
 use store::Store;
 
 /// Compatibility status of an on-disk snapshot directory relative to the current VMM.
@@ -173,6 +176,7 @@ pub struct ExecOptions {
     pub keep_disk: bool,
     pub use_pool: bool,
     pub net: bool,
+    pub net_allow: Vec<String>,
     pub publish: Vec<(u16, u16)>,
     pub timeout: Option<Duration>,
     pub env: Option<Vec<String>>,
@@ -187,6 +191,7 @@ impl ExecOptions {
             keep_disk: false,
             use_pool: true,
             net: false,
+            net_allow: Vec::new(),
             publish: Vec::new(),
             timeout: None,
             env: None,
@@ -204,6 +209,7 @@ pub struct ColdOptions {
     pub ram_size: usize,
     pub vcpu_count: u32,
     pub net: bool,
+    pub net_allow: Vec<String>,
     pub publish: Vec<(u16, u16)>,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
@@ -221,6 +227,7 @@ impl Default for ColdOptions {
             ram_size: DEFAULT_RAM_SIZE,
             vcpu_count: 1,
             net: false,
+            net_allow: Vec::new(),
             publish: Vec::new(),
             stdin: None,
             timeout: None,
@@ -244,6 +251,7 @@ pub struct FreezeConfig {
     pub setup_command: Option<String>,
     pub setup_stdin: Option<Vec<u8>>,
     pub net: bool,
+    pub net_allow: Vec<String>,
     pub publish: Vec<(u16, u16)>,
     pub timeout: Option<Duration>,
 }
@@ -262,6 +270,7 @@ impl Default for FreezeConfig {
             setup_command: None,
             setup_stdin: None,
             net: false,
+            net_allow: Vec::new(),
             publish: Vec::new(),
             timeout: None,
         }
@@ -354,11 +363,13 @@ impl Cowsh {
         let effective_cmd = runtime
             .as_ref()
             .map_or_else(|| command.to_owned(), |rt| rt.wrap_exec_command(command));
-        let net_active = opts.net || !opts.publish.is_empty();
+        let net_policy = NetPolicy::from_allowlist(&opts.net_allow)?;
+        let net_active = opts.net || !opts.publish.is_empty() || !opts.net_allow.is_empty();
 
         if opts.use_pool
             && !opts.keep_disk
-            && !net_active
+            && opts.publish.is_empty()
+            && opts.net_allow.is_empty()
             && let Some(outcome) = try_exec_captured(
                 &self.store,
                 snapshot,
@@ -367,6 +378,7 @@ impl Cowsh {
                 cols,
                 &env,
                 opts.stdin.as_deref(),
+                opts.net,
                 opts.timeout,
             )?
         {
@@ -398,7 +410,7 @@ impl Cowsh {
                     timeout: opts.timeout,
                     trace_startup: None,
                 };
-                thaw_and_run_with_net(&dir, wake, io_cfg, &opts.publish)
+                thaw_and_run_with_net_policy(&dir, wake, io_cfg, &opts.publish, net_policy)
             })?;
 
         let stdout = stdout_buf
@@ -432,7 +444,8 @@ impl Cowsh {
 
         let rows = if opts.rows == 0 { 24 } else { opts.rows };
         let cols = if opts.cols == 0 { 80 } else { opts.cols };
-        let net_active = opts.net || !opts.publish.is_empty();
+        let net_policy = NetPolicy::from_allowlist(&opts.net_allow)?;
+        let net_active = opts.net || !opts.publish.is_empty() || !opts.net_allow.is_empty();
         let mut wake =
             make_wake_packet_with_net(WakeMode::Exec, net_active, command.to_owned(), rows, cols)?;
         wake.env = opts.env.clone().unwrap_or_else(collect_safe_env);
@@ -457,7 +470,7 @@ impl Cowsh {
                 timeout: opts.timeout,
                 trace_startup: None,
             };
-            cold_boot_and_run_with_options(
+            cold_boot_and_run_with_net_policy(
                 &kernel_bytes,
                 Some(&initrd_bytes),
                 opts.ram_size,
@@ -465,6 +478,7 @@ impl Cowsh {
                 wake,
                 io_cfg,
                 &opts.publish,
+                net_policy,
             )
         })?;
 
@@ -505,7 +519,8 @@ impl Cowsh {
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
         let use_warm = opts.from_running || opts.from_snapshot.is_some();
-        let net_active = opts.net || !opts.publish.is_empty();
+        let net_policy = NetPolicy::from_allowlist(&opts.net_allow)?;
+        let net_active = opts.net || !opts.publish.is_empty() || !opts.net_allow.is_empty();
 
         let manifest = if let Some(ref base_name) = opts.from_snapshot {
             if opts.kernel.is_some()
@@ -544,6 +559,7 @@ impl Cowsh {
                         trace_startup: None,
                     },
                     publish: opts.publish.clone(),
+                    net_policy: net_policy.clone(),
                 };
                 freeze_from_snapshot(&base_dir, &target_dir, warm_setup, if_exists)
             })?
@@ -590,6 +606,7 @@ impl Cowsh {
                             trace_startup: None,
                         },
                         publish: opts.publish.clone(),
+                        net_policy: net_policy.clone(),
                     })
                 } else {
                     None
@@ -752,6 +769,16 @@ impl Cowsh {
     pub fn matrix(&self, executable: &Path, config: &MatrixConfig) -> io::Result<MatrixReport> {
         matrix::run_matrix(&self.store, executable, config)
     }
+
+    /// Returns statistics for the content-addressed OCI layer cache.
+    pub fn cache_info(&self) -> io::Result<OciCacheStats> {
+        self.store.oci_cache_stats()
+    }
+
+    /// Removes all cached OCI layer blobs and returns the reclaimed statistics.
+    pub fn cache_prune(&self) -> io::Result<OciCacheStats> {
+        self.store.prune_oci_cache()
+    }
 }
 
 fn is_inside_dir(candidate: &Path, parent_dir: &Path) -> bool {
@@ -816,6 +843,7 @@ fn try_exec_captured(
     cols: u16,
     env: &[String],
     stdin: Option<&[u8]>,
+    net: bool,
     timeout: Option<Duration>,
 ) -> io::Result<Option<ExecOutput>> {
     if !store.pool_socket(snapshot)?.exists() {
@@ -868,7 +896,7 @@ fn try_exec_captured(
             Ok(buf)
         });
 
-        let res = try_exec(
+        let res = try_exec_with_net(
             store,
             snapshot,
             WakeMode::Exec,
@@ -880,6 +908,7 @@ fn try_exec_captured(
             out_wr.as_raw_fd(),
             err_wr.as_raw_fd(),
             in_rd.is_some(),
+            net,
             None,
             None,
             timeout,

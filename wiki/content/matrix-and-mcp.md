@@ -128,7 +128,7 @@ Add `cowsh` to any MCP-compatible client configuration (Claude Desktop, Cursor, 
 
 #### `cowsh_exec`
 
-Execute a shell command inside a fresh, hardware-isolated Copy-on-Write ARM64 Linux microVM. Automatically uses the warm VM pool when running and `net` is `false`.
+Execute a shell command inside a fresh, hardware-isolated Copy-on-Write ARM64 Linux microVM. Automatically uses the warm VM pool when running (including with `net: true` when `net_allow` is empty).
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -136,9 +136,21 @@ Execute a shell command inside a fresh, hardware-isolated Copy-on-Write ARM64 Li
 | `snapshot` | `string` | No | Frozen snapshot name (defaults to the active default snapshot) |
 | `timeout_secs` | `number` | No | Timeout in seconds (`0.1` to `300`, default `30`) |
 | `net` | `boolean` | No | Enable user-space NAT networking (default `false`) |
+| `net_allow` | `string[]` | No | Egress allowlist rules (domains, wildcards like `*.github.com`, IPs, or CIDRs; blocks LAN/metadata and implies `net: true`) |
 | `stdin` | `string` | No | Optional UTF-8 stdin payload passed to the command |
+| `workdir` | `string` | No | Absolute guest working directory to `cd` into before running the command |
+| `env` | `string[]` | No | Optional `KEY=VALUE` environment variables exported in the guest |
 
 Returns JSON with `exit_code`, `used_pool`, `stdout`, and `stderr`.
+
+#### Stateful Sessions (`cowsh_session_*`)
+
+For multi-step agent workflows (edit code, install dependencies, run tests, inspect diff, commit or discard), use the stateful session tools backed by a private APFS Copy-on-Write clone of a disk-backed snapshot's `base.ext4`:
+
+- `cowsh_session_start`: Clones a disk-backed snapshot (`snapshot`, optional) and returns `{ session_id, snapshot, ram_mib, vcpu_count, disk_path }`.
+- `cowsh_session_exec`: Runs `command` against `session_id` (supports `workdir`, `env`, `net`, `net_allow`, `timeout_secs`, `stdin`), persisting filesystem changes across calls.
+- `cowsh_session_diff`: Returns the pure-Rust `ext4` diff (`added`, `modified`, `deleted`, optional unified `patch: true`) relative to the base snapshot.
+- `cowsh_session_close`: Closes `session_id` and removes its cloned disk, or atomically commits changes back into the base snapshot when `commit: true`. All open sessions are automatically cleaned up when the MCP server exits.
 
 #### `cowsh_matrix`
 

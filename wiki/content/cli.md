@@ -18,11 +18,12 @@ related:
 | `cowsh build [path]` | Build a cached snapshot from a `Cowfile` or `Dockerfile` |
 | `cowsh matrix -- "<cmd>"` | Run a command concurrently across multiple distros or snapshots |
 | `cowsh distro <subcmd>` | Manage Linux distro snapshots (`list`, `create`, `remove`) |
-| `cowsh snapshot <subcmd>` | Manage snapshots (`list`, `info`, `commit`, `delete`) |
+| `cowsh snapshot <subcmd>` | Manage snapshots (`list`, `default`, `inspect`, `verify`, `commit`, `rm`) |
+| `cowsh cache <subcmd>` | Inspect or prune the content-addressed OCI layer cache (`info`, `prune`) |
 | `cowsh disk <subcmd>` | Manage sparse `ext4` disks (`create`, `import`, `resize`, `discard`) |
-| `cowsh diff <disk>` | Diff a session's CoW disk against its parent snapshot |
-| `cowsh pool <subcmd>` | Manage the pre-warmed worker pool (`start`, `stop`, `status`) |
-| `cowsh mcp` | Start the stdio MCP server for AI coding agents |
+| `cowsh diff <base> <clone>` | Diff a session's CoW disk against its parent snapshot |
+| `cowsh pool <subcmd>` | Manage the pre-warmed worker pool (`start`, `stop`, `status`, `exec`) |
+| `cowsh mcp` | Start the stdio MCP server for AI coding agents (stateless + stateful sessions) |
 | `cowsh doctor` | Verify Apple Silicon hypervisor, entitlements, kernel bundle, and pool |
 | `cowsh update` | Update `cowsh` to the latest release |
 | `cowsh uninstall` | Remove `cowsh` (add `--purge` to delete `~/.cowsh`) |
@@ -34,11 +35,12 @@ related:
 | `-s, --snapshot <name>` | `default` | Target snapshot name |
 | `-c, --command <cmd>` | interactive | Execute a non-interactive shell command |
 | `--cold` | `false` | Bypass snapshot thaw and cold-boot the kernel |
-| `--ram <MiB>` | `128` | Guest RAM in MiB (`64` to `16384`) |
+| `-m, --memory <MiB>` | `128` | Guest RAM in MiB (`1` to `16384`) |
 | `--cpus <N>` | `1` | Guest vCPU count (`1` to `8`) |
-| `--net` | `false` | Enable outbound user-space NAT networking |
-| `-p, --port <host:guest>` | none | Forward a macOS localhost port to a guest port (repeatable) |
-| `-v, --volume <host:guest[:ro]>` | none | Bind-mount a host directory over `virtio-fs` (repeatable) |
+| `--net` | `false` | Enable outbound user-space NAT networking (works with warm pool too) |
+| `--net-allow <rule>` | none | Restrict NAT egress to domains/wildcards/IPs/CIDRs; blocks private LAN & metadata (implies `--net`, repeatable) |
+| `-p, --publish <host:guest>` | none | Forward a macOS localhost port to a guest port (implies `--net`, repeatable) |
+| `-v, --volume <host:guest[:ro]>` | none | Sync a host directory into the guest via sparse `ext4` (writes sync back on exit unless `:ro`) |
 | `-w, --workdir <path>` | snapshot default | Set working directory inside the guest |
 | `-e, --env <KEY=VAL>` | none | Set guest environment variable (repeatable) |
 | `--persist` | `false` | Commit disk mutations back to the snapshot on clean exit |

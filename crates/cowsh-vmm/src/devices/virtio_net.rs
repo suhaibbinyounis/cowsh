@@ -2,7 +2,7 @@ use std::io;
 use std::os::fd::RawFd;
 
 use crate::devices::MmioDevice;
-use crate::devices::net_nat::{GUEST_MAC, NetNat};
+use crate::devices::net_nat::{GUEST_MAC, NetNat, NetPolicy};
 use crate::devices::virtio_queue::{Virtqueue, VirtqueueState};
 use crate::memory::GuestMemory;
 
@@ -82,8 +82,16 @@ impl VirtioNet {
     }
 
     pub fn enable_nat(&mut self, port_forwards: &[(u16, u16)]) -> io::Result<()> {
+        self.enable_nat_with_policy(port_forwards, NetPolicy::default())
+    }
+
+    pub fn enable_nat_with_policy(
+        &mut self,
+        port_forwards: &[(u16, u16)],
+        policy: NetPolicy,
+    ) -> io::Result<()> {
         let was_up = self.nat.is_some();
-        self.nat = Some(NetNat::new(port_forwards)?);
+        self.nat = Some(NetNat::with_policy(port_forwards, policy)?);
         if !was_up && self.is_ready() {
             self.interrupt_status |= VIRTIO_MMIO_INT_CONFIG;
         }

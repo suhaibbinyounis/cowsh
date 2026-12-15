@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 
 use cowsh_vmm::snapshot::SnapshotManifest;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OciCacheStats {
+    pub path: PathBuf,
+    pub blob_count: usize,
+    pub total_bytes: u64,
+}
+
 pub struct Store {
     root: PathBuf,
 }
@@ -38,6 +45,69 @@ impl Store {
     }
     pub fn tmp_dir(&self) -> PathBuf {
         self.root.join("tmp")
+    }
+    pub fn oci_cache_dir(&self) -> PathBuf {
+        self.root.join("cache/oci/sha256")
+    }
+
+    pub fn oci_cache_stats(&self) -> io::Result<OciCacheStats> {
+        let dir = self.oci_cache_dir();
+        let mut stats = OciCacheStats {
+            path: dir.clone(),
+            blob_count: 0,
+            total_bytes: 0,
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(stats),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("blob") {
+                stats.blob_count += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn prune_oci_cache(&self) -> io::Result<OciCacheStats> {
+        let dir = self.oci_cache_dir();
+        let mut removed = OciCacheStats {
+            path: dir.clone(),
+            blob_count: 0,
+            total_bytes: 0,
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                removed.blob_count += 1;
+                removed.total_bytes = removed.total_bytes.saturating_add(len);
+            }
+        }
+        Ok(removed)
     }
     pub fn pool_socket(&self, name: &str) -> io::Result<PathBuf> {
         validate_name(name)?;
@@ -215,6 +285,42 @@ mod tests {
 
         store.clear_default_snapshot().unwrap();
         assert!(!store.default_snapshot_file().exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oci_cache_stats_and_prune() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cowsh-store-cache-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let store = Store::with_root(&root);
+
+        let empty = store.oci_cache_stats().unwrap();
+        assert_eq!(empty.blob_count, 0);
+        assert_eq!(empty.total_bytes, 0);
+
+        fs::create_dir_all(store.oci_cache_dir()).unwrap();
+        fs::write(store.oci_cache_dir().join("aaa.blob"), b"hello").unwrap();
+        fs::write(store.oci_cache_dir().join("bbb.blob"), b"world!").unwrap();
+        fs::write(store.oci_cache_dir().join("tmp.part"), b"partial").unwrap();
+
+        let stats = store.oci_cache_stats().unwrap();
+        assert_eq!(stats.blob_count, 2);
+        assert_eq!(stats.total_bytes, 11);
+
+        let pruned = store.prune_oci_cache().unwrap();
+        assert_eq!(pruned.blob_count, 3);
+        assert_eq!(pruned.total_bytes, 18);
+
+        let after = store.oci_cache_stats().unwrap();
+        assert_eq!(after.blob_count, 0);
+        assert_eq!(after.total_bytes, 0);
 
         let _ = fs::remove_dir_all(&root);
     }

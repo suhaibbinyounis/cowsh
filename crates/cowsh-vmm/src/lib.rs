@@ -28,6 +28,8 @@ use cowsh_hv::{
     Gic, MemoryFlags, Reg, Vcpu, VcpuExit, VcpuHandle, Vm, VmConfig, gic_icc_reg, sys_reg,
 };
 
+pub use crate::devices::net_nat::{NetAllowRule, NetPolicy};
+
 use crate::devices::DeviceBus;
 use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
 use crate::exit::{PsciHandler, RunExit, WfiWake, handle_exit};
@@ -1265,6 +1267,7 @@ pub struct WarmFreezeSetup {
     pub wake: WakePacket,
     pub io: RunIo,
     pub publish: Vec<(u16, u16)>,
+    pub net_policy: NetPolicy,
 }
 
 pub struct FreezeOptions {
@@ -1602,14 +1605,15 @@ fn run_warm_setup_until_freeze(
         wake,
         io: io_cfg,
         publish,
+        net_policy,
     } = setup;
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
-    let net_active = wake.net || !publish.is_empty();
+    let net_active = wake.net || !publish.is_empty() || net_policy.is_restricted();
     {
         let mut dev = machine.devices.lock().unwrap();
         dev.vsock.set_sinks(io_cfg.stdout, io_cfg.stderr);
         if net_active {
-            dev.net.enable_nat(&publish)?;
+            dev.net.enable_nat_with_policy(&publish, net_policy)?;
         }
     }
     inject_wake_packet_with_port(machine, &wake, true, 50_001)?;
@@ -1701,6 +1705,29 @@ pub fn cold_boot_and_run_with_options(
     io_cfg: RunIo,
     publish: &[(u16, u16)],
 ) -> io::Result<i32> {
+    cold_boot_and_run_with_net_policy(
+        kernel_image,
+        initrd,
+        ram_size,
+        vcpu_count,
+        wake,
+        io_cfg,
+        publish,
+        NetPolicy::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cold_boot_and_run_with_net_policy(
+    kernel_image: &[u8],
+    initrd: Option<&[u8]>,
+    ram_size: usize,
+    vcpu_count: u32,
+    wake: WakePacket,
+    io_cfg: RunIo,
+    publish: &[(u16, u16)],
+    net_policy: NetPolicy,
+) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
     let cold_disk = if let Some(ref disk_path) = io_cfg.cold_disk {
         let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
@@ -1767,9 +1794,14 @@ pub fn cold_boot_and_run_with_options(
         }
     }
     let vsock_active = machine.devices.lock().unwrap().uart1.vsock_ready();
-    let net_active = wake.net || !publish.is_empty();
+    let net_active = wake.net || !publish.is_empty() || net_policy.is_restricted();
     if net_active {
-        machine.devices.lock().unwrap().net.enable_nat(publish)?;
+        machine
+            .devices
+            .lock()
+            .unwrap()
+            .net
+            .enable_nat_with_policy(publish, net_policy)?;
     }
     inject_wake_packet(&mut machine, &wake, vsock_active)?;
     {
@@ -2052,14 +2084,25 @@ impl PrewarmedVm {
     }
 
     pub fn run_traced_with_net(
-        mut self,
+        self,
         wake: WakePacket,
         io_cfg: RunIo,
         trace_kind: &str,
         publish: &[(u16, u16)],
     ) -> io::Result<(i32, Option<String>)> {
+        self.run_traced_with_net_policy(wake, io_cfg, trace_kind, publish, NetPolicy::default())
+    }
+
+    pub fn run_traced_with_net_policy(
+        mut self,
+        wake: WakePacket,
+        io_cfg: RunIo,
+        trace_kind: &str,
+        publish: &[(u16, u16)],
+        net_policy: NetPolicy,
+    ) -> io::Result<(i32, Option<String>)> {
         let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
-        let net_active = wake.net || !publish.is_empty();
+        let net_active = wake.net || !publish.is_empty() || net_policy.is_restricted();
         if self.trace.is_none()
             && let Some(t0) = io_cfg.trace_startup
         {
@@ -2076,7 +2119,7 @@ impl PrewarmedVm {
                 dev.uart0.set_sink(io_cfg.stdout);
             }
             if net_active {
-                dev.net.enable_nat(publish)?;
+                dev.net.enable_nat_with_policy(publish, net_policy)?;
             } else {
                 dev.net.disable_nat();
             }
@@ -2165,6 +2208,16 @@ pub fn thaw_and_run_with_net(
     io_cfg: RunIo,
     publish: &[(u16, u16)],
 ) -> io::Result<(i32, Option<PathBuf>)> {
+    thaw_and_run_with_net_policy(snapshot_dir, wake, io_cfg, publish, NetPolicy::default())
+}
+
+pub fn thaw_and_run_with_net_policy(
+    snapshot_dir: &Path,
+    wake: WakePacket,
+    io_cfg: RunIo,
+    publish: &[(u16, u16)],
+    net_policy: NetPolicy,
+) -> io::Result<(i32, Option<PathBuf>)> {
     let vm = PrewarmedVm::prepare_with_disk(
         snapshot_dir,
         io_cfg.trace_startup,
@@ -2172,7 +2225,8 @@ pub fn thaw_and_run_with_net(
         io_cfg.keep_disk,
     )?;
     let preserved = vm.preserved_disk_path().map(Path::to_path_buf);
-    let (code, trace_report) = vm.run_traced_with_net(wake, io_cfg, "thaw", publish)?;
+    let (code, trace_report) =
+        vm.run_traced_with_net_policy(wake, io_cfg, "thaw", publish, net_policy)?;
     if let Some(report) = trace_report {
         eprint!("{report}");
     }

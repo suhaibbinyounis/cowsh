@@ -69,7 +69,7 @@ fn main() -> std::io::Result<()> {
 
 ### Automatic Pool Dispatch & Fallback
 
-`Cowsh::exec` uses the warm worker pool automatically whenever `opts.use_pool` is `true`, `opts.keep_disk` is `false`, and networking (`opts.net` / `opts.publish`) is disabled. If no pool is running or all workers are busy, it transparently falls back to an in-process daemonless CoW thaw (`12.8 ms` median on M4).
+`Cowsh::exec` uses the warm worker pool automatically whenever `opts.use_pool` is `true`, `opts.keep_disk` is `false`, `opts.publish` is empty, and `opts.net_allow` is empty (including when `opts.net` is `true`). If no pool is running or all workers are busy, it transparently falls back to an in-process daemonless CoW thaw (`12.8 ms` median on M4).
 
 ### `ExecOptions` & `ExecOutput`
 
@@ -79,6 +79,7 @@ fn main() -> std::io::Result<()> {
 | `ExecOptions::keep_disk` | `bool` | `false` (when `true`, retains the APFS CoW disk clone on exit) |
 | `ExecOptions::use_pool` | `bool` | `true` in `ExecOptions::new()` (set `false` to force direct thaw) |
 | `ExecOptions::net` | `bool` | `false` (enable user-space TCP/UDP/DNS NAT) |
+| `ExecOptions::net_allow` | `Vec<String>` | `[]` (egress allowlist rules: domains, wildcards, IPs, or CIDRs; blocks LAN/metadata and implies `net = true`) |
 | `ExecOptions::publish` | `Vec<(u16, u16)>` | `[]` (`(host_port, guest_port)` localhost bindings) |
 | `ExecOptions::timeout` | `Option<Duration>` | `None` (kills guest cleanly if exceeded) |
 | `ExecOptions::env` | `Option<Vec<String>>` | `None` (`KEY=VALUE` entries exported in guest) |
@@ -258,7 +259,7 @@ fn main() -> std::io::Result<()> {
     cfg.workdir = Some("/workspace".into());
     cfg.copy = Some(MatrixCopySpec {
         host_path: PathBuf::from("."),
-        guest_dest: "/workspace".into(),
+        guest_path: "/workspace".into(),
     });
     cfg.excludes = vec!["target".into(), ".git".into()];
 
@@ -272,10 +273,18 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-## OCI Image Import & Distro Presets
+## OCI Image Import, Layer Cache & Distro Presets
 
-`cowsh_sdk::oci` implements a native ARM64 OCI registry client (Docker Hub, GHCR, and generic OCI registries) with mandatory `sha256:` blob verification and symlink-escaping whiteout rejection:
+`cowsh_sdk::oci` implements a native ARM64 OCI registry client (Docker Hub, GHCR, and private registries via `~/.docker/config.json`) with verified persistent layer caching under `$COWSH_HOME/cache/oci/sha256/`, concurrent downloads, and symlink-escaping whiteout rejection:
 
 - `lookup_distro_preset(name)` resolves built-in presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`) to their canonical image reference, default RAM, and default disk size.
 - `parse_image_ref(raw)` normalizes short names like `python:3.12-alpine` into registry, repository, and tag/digest components.
 - `import_oci_image_to_ext4(...)` pulls the `linux/arm64` manifest, verifies every layer digest with `verify_blob_digest`, applies OCI whiteouts safely, and writes a ready-to-boot sparse `ext4` rootfs.
+- `sdk.cache_info()` and `sdk.cache_prune()` inspect and reclaim cached OCI layer blobs (`OciCacheStats`).
+
+## Python & TypeScript SDKs
+
+Thin zero-dependency clients are also included in the repository under `sdks/`:
+
+- **Python (`sdks/python/`)**: `Cowsh` high-level client plus a direct `CWPL v4` Unix-socket `PoolClient` (using `SCM_RIGHTS` FD passing) for ~2 ms pooled execution.
+- **TypeScript (`sdks/typescript/`)**: Typed Node 18+ `Cowsh` client supporting `exec`, `matrix`, `build`, `poolStatus`/`Start`/`Stop`, and `cacheInfo`/`Prune`.

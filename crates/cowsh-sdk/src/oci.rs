@@ -1,14 +1,20 @@
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cowsh_vmm::ext4::create_ext4_from_dir;
 use cowsh_vmm::sha256::sha256_file_hex;
 use serde_json::Value;
 
+use crate::store::Store;
+
 const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
+const MAX_CONCURRENT_LAYER_PULLS: usize = 4;
 
 /// Built-in curated Linux distribution preset backed by an official `linux/arm64` OCI image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,12 +268,12 @@ pub fn import_oci_image_to_ext4(
 
     let res = (|| -> io::Result<u64> {
         let _ = writeln!(progress, "Resolving OCI image {}...", parsed.display_ref());
-        let token = fetch_registry_token(&parsed)?;
+        let auth = fetch_registry_auth(&parsed)?;
         let manifest_url = format!(
             "https://{}/v2/{}/manifests/{}",
             parsed.registry, parsed.repository, parsed.reference
         );
-        let mut manifest_json = fetch_json_with_token(&manifest_url, token.as_deref())?;
+        let mut manifest_json = fetch_json_with_auth(&manifest_url, auth.as_ref())?;
 
         // If this is a multi-arch index / manifest list, resolve the linux/arm64 manifest.
         if manifest_json.get("manifests").is_some() {
@@ -286,7 +292,7 @@ pub fn import_oci_image_to_ext4(
                 "https://{}/v2/{}/manifests/{digest}",
                 parsed.registry, parsed.repository
             );
-            manifest_json = fetch_json_with_token(&arch_url, token.as_deref())?;
+            manifest_json = fetch_json_with_auth(&arch_url, auth.as_ref())?;
         }
 
         let layers = manifest_json
@@ -302,28 +308,86 @@ pub fn import_oci_image_to_ext4(
                 )
             })?;
 
-        for (idx, layer) in layers.iter().enumerate() {
+        struct LayerSpec {
+            digest: String,
+            size: u64,
+            url: String,
+        }
+        let mut layer_specs = Vec::with_capacity(layers.len());
+        for layer in layers {
             let digest = layer.get("digest").and_then(Value::as_str).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "layer missing digest")
             })?;
             validate_sha256_digest(digest)?;
-            let layer_size = layer.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let _ = writeln!(
-                progress,
-                "  pulling layer {}/{} ({:.1} MiB) {digest}...",
-                idx + 1,
-                layers.len(),
-                layer_size as f64 / (1024.0 * 1024.0)
-            );
-            let blob_path = blobs_dir.join(format!("layer-{idx}.tar"));
-            let blob_url = format!(
+            let size = layer.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let url = format!(
                 "https://{}/v2/{}/blobs/{digest}",
                 parsed.registry, parsed.repository
             );
-            download_blob(&blob_url, token.as_deref(), &blob_path)?;
-            verify_blob_digest(&blob_path, digest)?;
+            layer_specs.push(LayerSpec {
+                digest: digest.to_owned(),
+                size,
+                url,
+            });
+        }
+
+        let (cache_dir, persistent_cache) = resolve_oci_cache_dir(&blobs_dir);
+        type LayerFetchSlot = Option<io::Result<(PathBuf, bool)>>;
+        let results: Mutex<Vec<LayerFetchSlot>> =
+            Mutex::new((0..layer_specs.len()).map(|_| None).collect());
+        let next_idx = AtomicUsize::new(0);
+        let worker_count = layer_specs.len().clamp(1, MAX_CONCURRENT_LAYER_PULLS);
+
+        thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let specs = &layer_specs;
+                let cache = &cache_dir;
+                let auth_ref = auth.as_ref();
+                let next = &next_idx;
+                let out = &results;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= specs.len() {
+                            break;
+                        }
+                        let spec = &specs[idx];
+                        let res = ensure_cached_blob(cache, &spec.url, auth_ref, &spec.digest);
+                        if let Ok(mut guard) = out.lock() {
+                            guard[idx] = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+
+        let fetched = results
+            .into_inner()
+            .map_err(|_| io::Error::other("OCI layer download state poisoned"))?;
+        let mut resolved_blobs = Vec::with_capacity(layer_specs.len());
+        for (idx, item) in fetched.into_iter().enumerate() {
+            let (blob_path, was_cached) = item.ok_or_else(|| {
+                io::Error::other(format!("missing download result for OCI layer {idx}"))
+            })??;
+            resolved_blobs.push((blob_path, was_cached));
+        }
+
+        for (idx, ((blob_path, was_cached), spec)) in
+            resolved_blobs.into_iter().zip(&layer_specs).enumerate()
+        {
+            let action = if was_cached { "cached" } else { "pulled" };
+            let _ = writeln!(
+                progress,
+                "  layer {}/{} ({action}, {:.1} MiB) {}",
+                idx + 1,
+                layer_specs.len(),
+                spec.size as f64 / (1024.0 * 1024.0),
+                spec.digest
+            );
             apply_oci_whiteouts_and_extract_layer(&blob_path, &rootfs_dir)?;
-            let _ = fs::remove_file(&blob_path);
+            if !persistent_cache {
+                let _ = fs::remove_file(&blob_path);
+            }
         }
 
         prepare_distro_rootfs(&rootfs_dir)?;
@@ -394,7 +458,176 @@ fn remove_tree_force(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
-fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RegistryAuth {
+    Bearer(String),
+    Basic(String),
+}
+
+impl RegistryAuth {
+    fn header_value(&self) -> String {
+        match self {
+            Self::Bearer(tok) => format!("Authorization: Bearer {tok}"),
+            Self::Basic(b64) => format!("Authorization: Basic {b64}"),
+        }
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn docker_config_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("DOCKER_CONFIG")
+        && !dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(dir).join("config.json"));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".docker").join("config.json"))
+}
+
+fn registry_lookup_keys(registry: &str) -> Vec<String> {
+    let norm = registry
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let mut keys = vec![
+        norm.to_owned(),
+        format!("https://{norm}"),
+        format!("https://{norm}/v1/"),
+    ];
+    if norm == DOCKER_HUB_REGISTRY || norm == "docker.io" || norm == "index.docker.io" {
+        for alias in [
+            "https://index.docker.io/v1/",
+            "index.docker.io",
+            "docker.io",
+            DOCKER_HUB_REGISTRY,
+        ] {
+            if !keys.iter().any(|k| k == alias) {
+                keys.push(alias.to_owned());
+            }
+        }
+    }
+    keys
+}
+
+fn query_docker_credential_helper(helper: &str, server: &str) -> Option<String> {
+    if helper.is_empty()
+        || !helper
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    let mut child = Command::new(format!("docker-credential-{helper}"))
+        .arg("get")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(server.as_bytes());
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let user = parsed.get("Username").and_then(Value::as_str).unwrap_or("");
+    let secret = parsed.get("Secret").and_then(Value::as_str).unwrap_or("");
+    if user.is_empty() && secret.is_empty() {
+        return None;
+    }
+    Some(base64_encode(format!("{user}:{secret}").as_bytes()))
+}
+
+fn load_docker_basic_auth_from_config(
+    config: &Value,
+    registry: &str,
+    allow_helpers: bool,
+) -> Option<String> {
+    let keys = registry_lookup_keys(registry);
+
+    if allow_helpers && let Some(helpers) = config.get("credHelpers").and_then(Value::as_object) {
+        for key in &keys {
+            if let Some(helper) = helpers.get(key).and_then(Value::as_str)
+                && let Some(b64) = query_docker_credential_helper(helper, key)
+            {
+                return Some(b64);
+            }
+        }
+    }
+
+    if let Some(auths) = config.get("auths").and_then(Value::as_object) {
+        for key in &keys {
+            if let Some(entry) = auths.get(key).and_then(Value::as_object) {
+                if let Some(auth_b64) = entry
+                    .get("auth")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(auth_b64.to_owned());
+                }
+                let user = entry.get("username").and_then(Value::as_str).unwrap_or("");
+                let pass = entry.get("password").and_then(Value::as_str).unwrap_or("");
+                if !user.is_empty() || !pass.is_empty() {
+                    return Some(base64_encode(format!("{user}:{pass}").as_bytes()));
+                }
+            }
+        }
+    }
+
+    if allow_helpers && let Some(store) = config.get("credsStore").and_then(Value::as_str) {
+        for key in &keys {
+            if let Some(b64) = query_docker_credential_helper(store, key) {
+                return Some(b64);
+            }
+        }
+    }
+    None
+}
+
+fn load_docker_basic_auth(registry: &str) -> Option<String> {
+    let path = docker_config_path()?;
+    let bytes = fs::read(path).ok()?;
+    let config: Value = serde_json::from_slice(&bytes).ok()?;
+    load_docker_basic_auth_from_config(&config, registry, true)
+}
+
+fn fetch_registry_auth(parsed: &OciImageRef) -> io::Result<Option<RegistryAuth>> {
+    let basic_auth = load_docker_basic_auth(&parsed.registry);
     let ping_url = format!(
         "https://{}/v2/{}/manifests/{}",
         parsed.registry, parsed.repository, parsed.reference
@@ -428,10 +661,10 @@ fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
         }
     });
     let Some(challenge) = auth_header else {
-        return Ok(None);
+        return Ok(basic_auth.map(RegistryAuth::Basic));
     };
     let Some((realm, service, scope)) = parse_www_authenticate_bearer(&challenge) else {
-        return Ok(None);
+        return Ok(basic_auth.map(RegistryAuth::Basic));
     };
     if !realm.starts_with("https://") {
         return Err(io::Error::new(
@@ -453,9 +686,13 @@ fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
     token_url.push_str("scope=");
     token_url.push_str(&scope_val);
 
-    let tok_out = Command::new("curl")
-        .args(["-fsSL", "--", &token_url])
-        .output()?;
+    let mut tok_cmd = Command::new("curl");
+    tok_cmd.args(["-fsSL"]);
+    if let Some(ref b64) = basic_auth {
+        tok_cmd.args(["-H", &format!("Authorization: Basic {b64}")]);
+    }
+    tok_cmd.args(["--", &token_url]);
+    let tok_out = tok_cmd.output()?;
     if !tok_out.status.success() {
         return Err(io::Error::other(format!(
             "failed to obtain OCI bearer token: {}",
@@ -468,15 +705,15 @@ fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
         .get("token")
         .or_else(|| body.get("access_token"))
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(|t| RegistryAuth::Bearer(t.to_owned()));
     Ok(token)
 }
 
-fn fetch_json_with_token(url: &str, token: Option<&str>) -> io::Result<Value> {
+fn fetch_json_with_auth(url: &str, auth: Option<&RegistryAuth>) -> io::Result<Value> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL", "-H", &format!("Accept: {ACCEPT_MANIFEST_HEADERS}")]);
-    if let Some(tok) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    if let Some(a) = auth {
+        cmd.args(["-H", &a.header_value()]);
     }
     cmd.arg("--").arg(url);
     let output = cmd.output()?;
@@ -490,11 +727,56 @@ fn fetch_json_with_token(url: &str, token: Option<&str>) -> io::Result<Value> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn download_blob(url: &str, token: Option<&str>, dest: &Path) -> io::Result<()> {
+fn resolve_oci_cache_dir(fallback_dir: &Path) -> (PathBuf, bool) {
+    if let Ok(store) = Store::open() {
+        let dir = store.oci_cache_dir();
+        if fs::create_dir_all(&dir).is_ok() {
+            return (dir, true);
+        }
+    }
+    (fallback_dir.to_path_buf(), false)
+}
+
+/// Returns the content-addressed cache file path for a verified `sha256:<hex>` OCI layer.
+pub fn cached_blob_path(cache_dir: &Path, digest: &str) -> io::Result<PathBuf> {
+    let hex = validate_sha256_digest(digest)?;
+    Ok(cache_dir.join(format!("{hex}.blob")))
+}
+
+fn ensure_cached_blob(
+    cache_dir: &Path,
+    url: &str,
+    auth: Option<&RegistryAuth>,
+    digest: &str,
+) -> io::Result<(PathBuf, bool)> {
+    let hex = validate_sha256_digest(digest)?;
+    let final_path = cache_dir.join(format!("{hex}.blob"));
+    if final_path.is_file() {
+        if verify_blob_digest(&final_path, digest).is_ok() {
+            return Ok((final_path, true));
+        }
+        let _ = fs::remove_file(&final_path);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = cache_dir.join(format!(".{hex}.tmp-{}-{nanos}", std::process::id()));
+    if let Err(err) =
+        download_blob(url, auth, &tmp_path).and_then(|()| verify_blob_digest(&tmp_path, digest))
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    fs::rename(&tmp_path, &final_path)?;
+    Ok((final_path, false))
+}
+
+fn download_blob(url: &str, auth: Option<&RegistryAuth>, dest: &Path) -> io::Result<()> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL"]);
-    if let Some(tok) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    if let Some(a) = auth {
+        cmd.args(["-H", &a.header_value()]);
     }
     cmd.arg("-o").arg(dest).arg("--").arg(url);
     let output = cmd.output()?;
@@ -899,5 +1181,55 @@ mod tests {
         assert!(validate_sha256_digest("sha256:not-hex").is_err());
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cached_blob_path_validates_digest_and_reuses_verified_cache_entry() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("cowsh-oci-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let blob_path = cached_blob_path(&cache_dir, digest).unwrap();
+        assert_eq!(
+            blob_path,
+            cache_dir.join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.blob")
+        );
+        assert!(cached_blob_path(&cache_dir, "sha256:invalid").is_err());
+
+        fs::write(&blob_path, b"abc").unwrap();
+        let (resolved, was_cached) = ensure_cached_blob(&cache_dir, "", None, digest).unwrap();
+        assert!(was_cached);
+        assert_eq!(resolved, blob_path);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn loads_docker_config_basic_auth_and_encodes_base64() {
+        assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+
+        let cfg = serde_json::json!({
+            "auths": {
+                "ghcr.io": { "auth": "dXNlcjpwYXNz" },
+                "index.docker.io": { "username": "alice", "password": "s3cr3t" }
+            }
+        });
+        assert_eq!(
+            load_docker_basic_auth_from_config(&cfg, "ghcr.io", false).as_deref(),
+            Some("dXNlcjpwYXNz")
+        );
+        assert_eq!(
+            load_docker_basic_auth_from_config(&cfg, DOCKER_HUB_REGISTRY, false).as_deref(),
+            Some(base64_encode(b"alice:s3cr3t").as_str())
+        );
+        assert_eq!(
+            load_docker_basic_auth_from_config(&cfg, "quay.io", false),
+            None
+        );
     }
 }

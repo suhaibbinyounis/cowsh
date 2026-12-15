@@ -1130,7 +1130,7 @@ pub fn validate_manifest_compat(
         )));
     }
     let current_vmm = env!("CARGO_PKG_VERSION");
-    if manifest.vmm_version != current_vmm {
+    if !vmm_versions_compatible(&manifest.vmm_version, current_vmm) {
         return Err(invalid(format!(
             "snapshot was created by cowsh {} (current VMM is {current_vmm}); rebuild with `cowsh freeze <name> --force`",
             manifest.vmm_version
@@ -1273,6 +1273,28 @@ fn sync_dir(path: &Path) -> io::Result<()> {
         let _ = dir_file.sync_all();
     }
     Ok(())
+}
+
+/// Allows patch-level VMM upgrades (same `major.minor`) to keep using existing snapshots
+/// whenever `format_version`, `device_layout_version`, and GIC topology remain compatible.
+fn vmm_versions_compatible(snapshot_ver: &str, current_ver: &str) -> bool {
+    if snapshot_ver == current_ver {
+        return true;
+    }
+    let parse_major_minor = |v: &str| -> Option<(u64, u64)> {
+        let core = v.split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        Some((major, minor))
+    };
+    match (
+        parse_major_minor(snapshot_ver),
+        parse_major_minor(current_ver),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -1621,7 +1643,15 @@ mod tests {
         other_gic.distributor_size += 4096;
         assert!(read_snapshot_with_gic(&snap_dir, Some(&other_gic)).is_err());
 
-        // Incompatible VMM version in manifest is rejected cleanly.
+        // Patch-level VMM bump in the same major.minor series remains compatible.
+        let mut patch_manifest = manifest.clone();
+        let mut parts = env!("CARGO_PKG_VERSION").split('.');
+        let major = parts.next().unwrap();
+        let minor = parts.next().unwrap();
+        patch_manifest.vmm_version = format!("{major}.{minor}.99");
+        assert!(validate_manifest_compat(&patch_manifest, Some(&gic)).is_ok());
+
+        // Incompatible major/minor VMM version in manifest is rejected cleanly.
         let mut tampered_manifest = manifest.clone();
         tampered_manifest.vmm_version = "0.0.1".to_owned();
         assert!(validate_manifest_compat(&tampered_manifest, Some(&gic)).is_err());

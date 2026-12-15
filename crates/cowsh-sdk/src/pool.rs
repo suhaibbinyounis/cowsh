@@ -35,6 +35,7 @@ const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(250);
 const EXEC_FLAG_STDIN: u8 = 1 << 0;
 const EXEC_FLAG_SIGNAL_FD: u8 = 1 << 1;
 const EXEC_FLAG_RESIZE_FD: u8 = 1 << 2;
+const EXEC_FLAG_NET: u8 = 1 << 3;
 
 const TRACE_CLIENT_TICKS_OFFSET: usize = 21;
 const TRACE_COORD_RECV_TICKS_OFFSET: usize = 29;
@@ -159,6 +160,7 @@ struct ExecRequest {
     rows: u16,
     cols: u16,
     enable_stdin: bool,
+    net: bool,
     has_signal_fd: bool,
     has_resize_fd: bool,
     timeout: Option<Duration>,
@@ -187,6 +189,9 @@ impl ExecRequest {
         }
         if self.has_resize_fd {
             flags |= EXEC_FLAG_RESIZE_FD;
+        }
+        if self.net {
+            flags |= EXEC_FLAG_NET;
         }
         let mut out = Vec::with_capacity(64 + cmd_bytes.len());
         out.extend_from_slice(POOL_MAGIC);
@@ -241,7 +246,9 @@ impl ExecRequest {
         let _rows = take(&mut buf, 2)?;
         let _cols = take(&mut buf, 2)?;
         let flags = take(&mut buf, 1)?[0];
-        if (flags & !(EXEC_FLAG_STDIN | EXEC_FLAG_SIGNAL_FD | EXEC_FLAG_RESIZE_FD)) != 0 {
+        if (flags & !(EXEC_FLAG_STDIN | EXEC_FLAG_SIGNAL_FD | EXEC_FLAG_RESIZE_FD | EXEC_FLAG_NET))
+            != 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid pool exec flags",
@@ -292,6 +299,7 @@ impl ExecRequest {
         let cols = u16::from_le_bytes(take(&mut buf, 2)?.try_into().unwrap());
         let flags = take(&mut buf, 1)?[0];
         let enable_stdin = (flags & EXEC_FLAG_STDIN) != 0;
+        let net = (flags & EXEC_FLAG_NET) != 0;
         let has_signal_fd = (flags & EXEC_FLAG_SIGNAL_FD) != 0;
         let has_resize_fd = (flags & EXEC_FLAG_RESIZE_FD) != 0;
         let timeout_ms = u64::from_le_bytes(take(&mut buf, 8)?.try_into().unwrap());
@@ -324,6 +332,7 @@ impl ExecRequest {
             rows,
             cols,
             enable_stdin,
+            net,
             has_signal_fd,
             has_resize_fd,
             timeout,
@@ -2142,7 +2151,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         unix_sec,
         unix_nsec,
         mode: req.mode,
-        net: false,
+        net: req.net,
         rows: req.rows,
         cols: req.cols,
         command: req.command,
@@ -2722,6 +2731,45 @@ pub fn try_exec(
     timeout: Option<Duration>,
     trace_startup: bool,
 ) -> io::Result<Option<ExecOutcome>> {
+    try_exec_with_net(
+        store,
+        snapshot_name,
+        mode,
+        command,
+        rows,
+        cols,
+        env,
+        stdin_fd,
+        stdout_fd,
+        stderr_fd,
+        enable_stdin,
+        false,
+        signal_fd,
+        resize_fd,
+        timeout,
+        trace_startup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_exec_with_net(
+    store: &Store,
+    snapshot_name: &str,
+    mode: WakeMode,
+    command: &str,
+    rows: u16,
+    cols: u16,
+    env: &[String],
+    stdin_fd: RawFd,
+    stdout_fd: RawFd,
+    stderr_fd: RawFd,
+    enable_stdin: bool,
+    net: bool,
+    signal_fd: Option<RawFd>,
+    resize_fd: Option<RawFd>,
+    timeout: Option<Duration>,
+    trace_startup: bool,
+) -> io::Result<Option<ExecOutcome>> {
     if unsafe { libc::fcntl(stdin_fd, libc::F_GETFD) } < 0
         || unsafe { libc::fcntl(stdout_fd, libc::F_GETFD) } < 0
         || unsafe { libc::fcntl(stderr_fd, libc::F_GETFD) } < 0
@@ -2740,6 +2788,7 @@ pub fn try_exec(
         stdout_fd,
         stderr_fd,
         enable_stdin,
+        net,
         signal_fd,
         resize_fd,
         timeout,
@@ -2772,6 +2821,7 @@ impl PoolClient {
             rows: 24,
             cols: 80,
             enable_stdin: false,
+            net: false,
             has_signal_fd: false,
             has_resize_fd: false,
             timeout: None,
@@ -2831,6 +2881,7 @@ impl PoolClient {
             stdout_fd,
             stderr_fd,
             enable_stdin,
+            false,
             None,
             None,
             timeout,
@@ -2851,6 +2902,7 @@ fn exec_via_socket(
     stdout_fd: RawFd,
     stderr_fd: RawFd,
     enable_stdin: bool,
+    net: bool,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
     timeout: Option<Duration>,
@@ -2863,6 +2915,7 @@ fn exec_via_socket(
         rows,
         cols,
         enable_stdin,
+        net,
         has_signal_fd: signal_fd.is_some(),
         has_resize_fd: resize_fd.is_some(),
         timeout,
@@ -3074,6 +3127,7 @@ mod tests {
             rows: 40,
             cols: 120,
             enable_stdin: true,
+            net: true,
             has_signal_fd: true,
             has_resize_fd: false,
             timeout: Some(Duration::from_millis(2500)),
@@ -3087,6 +3141,7 @@ mod tests {
         let encoded = req.encode_frame().unwrap();
         let (op, body) = decode_header(&encoded).unwrap();
         assert_eq!(op, OP_EXEC);
+        assert_eq!(ExecRequest::validate_payload(body).unwrap(), 5);
         assert_eq!(ExecRequest::decode_payload(body).unwrap(), req);
     }
 
@@ -3103,6 +3158,7 @@ mod tests {
             rows: 24,
             cols: 80,
             enable_stdin: false,
+            net: false,
             has_signal_fd: false,
             has_resize_fd: false,
             timeout: None,
@@ -3149,6 +3205,7 @@ mod tests {
             rows: 24,
             cols: 80,
             enable_stdin: false,
+            net: false,
             has_signal_fd: false,
             has_resize_fd: false,
             timeout: None,

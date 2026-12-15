@@ -91,8 +91,140 @@ struct ForwardListener {
     guest_port: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetAllowRule {
+    Ip(Ipv4Addr),
+    Cidr { network: u32, mask: u32 },
+    Domain(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetPolicy {
+    pub allow: Vec<NetAllowRule>,
+    pub block_private_lan: bool,
+}
+
+impl NetPolicy {
+    pub fn from_allowlist(entries: &[String]) -> io::Result<Self> {
+        if entries.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut allow = Vec::with_capacity(entries.len());
+        for raw in entries {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--net-allow entry cannot be empty",
+                ));
+            }
+            if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
+                let ip: Ipv4Addr = ip_str.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid CIDR IPv4 address '{trimmed}'"),
+                    )
+                })?;
+                let prefix: u32 = prefix_str.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid CIDR prefix length '{trimmed}'"),
+                    )
+                })?;
+                if prefix > 32 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("CIDR prefix length out of range (0..=32): '{trimmed}'"),
+                    ));
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                let network = u32::from(ip) & mask;
+                allow.push(NetAllowRule::Cidr { network, mask });
+            } else if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+                allow.push(NetAllowRule::Ip(ip));
+            } else {
+                let normalized = trimmed.trim_end_matches('.').to_ascii_lowercase();
+                let host_part = normalized.strip_prefix("*.").unwrap_or(&normalized);
+                if host_part.is_empty()
+                    || host_part.starts_with('.')
+                    || host_part.ends_with('.')
+                    || host_part.contains("..")
+                    || !host_part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid --net-allow rule '{trimmed}'"),
+                    ));
+                }
+                allow.push(NetAllowRule::Domain(normalized));
+            }
+        }
+        Ok(Self {
+            allow,
+            block_private_lan: true,
+        })
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        !self.allow.is_empty() || self.block_private_lan
+    }
+
+    fn matches_explicit_ip(&self, ip: Ipv4Addr) -> bool {
+        let bits = u32::from(ip);
+        self.allow.iter().any(|rule| match rule {
+            NetAllowRule::Ip(allowed) => *allowed == ip,
+            NetAllowRule::Cidr { network, mask } => (bits & *mask) == *network,
+            NetAllowRule::Domain(_) => false,
+        })
+    }
+
+    fn matches_domain(&self, name: &str) -> bool {
+        let lowered = name.trim_end_matches('.').to_ascii_lowercase();
+        if lowered.is_empty() {
+            return false;
+        }
+        self.allow.iter().any(|rule| match rule {
+            NetAllowRule::Domain(pattern) => domain_matches(pattern, &lowered),
+            _ => false,
+        })
+    }
+}
+
+fn domain_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        host == suffix
+            || (host.len() > suffix.len()
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+    } else {
+        host == pattern
+    }
+}
+
+pub fn is_private_or_metadata_ip(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_link_local()
+        || a == 0
+        || a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+const MAX_RESOLVED_ALLOW_IPS: usize = 1024;
+const RESOLVED_ALLOW_TTL: Duration = Duration::from_secs(600);
+
 pub struct NetNat {
     host_dns: Ipv4Addr,
+    policy: NetPolicy,
+    allowed_resolved_ips: HashMap<Ipv4Addr, Instant>,
     rx_frames: VecDeque<Vec<u8>>,
     tcp_conns: HashMap<TcpKey, TcpConn>,
     udp_flows: HashMap<UdpKey, UdpFlow>,
@@ -104,6 +236,10 @@ pub struct NetNat {
 
 impl NetNat {
     pub fn new(port_forwards: &[(u16, u16)]) -> io::Result<Self> {
+        Self::with_policy(port_forwards, NetPolicy::default())
+    }
+
+    pub fn with_policy(port_forwards: &[(u16, u16)], policy: NetPolicy) -> io::Result<Self> {
         let mut forwards = Vec::with_capacity(port_forwards.len());
         for &(host_port, guest_port) in port_forwards {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, host_port))?;
@@ -115,6 +251,8 @@ impl NetNat {
         }
         Ok(Self {
             host_dns: discover_host_dns(),
+            policy,
+            allowed_resolved_ips: HashMap::new(),
             rx_frames: VecDeque::new(),
             tcp_conns: HashMap::with_capacity(16),
             udp_flows: HashMap::with_capacity(16),
@@ -123,6 +261,57 @@ impl NetNat {
             seq_seed: 0x1020_3040,
             ip_ident: 1,
         })
+    }
+
+    fn is_egress_allowed(&self, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
+        if !self.policy.is_restricted() {
+            return true;
+        }
+        if dst_ip == DNS_IP && dst_port == 53 {
+            return true;
+        }
+        if self.policy.matches_explicit_ip(dst_ip) {
+            return true;
+        }
+        if self.policy.block_private_lan
+            && (is_private_or_metadata_ip(dst_ip) || dst_ip == GATEWAY_IP || dst_ip == DNS_IP)
+        {
+            return false;
+        }
+        if self.policy.allow.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        self.allowed_resolved_ips
+            .get(&dst_ip)
+            .is_some_and(|&exp| exp > now)
+    }
+
+    fn snoop_dns_response(&mut self, payload: &[u8]) {
+        if self.policy.allow.is_empty() {
+            return;
+        }
+        let Some((qname, addrs)) = parse_dns_a_records(payload) else {
+            return;
+        };
+        if !self.policy.matches_domain(&qname) {
+            return;
+        }
+        let now = Instant::now();
+        let expiry = now + RESOLVED_ALLOW_TTL;
+        if self.allowed_resolved_ips.len() >= MAX_RESOLVED_ALLOW_IPS {
+            self.allowed_resolved_ips.retain(|_, exp| *exp > now);
+        }
+        for ip in addrs {
+            if self.policy.block_private_lan && is_private_or_metadata_ip(ip) {
+                continue;
+            }
+            if self.allowed_resolved_ips.len() < MAX_RESOLVED_ALLOW_IPS
+                || self.allowed_resolved_ips.contains_key(&ip)
+            {
+                self.allowed_resolved_ips.insert(ip, expiry);
+            }
+        }
     }
 
     pub fn push_poll_fds(&self, out: &mut Vec<libc::pollfd>) {
@@ -302,6 +491,15 @@ impl NetNat {
         if src_ip != GUEST_IP || dst_ip.is_broadcast() || dst_ip.is_multicast() {
             return;
         }
+        if !self.is_egress_allowed(dst_ip, dst_port) {
+            if trace_net_enabled() {
+                eprintln!(
+                    "[cowsh-net] udp policy reject {}:{} -> {}:{}",
+                    GUEST_IP, src_port, dst_ip, dst_port
+                );
+            }
+            return;
+        }
 
         let key = UdpKey {
             guest_port: src_port,
@@ -437,6 +635,9 @@ impl NetNat {
                 }
             }
             for payload in responses {
+                if key.remote_ip == DNS_IP && key.remote_port == 53 {
+                    self.snoop_dns_response(&payload);
+                }
                 let udp = build_udp_segment(
                     key.remote_ip,
                     GUEST_IP,
@@ -676,7 +877,11 @@ impl NetNat {
             self.send_tcp_rst(key, ack, seq.wrapping_add(payload.len() as u32));
             return;
         }
-        if self.tcp_conns.len() >= MAX_TCP_CONNS || dst_ip.is_multicast() || dst_ip.is_broadcast() {
+        if self.tcp_conns.len() >= MAX_TCP_CONNS
+            || dst_ip.is_multicast()
+            || dst_ip.is_broadcast()
+            || !self.is_egress_allowed(dst_ip, dst_port)
+        {
             if trace_net_enabled() {
                 eprintln!(
                     "[cowsh-net] tcp reject {}:{} -> {}:{} (active={})",
@@ -1084,17 +1289,163 @@ fn connect_nonblock_tcp(ip: Ipv4Addr, port: u16) -> io::Result<(OwnedFd, bool)> 
 }
 
 fn discover_host_dns() -> Ipv4Addr {
-    if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("nameserver")
-                && let Ok(ip) = rest.trim().parse::<Ipv4Addr>()
-            {
-                return ip;
+    let mut loopback_fallback = None;
+    if let Ok(text) = fs::read_to_string("/etc/resolv.conf")
+        && let Some(ip) = parse_resolv_conf_dns(&text)
+    {
+        if !ip.is_loopback() {
+            return ip;
+        }
+        loopback_fallback = Some(ip);
+    }
+    if let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--dns")
+        .output()
+        && output.status.success()
+        && let Ok(text) = std::str::from_utf8(&output.stdout)
+        && let Some(ip) = parse_scutil_dns(text)
+    {
+        return ip;
+    }
+    loopback_fallback.unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
+}
+
+fn parse_resolv_conf_dns(text: &str) -> Option<Ipv4Addr> {
+    let mut loopback = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("nameserver")
+            && let Some(token) = rest.split_whitespace().next()
+            && let Ok(ip) = token.parse::<Ipv4Addr>()
+            && !ip.is_unspecified()
+        {
+            if !ip.is_loopback() {
+                return Some(ip);
+            }
+            if loopback.is_none() {
+                loopback = Some(ip);
             }
         }
     }
-    Ipv4Addr::new(1, 1, 1, 1)
+    loopback
+}
+
+fn parse_scutil_dns(text: &str) -> Option<Ipv4Addr> {
+    let mut loopback = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("nameserver[")
+            && let Some((_, addr)) = rest.split_once(':')
+            && let Ok(ip) = addr.trim().parse::<Ipv4Addr>()
+            && !ip.is_unspecified()
+        {
+            if !ip.is_loopback() {
+                return Some(ip);
+            }
+            if loopback.is_none() {
+                loopback = Some(ip);
+            }
+        }
+    }
+    loopback
+}
+
+fn decode_dns_name(pkt: &[u8], offset: &mut usize) -> Option<String> {
+    let mut name = String::new();
+    let mut cur = *offset;
+    let mut jumped = false;
+    let mut jumps = 0usize;
+    loop {
+        let &len = pkt.get(cur)?;
+        if len == 0 {
+            if !jumped {
+                *offset = cur + 1;
+            }
+            break;
+        }
+        if (len & 0xc0) == 0xc0 {
+            let &next = pkt.get(cur + 1)?;
+            let ptr = (usize::from(len & 0x3f) << 8) | usize::from(next);
+            if ptr >= pkt.len() || jumps >= 16 {
+                return None;
+            }
+            if !jumped {
+                *offset = cur + 2;
+                jumped = true;
+            }
+            cur = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xc0) != 0 {
+            return None;
+        }
+        let label_len = usize::from(len);
+        let start = cur + 1;
+        let end = start + label_len;
+        let label = std::str::from_utf8(pkt.get(start..end)?).ok()?;
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&label.to_ascii_lowercase());
+        cur = end;
+        if !jumped {
+            *offset = cur;
+        }
+    }
+    Some(name)
+}
+
+fn parse_dns_a_records(pkt: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    // QR=1 (response), RCODE=0 (NOERROR)
+    if (pkt[2] & 0x80) == 0 || (pkt[3] & 0x0f) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    if qdcount == 0 || ancount == 0 {
+        return None;
+    }
+    let mut off = 12usize;
+    let qname = decode_dns_name(pkt, &mut off)?;
+    off = off.checked_add(4)?; // qtype + qclass
+    if off > pkt.len() {
+        return None;
+    }
+    for _ in 1..qdcount {
+        let _ = decode_dns_name(pkt, &mut off)?;
+        off = off.checked_add(4)?;
+        if off > pkt.len() {
+            return None;
+        }
+    }
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        let _ = decode_dns_name(pkt, &mut off)?;
+        if off + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]));
+        off += 10;
+        if off + rdlen > pkt.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            ips.push(Ipv4Addr::new(
+                pkt[off],
+                pkt[off + 1],
+                pkt[off + 2],
+                pkt[off + 3],
+            ));
+        }
+        off += rdlen;
+    }
+    Some((qname, ips))
 }
 
 fn sum_16bit_words(data: &[u8]) -> u32 {
@@ -1412,5 +1763,75 @@ mod tests {
         assert!(!nat.tcp_conns.contains_key(&key));
         let rst = nat.pop_rx_frame().expect("expected RST on timeout");
         assert_ne!(rst[ETH_HDR_LEN + 33] & TCP_RST, 0);
+    }
+
+    #[test]
+    fn dns_parsers_prefer_non_loopback_ipv4_and_handle_scutil() {
+        let resolv =
+            "# comment\nnameserver ::1\nnameserver 127.0.0.1\nnameserver 8.8.8.8 # google\n";
+        assert_eq!(
+            parse_resolv_conf_dns(resolv),
+            Some(Ipv4Addr::new(8, 8, 8, 8))
+        );
+
+        let resolv_loopback_only = "nameserver 127.0.0.53\n";
+        assert_eq!(
+            parse_resolv_conf_dns(resolv_loopback_only),
+            Some(Ipv4Addr::new(127, 0, 0, 53))
+        );
+
+        let scutil = "DNS configuration\nresolver #1\n  nameserver[0] : fe80::1\n  nameserver[1] : 192.168.1.1\n";
+        assert_eq!(
+            parse_scutil_dns(scutil),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
+    }
+
+    #[test]
+    fn net_policy_blocks_lan_metadata_and_allows_dns_snooped_domain() {
+        let policy = NetPolicy::from_allowlist(&[
+            "*.github.com".to_owned(),
+            "1.1.1.1".to_owned(),
+            "203.0.113.0/24".to_owned(),
+        ])
+        .unwrap();
+        assert!(policy.block_private_lan);
+
+        let mut nat = NetNat::with_policy(&[], policy).unwrap();
+        // DNS to 10.0.2.3:53 is always allowed.
+        assert!(nat.is_egress_allowed(DNS_IP, 53));
+        // Explicit IP and CIDR allowed.
+        assert!(nat.is_egress_allowed(Ipv4Addr::new(1, 1, 1, 1), 443));
+        assert!(nat.is_egress_allowed(Ipv4Addr::new(203, 0, 113, 42), 80));
+        // Private LAN and cloud metadata blocked.
+        assert!(!nat.is_egress_allowed(Ipv4Addr::new(169, 254, 169, 254), 80));
+        assert!(!nat.is_egress_allowed(Ipv4Addr::new(192, 168, 1, 10), 80));
+        assert!(!nat.is_egress_allowed(Ipv4Addr::new(127, 0, 0, 1), 8080));
+        assert!(!nat.is_egress_allowed(GATEWAY_IP, 8080));
+        // Unlisted public IP blocked until DNS resolves an allowed domain to it.
+        let gh_ip = Ipv4Addr::new(140, 82, 114, 4);
+        assert!(!nat.is_egress_allowed(gh_ip, 443));
+
+        // Synthesize DNS A response for api.github.com -> 140.82.114.4 + rebinding attempt 169.254.169.254.
+        let mut dns = vec![
+            0x12, 0x34, 0x81, 0x80, // id, QR=1, NOERROR
+            0x00, 0x01, 0x00, 0x02, // qdcount=1, ancount=2
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        // question: api.github.com
+        dns.extend_from_slice(&[
+            3, b'a', b'p', b'i', 6, b'g', b'i', b't', b'h', b'u', b'b', 3, b'c', b'o', b'm', 0,
+        ]);
+        dns.extend_from_slice(&[0, 1, 0, 1]); // A IN
+        // answer 1: pointer 0xc00c -> 140.82.114.4
+        dns.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 140, 82, 114, 4]);
+        // answer 2: pointer 0xc00c -> 169.254.169.254 (must be ignored by private/metadata filter)
+        dns.extend_from_slice(&[
+            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 169, 254, 169, 254,
+        ]);
+
+        nat.snoop_dns_response(&dns);
+        assert!(nat.is_egress_allowed(gh_ip, 443));
+        assert!(!nat.is_egress_allowed(Ipv4Addr::new(169, 254, 169, 254), 80));
     }
 }
