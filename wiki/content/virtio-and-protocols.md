@@ -1,7 +1,7 @@
 ---
 title: VirtIO Devices & Host-Guest Protocols
 subtitle: VirtIO-MMIO vsock, blk, and net user-space NAT devices, bounded queues, separated stdout/stderr framing, signals, M1 PL011 fallback, and CWPL v4
-applies_to: cowsh v0.3.0
+applies_to: cowsh v0.4.0
 platform: VirtIO-MMIO v2 + ARM PL011
 crates: crates/cowsh-vmm/src/{protocol.rs, devices/} · crates/cowsh-sdk/src/pool.rs
 protocol: VS_FRAME (1..8) · COWSHWK1 · CWPL v4

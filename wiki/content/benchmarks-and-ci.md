@@ -1,7 +1,7 @@
 ---
 title: Benchmarks, Tracing & CI Boundaries
 subtitle: Apple M4 v0.3.0 latency numbers, --trace-startup stage profiler, pool lifecycle economics, and hosted CI vs. hardware HV boundaries
-applies_to: cowsh v0.3.0 · Linux 6.12.11
+applies_to: cowsh v0.4.0 · Linux 6.12.11
 platform: Apple M4 · macOS 27.2.1 (26B131)
 crates: crates/cowsh-cli/src/main.rs · scripts/{bench.sh, pool-lifecycle-bench.py}
 protocol: cowsh bench · --trace-startup
