@@ -226,7 +226,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 - Warm runtime freezing & branching (`cowsh freeze --from-running` and `--from-snapshot BASE`), keeping setup files, packages, and resident processes ready in RAM across interactive or `-c` scripted provisioning.
 - VirtIO-MMIO v2 `virtio-vsock` transport (`port 1024`) with binary-clean `stdin`, separated `stdout`/`stderr`, exact guest exit codes, timeouts, signal forwarding (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`), and `SIGWINCH` PTY window resize (falling back transparently on M1 kernels).
 - VirtIO-MMIO v2 `virtio-blk` with a built-in pure-Rust sparse `ext4` formatter, directory importer, and resizer (`cowsh disk create`, `cowsh disk import`, `cowsh disk resize`, `cowsh freeze --disk` / `--disk-size` / `--image`), per-run APFS `fclonefileat(2)` CoW cloning, `--keep-disk` clone preservation, host directory sharing (`-v HOST:GUEST[:ro]`), automatic `/mnt` data vs `chroot` rootfs detection, and pure-Rust `cowsh diff` / `cowsh snapshot commit` / `cowsh disk discard` workflows.
-- Zero-dependency OCI Registry v2 image import (`cowsh freeze <name> --image alpine:3.20`) with Bearer auth, `linux/arm64` manifest selection, and OCI whiteout extraction into sparse `ext4` images.
+- First-class Linux distro snapshots (`cowsh distro list|create|rm`, `-d`/`--distro`, `--persist`) with curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`), zero-dependency OCI Registry v2 pulling (`cowsh freeze <name> --image ...`), `/dev/shm` + loopback + `apt` sandbox ergonomics, interactive `bash`/`ash` preference, and clean-exit auto-commit via `--persist`.
 - Native MCP stdio server (`cowsh mcp`, JSON-RPC 2.0) exposing `cowsh_exec`, `cowsh_list_snapshots`, and `cowsh_pool_status` for AI agents and IDE clients.
 - Opt-in VirtIO-MMIO v2 `virtio-net` (`--net`, `-p HOST:GUEST`) backed by a pure-Rust user-space NAT (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`, up to 512 TCP connections and 256 UDP flows, optional `COWSH_TRACE_NET=1` diagnostics) with default offline isolation and zero elevated entitlements.
 - Optional pre-warmed worker pool (`CWPL` v4) with `SCM_RIGHTS` descriptor passing (`stdin`/`stdout`/`stderr`/cancel/signal/resize), nonblocking coordinator handshakes, worker replacement, cancellation/crash recovery, batch execution, and daemonless fallback.
@@ -247,10 +247,15 @@ cowsh freeze app-branch --from-snapshot app-warm -c "sleep 30 &"
 cowsh --net -c "ip -4 addr show dev eth0"
 cowsh -s app-warm -p 8080:80 -c "busybox httpd -f -p 80"
 
-# Host directory sharing (-v / --volume) & OCI image import
+# First-class Linux distros, persistent package installs, host volumes & MCP
+cowsh distro list                                   # List built-in ARM64 distro presets
+cowsh distro create alpine                          # Pull alpine:3.21 into sparse ext4 & freeze
+cowsh distro create ubuntu                          # Pull ubuntu:24.04 (512 MiB RAM, 4 GiB sparse ext4)
+cowsh -d ubuntu --net --persist -c "apt-get update && apt-get install -y curl"
+cowsh -d ubuntu                                     # Instant interactive bash shell with curl baked in
 cowsh -v ./project:/workspace -c "ls /workspace && echo done > /workspace/out.txt"
 cowsh -v ./project:/app:ro -c "cat /app/out.txt"    # Read-only mount; host stays untouched
-cowsh freeze alpine --image alpine:3.20             # Pull linux/arm64 OCI image into sparse ext4 & freeze
+cowsh freeze custom --image ghcr.io/org/img:tag     # Pull any linux/arm64 OCI image into sparse ext4
 cowsh mcp                                           # Start JSON-RPC 2.0 MCP stdio server for AI agents
 
 # Writable CoW ext4 disks, import/resize, diff inspection & atomic commit

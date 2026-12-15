@@ -59,16 +59,20 @@ cowsh -v ./project:/app:ro -c "cat /app/out.txt"   # Read-only: host directory s
 
 Under the hood, `cowsh` packs the host directory into a sparse `ext4` baseline, creates an APFS `clonefile(2)` working copy, mounts it at `/mnt` (symlinking custom guest paths like `/app` -> `/mnt`), and on exit diffs the baseline against the working image via `apply_ext4_diff_to_host` to write back added, modified, and deleted entries (skipped when `:ro` is set).
 
-### Importing OCI images (`cowsh freeze --image`)
+### Linux distros & OCI images (`cowsh distro`, `cowsh freeze --image`, `--persist`)
 
-Pull any `linux/arm64` OCI image from Docker Hub, GHCR, or Quay directly into a frozen CoW snapshot:
+Create ready-to-use `linux/arm64` distro snapshots with one command (curated presets: `alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`, or any Docker Hub / GHCR / Quay OCI reference):
 
 ```bash
-cowsh freeze alpine --image alpine:3.20
-cowsh -s alpine -c "cat /etc/os-release"
+cowsh distro list
+cowsh distro create alpine
+cowsh distro create ubuntu
+cowsh -d ubuntu --net --persist -c "apt-get update && apt-get install -y curl"
+cowsh -d ubuntu                              # Instant bash shell with curl already installed
+cowsh freeze custom --image alpine:3.21      # Or import any custom OCI image directly
 ```
 
-The zero-dependency registry puller (`crates/cowsh-sdk/src/oci.rs`) handles Bearer token challenges, selects the `linux/arm64` manifest from multi-arch indexes, applies OCI `.wh.*` and `.wh..wh..opq` whiteout layers, packs the flattened rootfs into sparse `ext4`, and boots + freezes it using `ChrootRootfs`.
+The zero-dependency registry puller (`crates/cowsh-sdk/src/oci.rs`) handles Bearer token challenges, selects the `linux/arm64` manifest from multi-arch indexes, applies OCI `.wh.*` and `.wh..wh..opq` whiteout layers, writes distro compatibility defaults (`APT::Sandbox::User "root"` for Debian/Ubuntu, `/etc/hosts`, `/tmp` `01777`, `/root`), packs the flattened rootfs into sparse `ext4`, and freezes it using `ChrootRootfs`. Running with `--persist` automatically commits the APFS clone back into the snapshot on exit `0` (or discards it on non-zero exit).
 
 ### Creating, importing & resizing standalone images (`cowsh disk`)
 
@@ -98,6 +102,6 @@ When Linux boots with `/dev/vda`, `guest/cowsh-init` mounts it at `/mnt` (`ext4`
 | Mode | Trigger inside `/mnt` | Behavior |
 | :--- | :--- | :--- |
 | **`DataMount`** | No rootfs tree found | Symlinks `/workspace -> /mnt`; commands run in BusyBox initramfs userspace. |
-| **`ChrootRootfs`** | (`/mnt/bin/sh` or `/mnt/usr/bin/sh`) **and** (`/mnt/usr` or `/mnt/etc` dir) | Bind-mounts `/proc`, `/sys`, `/dev`, `/dev/pts`, `/run`, prepares `/mnt/tmp` (`01777`), and `chroot("/mnt")`s user commands into the full distro rootfs. |
+| **`ChrootRootfs`** | (`/mnt/bin/sh` or `/mnt/usr/bin/sh`) **and** (`/mnt/usr` or `/mnt/etc` dir) | Bind-mounts `/proc`, `/sys`, `/dev`, `/dev/pts`, `/dev/shm`, `/run`, brings up `lo`, ensures `/mnt/etc/hosts` + `/mnt/tmp` (`01777`), prefers `/bin/bash` or `/bin/ash` for interactive shells with `TERM=xterm-256color` and `LANG=C.UTF-8`, and `chroot("/mnt")`s into the full distro rootfs. |
 
 On exit, `teardown_block_disk()` calls `sync()`, reverse-unmounts bind mounts and `/mnt`, and calls `sync()` once more before exiting cleanly.

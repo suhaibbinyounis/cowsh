@@ -9,6 +9,67 @@ use serde_json::Value;
 
 const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
 
+/// Built-in curated Linux distribution preset backed by an official `linux/arm64` OCI image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DistroPreset {
+    pub name: &'static str,
+    pub image: &'static str,
+    pub description: &'static str,
+    pub default_ram_mb: usize,
+    pub default_disk_mb: u64,
+}
+
+pub const DISTRO_PRESETS: &[DistroPreset] = &[
+    DistroPreset {
+        name: "alpine",
+        image: "alpine:3.21",
+        description: "Alpine Linux 3.21 (musl, apk, ultra-lightweight)",
+        default_ram_mb: 256,
+        default_disk_mb: 1024,
+    },
+    DistroPreset {
+        name: "ubuntu",
+        image: "ubuntu:24.04",
+        description: "Ubuntu 24.04 LTS Noble (apt, bash, glibc)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "debian",
+        image: "debian:12-slim",
+        description: "Debian 12 Bookworm Slim (apt, glibc)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "fedora",
+        image: "fedora:41",
+        description: "Fedora 41 (dnf, modern toolchain)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "rocky",
+        image: "rockylinux:9",
+        description: "Rocky Linux 9 (dnf, RHEL-compatible)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "opensuse",
+        image: "opensuse/tumbleweed:latest",
+        description: "openSUSE Tumbleweed (zypper, rolling)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+];
+
+/// Looks up a built-in distro preset by short name (case-insensitive).
+pub fn lookup_distro_preset(name: &str) -> Option<&'static DistroPreset> {
+    let needle = name.trim().to_ascii_lowercase();
+    DISTRO_PRESETS.iter().find(|p| p.name == needle)
+}
+
 const ACCEPT_MANIFEST_HEADERS: &str = concat!(
     "application/vnd.oci.image.index.v1+json, ",
     "application/vnd.docker.distribution.manifest.list.v2+json, ",
@@ -261,6 +322,7 @@ pub fn import_oci_image_to_ext4(
             let _ = fs::remove_file(&blob_path);
         }
 
+        prepare_distro_rootfs(&rootfs_dir)?;
         let _ = writeln!(
             progress,
             "Packing rootfs into sparse ext4 image {}...",
@@ -473,6 +535,41 @@ pub fn apply_whiteout_paths<'a>(
     Ok(())
 }
 
+/// Applies small distro-compatibility fixes to an extracted OCI rootfs before packing into ext4.
+pub fn prepare_distro_rootfs(rootfs_dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Debian/Ubuntu `apt` drops privileges to `_apt` by default, which can fail when tar
+    // layers were unpacked unprivileged on macOS. Force root sandbox user inside the microVM.
+    let apt_dir = rootfs_dir.join("etc/apt");
+    if apt_dir.is_dir() {
+        let conf_d = apt_dir.join("apt.conf.d");
+        fs::create_dir_all(&conf_d)?;
+        fs::write(conf_d.join("99cowsh"), b"APT::Sandbox::User \"root\";\n")?;
+    }
+
+    // Ensure `/etc/hosts` resolves localhost and cowsh even offline.
+    let etc_dir = rootfs_dir.join("etc");
+    if etc_dir.is_dir() {
+        let hosts = etc_dir.join("hosts");
+        let needs_hosts = match fs::metadata(&hosts) {
+            Ok(m) => m.len() == 0,
+            Err(_) => true,
+        };
+        if needs_hosts {
+            fs::write(&hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n")?;
+        }
+    }
+
+    // Ensure `/tmp` (sticky 01777) and `/root` exist.
+    let tmp_dir = rootfs_dir.join("tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o1777));
+    let root_home = rootfs_dir.join("root");
+    fs::create_dir_all(&root_home)?;
+    Ok(())
+}
+
 /// Helper to create a minimal tar layer in tests.
 #[cfg(test)]
 fn _create_test_file(path: &Path, data: &[u8]) {
@@ -564,6 +661,29 @@ mod tests {
         assert!(!root.join("etc/old.conf").exists());
         assert!(!root.join("var/cache/a").exists());
         assert!(!root.join("var/cache/b").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn looks_up_builtin_distro_presets_and_prepares_rootfs() {
+        let ubuntu = lookup_distro_preset("Ubuntu").expect("ubuntu preset");
+        assert_eq!(ubuntu.image, "ubuntu:24.04");
+        assert_eq!(ubuntu.default_disk_mb, 4096);
+        assert!(lookup_distro_preset("alpine").is_some());
+        assert!(lookup_distro_preset("nonexistent").is_none());
+
+        let root = std::env::temp_dir().join(format!("cowsh-distro-prep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/apt")).unwrap();
+        prepare_distro_rootfs(&root).unwrap();
+
+        let apt_conf = fs::read_to_string(root.join("etc/apt/apt.conf.d/99cowsh")).unwrap();
+        assert!(apt_conf.contains("APT::Sandbox::User \"root\";"));
+        let hosts = fs::read_to_string(root.join("etc/hosts")).unwrap();
+        assert!(hosts.contains("127.0.0.1 localhost cowsh"));
+        assert!(root.join("tmp").is_dir());
+        assert!(root.join("root").is_dir());
 
         let _ = fs::remove_dir_all(&root);
     }

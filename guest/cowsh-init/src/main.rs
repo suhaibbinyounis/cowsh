@@ -287,6 +287,8 @@ fn mount_pseudo_filesystems() -> io::Result<()> {
 
     let _ = fs::create_dir_all("/dev/pts");
     let _ = mount_fs("devpts", "/dev/pts", "devpts", false);
+    let _ = fs::create_dir_all("/dev/shm");
+    let _ = mount_fs("tmpfs", "/dev/shm", "tmpfs", false);
 
     for (target, link) in [
         ("/proc/self/fd", "/dev/fd"),
@@ -381,10 +383,10 @@ fn setup_block_disk() -> io::Result<DiskMode> {
     let has_shell = Path::new("/mnt/bin/sh").exists() || Path::new("/mnt/usr/bin/sh").exists();
     let has_rootfs_dirs = Path::new("/mnt/usr").is_dir() || Path::new("/mnt/etc").is_dir();
     if has_shell && has_rootfs_dirs {
-        for sub in ["/proc", "/sys", "/dev", "/dev/pts", "/run"] {
+        for sub in ["/proc", "/sys", "/dev", "/dev/pts", "/dev/shm", "/run"] {
             let dst = format!("/mnt{sub}");
             fs::create_dir_all(&dst)?;
-            mount_fs_flags(sub, &dst, "bind", libc::MS_BIND, true)?;
+            mount_fs_flags(sub, &dst, "bind", libc::MS_BIND, sub != "/dev/shm")?;
         }
         let mnt_tmp = Path::new("/mnt/tmp");
         if !mnt_tmp.exists() {
@@ -392,6 +394,10 @@ fn setup_block_disk() -> io::Result<DiskMode> {
             unsafe {
                 let _ = libc::chmod(c"/mnt/tmp".as_ptr(), 0o1777);
             }
+        }
+        let mnt_hosts = Path::new("/mnt/etc/hosts");
+        if !mnt_hosts.exists() && Path::new("/mnt/etc").is_dir() {
+            let _ = fs::write(mnt_hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n");
         }
         Ok(DiskMode::ChrootRootfs)
     } else {
@@ -412,6 +418,7 @@ fn teardown_block_disk(mode: DiskMode) {
     if mode == DiskMode::ChrootRootfs {
         for sub in [
             "/mnt/run",
+            "/mnt/dev/shm",
             "/mnt/dev/pts",
             "/mnt/dev",
             "/mnt/sys",
@@ -603,8 +610,9 @@ fn configure_guest_networking(enable: bool, disk_mode: DiskMode) -> io::Result<(
         return Err(io::Error::last_os_error());
     }
     let _guard = unsafe { OwnedFd::from_raw_fd(sock) };
+    // Always bring up loopback so distro tools can bind 127.0.0.1 even offline.
+    let _ = set_if_up(sock, "lo", true);
     if enable {
-        let _ = set_if_up(sock, "lo", true);
         if Path::new("/sys/class/net/eth0").exists() {
             set_if_up(sock, "eth0", true)?;
             set_if_ipv4(sock, "eth0", [10, 0, 2, 15], [255, 255, 255, 0])?;
@@ -664,15 +672,25 @@ fn configure_console_tty_fd(fd: libc::c_int, mode: u8, rows: u16, cols: u16) -> 
     Ok(())
 }
 
-fn shell_program_for(disk_mode: DiskMode) -> &'static str {
-    if disk_mode == DiskMode::ChrootRootfs
-        && !Path::new("/mnt/bin/sh").exists()
-        && Path::new("/mnt/usr/bin/sh").exists()
-    {
-        "/usr/bin/sh"
-    } else {
-        "/bin/sh"
+fn shell_program_for(disk_mode: DiskMode, interactive: bool) -> &'static str {
+    if disk_mode == DiskMode::ChrootRootfs {
+        if interactive {
+            for (host_check, guest_path) in [
+                ("/mnt/bin/bash", "/bin/bash"),
+                ("/mnt/usr/bin/bash", "/usr/bin/bash"),
+                ("/mnt/bin/ash", "/bin/ash"),
+                ("/mnt/usr/bin/ash", "/usr/bin/ash"),
+            ] {
+                if Path::new(host_check).exists() {
+                    return guest_path;
+                }
+            }
+        }
+        if !Path::new("/mnt/bin/sh").exists() && Path::new("/mnt/usr/bin/sh").exists() {
+            return "/usr/bin/sh";
+        }
     }
+    "/bin/sh"
 }
 
 unsafe fn prepare_child_session(interactive: bool, chroot_rootfs: bool) -> io::Result<()> {
@@ -693,7 +711,7 @@ unsafe fn prepare_child_session(interactive: bool, chroot_rootfs: bool) -> io::R
     Ok(())
 }
 
-fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMode) {
+fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMode, shell: &str) {
     command.env_clear();
     let default_path = if disk_mode == DiskMode::ChrootRootfs {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -703,16 +721,29 @@ fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMo
     command.env("PATH", default_path);
     command.env("HOME", "/root");
     command.env("USER", "root");
-    command.env("SHELL", "/bin/sh");
+    command.env("SHELL", shell);
     command.env("TMPDIR", "/tmp");
+    let mut has_term = false;
+    let mut has_lang = false;
     for entry in &wake.env {
         if let Some((key, value)) = entry.split_once('=')
             && !matches!(key, "PATH" | "HOME" | "USER" | "SHELL" | "TMPDIR")
             && !key.is_empty()
             && !key.contains('=')
         {
+            if key == "TERM" {
+                has_term = true;
+            } else if key == "LANG" {
+                has_lang = true;
+            }
             command.env(key, value);
         }
+    }
+    if !has_term {
+        command.env("TERM", "xterm-256color");
+    }
+    if !has_lang && disk_mode == DiskMode::ChrootRootfs {
+        command.env("LANG", "C.UTF-8");
     }
 }
 
@@ -727,8 +758,10 @@ fn run_payload(wake: &WakePacket, console: &fs::File, disk_mode: DiskMode) -> io
     let stdout = console.try_clone()?;
     let stderr = console.try_clone()?;
 
-    let mut command = Command::new(shell_program_for(disk_mode));
-    if is_interactive_mode(wake.mode) {
+    let interactive = is_interactive_mode(wake.mode);
+    let shell = shell_program_for(disk_mode, interactive);
+    let mut command = Command::new(shell);
+    if interactive {
         command.arg("-i");
     } else {
         command.arg("-c").arg(&wake.command);
@@ -737,9 +770,7 @@ fn run_payload(wake: &WakePacket, console: &fs::File, disk_mode: DiskMode) -> io
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
-    apply_command_env(&mut command, wake, disk_mode);
-
-    let interactive = is_interactive_mode(wake.mode);
+    apply_command_env(&mut command, wake, disk_mode, shell);
     let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
     unsafe {
         command.pre_exec(move || prepare_child_session(interactive, chroot_rootfs));
@@ -929,13 +960,14 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
     let warm_setup = is_warm_setup_mode(wake.mode);
     let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
 
-    let mut command = Command::new(shell_program_for(disk_mode));
+    let shell = shell_program_for(disk_mode, interactive);
+    let mut command = Command::new(shell);
     if interactive {
         command.arg("-i");
     } else {
         command.arg("-c").arg(&wake.command);
     }
-    apply_command_env(&mut command, wake, disk_mode);
+    apply_command_env(&mut command, wake, disk_mode, shell);
 
     if interactive {
         let (master, slave) = open_pty_pair(wake.rows, wake.cols)?;

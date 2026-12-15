@@ -60,6 +60,33 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             mcp::run_stdio()?;
             Ok(0)
         }
+        Action::DistroList => {
+            distro_list()?;
+            Ok(0)
+        }
+        Action::DistroCreate {
+            distro,
+            name,
+            memory_mb,
+            disk_size_mb,
+            cpus,
+            force,
+        } => {
+            distro_create(
+                &distro,
+                name.as_deref(),
+                memory_mb,
+                disk_size_mb,
+                cpus,
+                force,
+            )?;
+            Ok(0)
+        }
+        Action::DistroRemove { name } => {
+            snapshot_remove(&name)?;
+            println!("Removed distro snapshot `{name}`");
+            Ok(0)
+        }
         Action::Update {
             version,
             force,
@@ -249,6 +276,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             disk,
             volume,
             keep_disk,
+            persist,
             memory_mb,
             cpus,
             net,
@@ -262,6 +290,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             disk,
             volume,
             keep_disk,
+            persist,
             memory_mb,
             cpus.unwrap_or(1),
             net,
@@ -604,6 +633,7 @@ fn run_guest(
     disk: Option<PathBuf>,
     volume: Option<VolumeMount>,
     keep_disk: bool,
+    persist: bool,
     memory_mb: usize,
     cpus: u32,
     net: bool,
@@ -684,7 +714,8 @@ fn run_guest(
     let net_active = net || !publish.is_empty();
     let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
-    let result = if effective_cold {
+    let preserve_disk = keep_disk || persist;
+    let result: io::Result<(i32, Option<PathBuf>)> = if effective_cold {
         let (kernel, initrd) = resolve_base_images(&store)?;
         let ram_size = ram_bytes_from_mb(memory_mb)?;
         let kernel_bytes = fs::read(kernel)?;
@@ -713,8 +744,9 @@ fn run_guest(
             io_cfg,
             &publish,
         )
+        .map(|code| (code, None))
     } else {
-        let use_pool = !keep_disk && !net_active && std::env::var_os("COWSH_NO_POOL").is_none();
+        let use_pool = !preserve_disk && !net_active && std::env::var_os("COWSH_NO_POOL").is_none();
         let pooled = if use_pool {
             let env = cowsh_vmm::collect_safe_env();
             match pool::try_exec(
@@ -753,7 +785,7 @@ fn run_guest(
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            Ok(outcome.exit_code)
+            Ok((outcome.exit_code, None))
         } else {
             let dir = store.snapshot(name)?;
             let wake = make_wake_packet_with_net(mode, net_active, cmd_str, rows, cols)?;
@@ -767,34 +799,53 @@ fn run_guest(
                 resize_fd: term.resize_fd(),
                 cold_disk: None,
                 disk_tmp_dir: Some(store.root().join("tmp")),
-                keep_disk,
+                keep_disk: preserve_disk,
                 timeout,
                 trace_startup: trace_start,
             };
             cowsh_vmm::thaw_and_run_with_net(&dir, wake, io_cfg, &publish).and_then(
                 |(code, preserved)| {
-                    if keep_disk {
-                        if let Some(path) = preserved {
-                            eprintln!("Preserved CoW disk clone at {}", path.display());
-                        } else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("snapshot `{name}` does not contain a base.ext4 disk"),
-                            ));
-                        }
+                    if preserve_disk && preserved.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("snapshot `{name}` does not contain a base.ext4 disk"),
+                        ));
                     }
-                    Ok(code)
+                    if keep_disk && let Some(ref path) = preserved {
+                        eprintln!("Preserved CoW disk clone at {}", path.display());
+                    }
+                    Ok((code, preserved))
                 },
             )
         }
     };
     term.restore()?;
     drop(term);
-    let code = result?;
+    let (code, preserved_disk) = result?;
     if let Some((base_img, work_img, host_dir)) = vol_sync {
         let report = diff_ext4(&base_img, &work_img, false)?;
         if !report.entries.is_empty() {
             let _ = apply_ext4_diff_to_host(&work_img, &report, &host_dir)?;
+        }
+    }
+    if persist && let Some(clone_path) = preserved_disk {
+        if code == 0 {
+            // Hypervisor.framework permits one active VM per process, so re-freezing the
+            // committed disk runs in a fresh cowsh child process.
+            let status = Command::new(std::env::current_exe()?)
+                .args(["snapshot", "commit", name])
+                .arg(&clone_path)
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "failed to persist changes into snapshot `{name}` ({status}); clone kept at {}",
+                    clone_path.display()
+                ))
+                .into());
+            }
+        } else {
+            let _ = fs::remove_file(&clone_path);
+            eprintln!("Guest exited {code}; discarded disk changes (snapshot `{name}` unchanged)");
         }
     }
     Ok(code.clamp(0, 255) as u8)
@@ -1035,6 +1086,7 @@ fn pool_exec(
             false,
             None,
             None,
+            false,
             false,
             128,
             1,
@@ -1759,6 +1811,101 @@ fn snapshot_remove(name: &str) -> io::Result<()> {
     let _ = pool::stop_if_running(&store, name);
     let dir = store.snapshot(name)?;
     snapshot::remove_snapshot_dir(&dir)
+}
+
+fn distro_list() -> io::Result<()> {
+    let store = Store::open()?;
+    let installed: std::collections::HashSet<String> = store
+        .manifests()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    println!("DISTRO\tIMAGE\tRAM\tDISK\tINSTALLED\tDESCRIPTION");
+    for preset in oci::DISTRO_PRESETS {
+        let status = if installed.contains(preset.name) {
+            "yes"
+        } else {
+            "no"
+        };
+        println!(
+            "{}\t{}\t{} MiB\t{} MiB\t{}\t{}",
+            preset.name,
+            preset.image,
+            preset.default_ram_mb,
+            preset.default_disk_mb,
+            status,
+            preset.description
+        );
+    }
+    println!();
+    println!("Create one with:  cowsh distro create <distro> [name]");
+    println!(
+        "Run it with:      cowsh -d <name>  (add --net for packages, --persist to save changes)"
+    );
+    Ok(())
+}
+
+fn distro_create(
+    distro: &str,
+    custom_name: Option<&str>,
+    memory_mb: Option<usize>,
+    disk_size_mb: Option<u64>,
+    cpus: u32,
+    force: bool,
+) -> io::Result<()> {
+    let (image_ref, default_name, default_ram, default_disk) = match oci::lookup_distro_preset(
+        distro,
+    ) {
+        Some(preset) => (
+            preset.image.to_owned(),
+            preset.name.to_owned(),
+            preset.default_ram_mb,
+            preset.default_disk_mb,
+        ),
+        None if distro.contains(':') || distro.contains('/') => {
+            let parsed = oci::parse_image_ref(distro)?;
+            let repo_leaf = parsed
+                .repository
+                .rsplit('/')
+                .next()
+                .unwrap_or("distro")
+                .to_owned();
+            (distro.to_owned(), repo_leaf, 512, 4096)
+        }
+        None => {
+            let supported: Vec<&str> = oci::DISTRO_PRESETS.iter().map(|p| p.name).collect();
+            return Err(invalid_input(format!(
+                "unknown distro `{distro}`; choose one of [{}] or pass an OCI image reference like `ubuntu:24.04`",
+                supported.join(", ")
+            )));
+        }
+    };
+    let snap_name = custom_name.unwrap_or(&default_name);
+    let ram_mb = memory_mb.unwrap_or(default_ram);
+    let disk_mb = disk_size_mb.unwrap_or(default_disk);
+    println!(
+        "Creating distro snapshot `{snap_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {cpus} vCPU)..."
+    );
+    freeze(
+        snap_name,
+        None,
+        None,
+        None,
+        Some(disk_mb),
+        Some(image_ref),
+        ram_mb,
+        cpus,
+        force,
+        false,
+        None,
+        None,
+        false,
+        Vec::new(),
+        None,
+    )?;
+    println!("Ready! Launch with: cowsh -d {snap_name}");
+    Ok(())
 }
 
 fn snapshot_inspect(name: &str) -> io::Result<()> {

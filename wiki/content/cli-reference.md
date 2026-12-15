@@ -17,7 +17,8 @@ A single `cowsh` binary handles running commands, freezing snapshots, creating d
 ## Command summary
 
 ```text
-cowsh [OPTIONS] [-v HOST:GUEST[:ro]] [-c COMMAND]
+cowsh [OPTIONS] [-d DISTRO] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
+cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|rm NAME
 cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [--net] [-p HOST:GUEST] [-T SECS]
 cowsh disk create PATH --size MB
 cowsh disk import SRC_DIR DEST.ext4 [--size MB]
@@ -41,9 +42,11 @@ Omitting `-c` starts an interactive Linux shell inside the guest; `-c COMMAND` e
 | Flag | Default | Valid rule & description |
 | :--- | :--- | :--- |
 | `-s`, `--snapshot NAME` | `default` | Run from snapshot under `$COWSH_HOME/snapshots/NAME`. |
+| `-d`, `--distro NAME` | None | Alias for `-s NAME` (launch a frozen Linux distro snapshot). |
 | `-c COMMAND` | Interactive shell | UTF-8 command string to execute in the guest. |
-| `-v`, `--volume H:G[:ro]` | None | Sync host directory `H` into guest path `G` via sparse ext4 + APFS clone; writes sync back to `H` on exit unless `:ro`. Mutually exclusive with `--disk` and `--keep-disk`. |
-| `--cold` | `false` | Boot Linux cleanly instead of restoring a snapshot. Mutually exclusive with `--keep-disk`. |
+| `-v`, `--volume H:G[:ro]` | None | Sync host directory `H` into guest path `G` via sparse ext4 + APFS clone; writes sync back to `H` on exit unless `:ro`. Mutually exclusive with `--disk`, `--keep-disk`, and `--persist`. |
+| `--persist` | `false` | Auto-commit disk changes back into the snapshot on clean exit (`0`); discards clone on non-zero exit. Mutually exclusive with `--keep-disk` and `--cold`. |
+| `--cold` | `false` | Boot Linux cleanly instead of restoring a snapshot. Mutually exclusive with `--keep-disk` and `--persist`. |
 | `--disk PATH` | None | Attach an ext4/ext2 image during `--cold` (for CoW snapshots, use `freeze --disk` once). |
 | `--keep-disk` | `false` | Keep the APFS CoW disk clone under `$COWSH_HOME/tmp/run-*.ext4` and print its path on exit. |
 | `-m`, `--memory MB` | `128` | Guest RAM in MiB (`1..=16384`) for cold runs. |
@@ -71,6 +74,12 @@ cowsh freeze pybox-branch --from-snapshot pybox -c "python3 -m http.server 8000 
 * **`--from-running` & `--from-snapshot BASE`**: Run interactive (omit `-c`) or scripted (`-c COMMAND`) setup—including starting resident background processes or installing files—then freeze live memory + disk on setup exit (`0`). Setup failures abort cleanly without publishing partial snapshots. `-c`, `-T/--timeout`, `--net`, and `-p/--publish` on `freeze` require `--from-running` or `--from-snapshot`, and `--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, or `--cpus` (it inherits the parent snapshot topology).
 * **`--net` / `-p SPEC`**: Enable networking during `--from-running` / `--from-snapshot` setup.
 * **`-k`, `--kernel PATH` / `--initrd PATH`**: Use a custom kernel or initramfs instead of `~/.cowsh/kernels/linux-arm64/`.
+
+### `cowsh distro`
+
+* `cowsh distro list` (`ls`): List curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`) with default RAM/disk sizes and installed status.
+* `cowsh distro create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]` (aliases `add`, `pull`): Pull a curated distro preset or any custom `linux/arm64` OCI reference (e.g. `ubuntu:24.04`, `ghcr.io/org/img:tag`), prepare distro compatibility defaults (`apt` root sandbox, `/etc/hosts`, `/tmp`, `/root`), pack into sparse `ext4`, and freeze.
+* `cowsh distro rm NAME` (alias `remove`): Stop any active pool for `NAME` and remove the distro snapshot.
 
 ### `cowsh snapshot`, `cowsh diff` & `cowsh disk`
 

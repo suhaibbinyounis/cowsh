@@ -16,12 +16,25 @@ pub enum Action {
         disk: Option<PathBuf>,
         volume: Option<VolumeMount>,
         keep_disk: bool,
+        persist: bool,
         memory_mb: usize,
         cpus: Option<u32>,
         net: bool,
         publish: Vec<(u16, u16)>,
         timeout_secs: Option<f64>,
         trace_startup: bool,
+    },
+    DistroList,
+    DistroCreate {
+        distro: String,
+        name: Option<String>,
+        memory_mb: Option<usize>,
+        disk_size_mb: Option<u64>,
+        cpus: u32,
+        force: bool,
+    },
+    DistroRemove {
+        name: String,
     },
     Freeze {
         name: String,
@@ -141,6 +154,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             disk: None,
             volume: None,
             keep_disk: false,
+            persist: false,
             memory_mb: 128,
             cpus: None,
             net: false,
@@ -152,6 +166,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("--version" | "-V") => Ok(Action::Version),
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("mcp") => no_extra(args, Action::Mcp),
+        Some("distro") => parse_distro(args),
         Some("update" | "--update") => parse_update(args),
         Some("uninstall" | "--uninstall") => parse_uninstall(args),
         Some("freeze") => parse_freeze(args),
@@ -173,6 +188,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut disk = None;
     let mut volume = None;
     let mut keep_disk = false;
+    let mut persist = false;
     let mut memory_mb = 128usize;
     let mut cpus = None;
     let mut net = false;
@@ -183,7 +199,9 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => return Ok(Action::Version),
-            "-s" | "--snapshot" => snapshot = args.next().ok_or("missing value for --snapshot")?,
+            "-s" | "--snapshot" | "-d" | "--distro" => {
+                snapshot = args.next().ok_or("missing value for --snapshot/--distro")?;
+            }
             "-c" => command = Some(args.next().ok_or("missing command after -c")?),
             "--disk" => {
                 disk = Some(PathBuf::from(args.next().ok_or("missing path for --disk")?));
@@ -196,6 +214,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 volume = Some(parse_volume_mount(&spec)?);
             }
             "--keep-disk" => keep_disk = true,
+            "--persist" => persist = true,
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
             }
@@ -236,8 +255,14 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     if volume.is_some() && disk.is_some() {
         return Err("`--volume` and `--disk` cannot be used together".into());
     }
-    if volume.is_some() && keep_disk {
-        return Err("`--volume` syncs changes back to the host directory and cannot be combined with `--keep-disk`".into());
+    if volume.is_some() && (keep_disk || persist) {
+        return Err("`--volume` syncs changes back to the host directory and cannot be combined with `--keep-disk` or `--persist`".into());
+    }
+    if persist && keep_disk {
+        return Err("`--persist` and `--keep-disk` cannot be used together".into());
+    }
+    if persist && cold {
+        return Err("`--persist` applies to thawed disk-backed snapshots, not `--cold`".into());
     }
     if disk.is_some() && !cold {
         return Err(
@@ -261,6 +286,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         disk,
         volume,
         keep_disk,
+        persist,
         memory_mb,
         cpus,
         net,
@@ -985,11 +1011,68 @@ fn no_extra<T>(mut args: impl Iterator<Item = String>, value: T) -> Result<T, St
     }
 }
 
+fn parse_distro(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("list" | "ls") => no_extra(args, Action::DistroList),
+        Some("create" | "add" | "pull") => {
+            let mut distro = None;
+            let mut name = None;
+            let mut memory_mb = None;
+            let mut disk_size_mb = None;
+            let mut cpus = 1u32;
+            let mut force = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-f" | "--force" => force = true,
+                    "-m" | "--memory" => {
+                        memory_mb = Some(parse_memory_mb(
+                            args.next().ok_or("missing value for --memory")?,
+                        )?);
+                    }
+                    "--disk-size" => {
+                        disk_size_mb = Some(parse_disk_size_mb(
+                            args.next().ok_or("missing value for --disk-size")?,
+                        )?);
+                    }
+                    "--cpus" => {
+                        cpus = parse_cpus(args.next().ok_or("missing value for --cpus")?)?;
+                    }
+                    val if val.starts_with('-') => {
+                        return Err(format!("unknown distro create option `{val}`"));
+                    }
+                    val if distro.is_none() => distro = Some(val.to_owned()),
+                    val if name.is_none() => name = Some(val.to_owned()),
+                    val => return Err(format!("unexpected argument `{val}`")),
+                }
+            }
+            Ok(Action::DistroCreate {
+                distro: distro.ok_or(
+                    "expected distro name in `cowsh distro create <ubuntu|alpine|debian|fedora|rocky|opensuse> [NAME]`",
+                )?,
+                name,
+                memory_mb,
+                disk_size_mb,
+                cpus,
+                force,
+            })
+        }
+        Some("rm" | "remove") => {
+            let name = args.next().ok_or("missing distro snapshot name")?;
+            no_extra(args, Action::DistroRemove { name })
+        }
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown distro command `{cmd}`")),
+        None => Err("expected `list`, `create`, or `rm` after `distro`".into()),
+    }
+}
+
 pub fn help() -> &'static str {
     r#"cowsh — Copy-on-Write Linux microVM shell for Apple Silicon
 
 USAGE:
-    cowsh [OPTIONS] [-v HOST:GUEST[:ro]] [-c COMMAND]
+    cowsh [OPTIONS] [-d DISTRO] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
+    cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|rm NAME
     cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
     cowsh disk create PATH --size MB
     cowsh disk import SRC_DIR DEST.ext4 [--size MB]
@@ -1007,10 +1090,12 @@ USAGE:
 
 OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: default)
+    -d, --distro NAME     Alias for `-s NAME` (run a frozen Linux distro snapshot)
     -c COMMAND            Run a command instead of an interactive shell
     -v, --volume H:G[:ro] Sync host directory H into guest path G (writes sync back on exit unless :ro)
+    --persist             Auto-commit disk changes back into the snapshot on clean (exit 0) exit
     --cold                Boot Linux for this run instead of using a snapshot
-    --image OCI_REF       Pull a linux/arm64 OCI image (e.g. alpine:3.20) into a sparse ext4 disk on `freeze`
+    --image OCI_REF       Pull a linux/arm64 OCI image (e.g. alpine:3.21) into a sparse ext4 disk on `freeze`
     --from-running        Boot (or attach disk), run interactive/scripted setup, then freeze RAM & disk
     --from-snapshot NAME  Thaw NAME, run setup/daemons, and freeze as a branched snapshot
     --disk PATH           Attach an ext4/ext2 disk image (with `--cold` or `freeze`)
@@ -1426,5 +1511,61 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(matches!(parse_vec(&["mcp"]).unwrap(), Action::Mcp));
+
+        assert!(matches!(
+            parse_vec(&["distro", "list"]).unwrap(),
+            Action::DistroList
+        ));
+        match parse_vec(&[
+            "distro",
+            "create",
+            "ubuntu",
+            "devbox",
+            "--memory",
+            "1024",
+            "--disk-size",
+            "8192",
+            "--cpus",
+            "4",
+            "--force",
+        ])
+        .unwrap()
+        {
+            Action::DistroCreate {
+                distro,
+                name,
+                memory_mb,
+                disk_size_mb,
+                cpus,
+                force,
+            } => {
+                assert_eq!(distro, "ubuntu");
+                assert_eq!(name.as_deref(), Some("devbox"));
+                assert_eq!(memory_mb, Some(1024));
+                assert_eq!(disk_size_mb, Some(8192));
+                assert_eq!(cpus, 4);
+                assert!(force);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["distro", "rm", "devbox"]).unwrap() {
+            Action::DistroRemove { name } => assert_eq!(name, "devbox"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["-d", "ubuntu", "--persist", "--net", "-c", "apt-get update"]).unwrap() {
+            Action::Run {
+                snapshot,
+                persist,
+                net,
+                ..
+            } => {
+                assert_eq!(snapshot, "ubuntu");
+                assert!(persist);
+                assert!(net);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["--persist", "--keep-disk", "-c", "true"]).is_err());
+        assert!(parse_vec(&["--persist", "--cold", "-c", "true"]).is_err());
     }
 }
