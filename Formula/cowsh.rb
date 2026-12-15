@@ -1,9 +1,9 @@
 class Cowsh < Formula
   desc "Snapshot-restored Copy-on-Write ARM64 Linux microVM engine for Apple Silicon"
   homepage "https://cowsh.suhaib.in"
-  version "0.2.0"
-  url "https://github.com/suhaibbinyounis/cowsh/releases/download/v0.2.0/cowsh-darwin-arm64.tar.gz"
-  sha256 "0f1e2e4dd9b77e75d439963f11e713028ad0d46f4a59ce1888ce1bd6b8a7d661"
+  version "0.5.0"
+  url "https://github.com/suhaibbinyounis/cowsh/releases/download/v0.5.0/cowsh-darwin-arm64.tar.gz"
+  sha256 "91e20bc3b8fef074539ae33db3144b6e667d5f0e2963ce25b1b37fd206e03587"
   license "Apache-2.0"
 
   head do
@@ -12,7 +12,6 @@ class Cowsh < Formula
   end
 
   depends_on arch: :arm64
-  depends_on :macos
   depends_on macos: :sequoia
 
   def install
