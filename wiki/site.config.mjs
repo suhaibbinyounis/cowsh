@@ -1,8 +1,24 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function readWorkspaceVersion() {
+  const cargoPath = path.resolve(__dirname, "..", "Cargo.toml");
+  const raw = fs.readFileSync(cargoPath, "utf8");
+  const match = raw.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+  if (!match) {
+    throw new Error("Could not read [workspace.package] version from Cargo.toml");
+  }
+  return match[1];
+}
+
 export const SITE = {
-  name: "cowsh Wiki",
+  name: "cowsh Docs",
   shortName: "cowsh",
-  tagline: "Snapshot-restored Copy-on-Write Linux microVM engine for Apple Silicon",
-  version: "0.3.0",
+  tagline: "Millisecond Copy-on-Write Linux microVMs for Apple Silicon",
+  version: readWorkspaceVersion(),
   kernelVersion: "6.12.11",
   snapshotFormat: "COWSHST7",
   poolProtocol: "CWPL v4",
@@ -20,92 +36,82 @@ export const SITE = {
 
 export const CATEGORIES = [
   {
-    id: "getting-started",
-    label: "Getting Started",
+    id: "start",
+    label: "Start",
     pages: [
       {
         slug: "index",
-        title: "cowsh (Home)",
-        navLabel: "Main Page",
-        summary: "Overview, comparison matrix, execution flow, and documentation portal.",
+        title: "cowsh",
+        navLabel: "Overview",
+        summary:
+          "Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon with APFS-cloned disks, Cowfile builds, parallel matrix runs, and native MCP.",
       },
       {
-        slug: "installation",
-        title: "Install, Update & Uninstall",
-        navLabel: "Install, Update & Uninstall",
-        summary: "macOS 15+ requirements, Homebrew formula & installer script, updating, clean uninstall, base bundles, and source builds.",
-      },
-      {
-        slug: "cli-reference",
-        title: "CLI & Environment Reference",
-        navLabel: "CLI & Env Reference",
-        summary: "Complete subcommands, flags, limits, environment variables, and exit code behavior.",
+        slug: "install",
+        title: "Install & Setup",
+        navLabel: "Install & Setup",
+        summary:
+          "Install via Cargo, Homebrew, or shell script on Apple Silicon macOS 15+, verify with cowsh doctor, update, or uninstall cleanly.",
       },
     ],
   },
   {
-    id: "core-mechanics",
-    label: "Core Internals",
+    id: "guides",
+    label: "Guides",
+    pages: [
+      {
+        slug: "distros-and-cowfile",
+        title: "Distros & Cowfile",
+        navLabel: "Distros & Cowfile",
+        summary:
+          "Pull real Linux distros or OCI images, build cached snapshots from Cowfile or Dockerfile, bind host directories, and persist changes.",
+      },
+      {
+        slug: "matrix-and-mcp",
+        title: "Matrix Testing & MCP",
+        navLabel: "Matrix & MCP",
+        summary:
+          "Run one command across multiple Linux distros in parallel with cowsh matrix, or connect AI coding agents via the built-in MCP server.",
+      },
+      {
+        slug: "storage-and-networking",
+        title: "Disks, Diffs & Networking",
+        navLabel: "Disks, Diffs & Networking",
+        summary:
+          "APFS Copy-on-Write ext4 disks, filesystem diffs and commits, warm runtime branching, user-space NAT, and host port forwarding.",
+      },
+    ],
+  },
+  {
+    id: "reference",
+    label: "Reference",
+    pages: [
+      {
+        slug: "cli",
+        title: "CLI & Environment",
+        navLabel: "CLI & Environment",
+        summary:
+          "Complete command syntax, flags, resource bounds, exit codes, and COWSH_* environment variables.",
+      },
+      {
+        slug: "worker-pool",
+        title: "Worker Pool & Benchmarks",
+        navLabel: "Worker Pool & Benchmarks",
+        summary:
+          "CWPL v4 pre-warmed pool architecture, batch execution, Apple M4 latency measurements, and startup tracing.",
+      },
+    ],
+  },
+  {
+    id: "internals",
+    label: "Internals",
     pages: [
       {
         slug: "architecture",
-        title: "Architecture & VM Lifecycle",
-        navLabel: "Architecture",
-        summary: "Hypervisor.framework ordering, IPA memory map, ARM64 Image boot, freeze/thaw, vTimer rebase, CSPRNG reseeding.",
-      },
-      {
-        slug: "snapshots-and-formats",
-        title: "Snapshots & Binary Formats",
-        navLabel: "Snapshots & COWSHST7",
-        summary: "Directory layout under ~/.cowsh, transactional publish/swap, manifest schema, and COWSHST7 multi-vCPU/device layout.",
-      },
-    ],
-  },
-  {
-    id: "devices-and-storage",
-    label: "Devices & Storage",
-    pages: [
-      {
-        slug: "virtio-and-protocols",
-        title: "VirtIO Devices & Host-Guest Protocols",
-        navLabel: "VirtIO & Protocols",
-        summary: "virtio-vsock framing, virtio-blk, virtio-net user-space NAT (--net/-p), signals, SIGWINCH, M1 dual-PL011 fallback, and CWPL v4.",
-      },
-      {
-        slug: "storage-and-rootfs",
-        title: "Copy-on-Write Storage, Diffs & Rootfs",
-        navLabel: "CoW Storage & Diffs",
-        summary: "Pure-Rust sparse ext4 creation, APFS fclonefileat(2) cloning, --keep-disk, cowsh diff / commit / discard, and DataMount vs ChrootRootfs.",
-      },
-    ],
-  },
-  {
-    id: "operations",
-    label: "Operations & Measurement",
-    pages: [
-      {
-        slug: "worker-pool",
-        title: "Pre-Warmed Worker Pool",
-        navLabel: "Worker Pool",
-        summary: "One-shot dispatch invariant, coordinator loop, SCM_RIGHTS handoff, --batch mode, and failure recovery.",
-      },
-      {
-        slug: "benchmarks-and-ci",
-        title: "Benchmarks, Tracing & CI Boundaries",
-        navLabel: "Benchmarks & CI",
-        summary: "Apple M4 measured latency numbers, --trace-startup breakdown, concurrency matrix, hosted CI vs kern.hv_support=1.",
-      },
-    ],
-  },
-  {
-    id: "development",
-    label: "Development & Maintenance",
-    pages: [
-      {
-        slug: "contributing",
-        title: "SDK, Testing & Documentation Sync",
-        navLabel: "SDK & Contributing",
-        summary: "Embeddable cowsh-sdk crate, workspace layout, E2E suites, custom domain hosting, and wiki maintenance.",
+        title: "Architecture & SDK",
+        navLabel: "Architecture & SDK",
+        summary:
+          "Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, and the embeddable cowsh-sdk Rust crate.",
       },
     ],
   },
@@ -114,3 +120,13 @@ export const CATEGORIES = [
 export const ALL_PAGES = CATEGORIES.flatMap((cat) =>
   cat.pages.map((p) => ({ ...p, categoryId: cat.id, categoryLabel: cat.label }))
 );
+
+export const LEGACY_REDIRECTS = [
+  { from: "installation", to: "install/" },
+  { from: "cli-reference", to: "cli/" },
+  { from: "snapshots-and-formats", to: "architecture/#snapshots-and-cowshst7" },
+  { from: "virtio-and-protocols", to: "architecture/#virtio-mmio-v2-devices" },
+  { from: "storage-and-rootfs", to: "storage-and-networking/" },
+  { from: "benchmarks-and-ci", to: "worker-pool/#benchmarks" },
+  { from: "contributing", to: "architecture/#rust-sdk-and-workspace" },
+];

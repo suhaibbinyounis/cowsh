@@ -1,201 +1,219 @@
-export function renderDiagram(name) {
+export function renderDiagram(name, rootPrefix = "./") {
   switch (name) {
     case "stats-hero":
-      return statsHero();
+      return renderStatsHero();
+    case "feature-grid":
+      return renderFeatureGrid(rootPrefix);
     case "lifecycle":
-      return lifecycleDiagram();
+      return renderLifecycleDiagram();
     case "memory-map":
-      return memoryMapDiagram();
+      return renderMemoryMapDiagram();
     case "pool":
-      return poolDiagram();
+      return renderPoolDiagram();
     case "benchmarks":
-      return benchmarksDiagram();
+      return renderBenchmarksDiagram();
     default:
-      throw new Error(`Unknown diagram token: {{diagram:${name}}}`);
+      throw new Error(`Unknown diagram token: ${name}`);
   }
 }
 
-function statsHero() {
-  return `
-<div class="stat-grid" role="region" aria-label="Measured Apple M4 latency summary (v0.3.0)">
-  <div class="stat-card">
-    <span class="stat-value">12.8 ms</span>
-    <span class="stat-label">Daemonless CoW thaw</span>
-    <span class="stat-sub">5.8x faster than cold</span>
-  </div>
-  <div class="stat-card stat-card-accent">
-    <span class="stat-value">2.3 ms</span>
-    <span class="stat-label">Pooled direct socket</span>
-    <span class="stat-sub">6.7 ms pooled CLI</span>
-  </div>
-  <div class="stat-card">
-    <span class="stat-value">74.0 ms</span>
-    <span class="stat-label">Cold Linux boot</span>
-    <span class="stat-sub">216 ms initial freeze</span>
-  </div>
-  <div class="stat-card">
-    <span class="stat-value">No daemon</span>
-    <span class="stat-label">Default isolation</span>
-    <span class="stat-sub">MAP_PRIVATE + clonefile</span>
-  </div>
-</div>`.trim();
+function renderStatsHero() {
+  const stats = [
+    {
+      value: "2.3 ms",
+      label: "Pooled Direct",
+      detail: "31.5x faster than cold boot via PoolClient",
+      accent: "cyan",
+    },
+    {
+      value: "6.7 ms",
+      label: "Pooled CLI",
+      detail: "11.0x faster end-to-end cowsh -c true",
+      accent: "cyan",
+    },
+    {
+      value: "12.8 ms",
+      label: "CoW Thaw",
+      detail: "Daemonless snapshot restore on Apple Silicon",
+      accent: "emerald",
+    },
+    {
+      value: "74.0 ms",
+      label: "Cold Boot",
+      detail: "Full ARM64 Linux 6.12.11 kernel boot",
+      accent: "muted",
+    },
+  ];
+  const cards = stats
+    .map(
+      (s) => `<div class="stat-card stat-${s.accent}">
+        <div class="stat-val">${s.value}</div>
+        <div class="stat-label">${s.label}</div>
+        <div class="stat-detail">${s.detail}</div>
+      </div>`
+    )
+    .join("");
+  return `<section class="stat-strip" aria-label="Measured Apple M4 latency benchmarks">${cards}</section>`;
 }
 
-function lifecycleDiagram() {
-  return `
-<figure class="wiki-diagram" role="region" aria-label="Freeze and Copy-on-Write Thaw Lifecycle">
-  <div class="arch-band">
-    <p class="arch-eyebrow">1. Freeze once · <code>cowsh freeze</code> (~216 ms; or <code>--from-running</code> / <code>--from-snapshot</code>)</p>
-    <ol class="arch-steps">
-      <li class="arch-node arch-node-accent">
-        <strong>1. Boot Linux</strong>
-        <span><code>Image</code> + <code>initramfs</code> (<code>1..=8</code> vCPUs)</span>
-      </li>
-      <li class="arch-node">
-        <strong>2. Quiesce <code>/init</code></strong>
-        <span><code>sync()</code> + <code>COWSHFRZ</code></span>
-      </li>
-      <li class="arch-node">
-        <strong>3. Save state</strong>
-        <span>SMP vCPU + GICv3 + VirtIO</span>
-      </li>
-      <li class="arch-node arch-node-strong">
-        <strong>4. Snapshot bundle</strong>
-        <span><code>base.mem</code> + <code>COWSHST7</code> + <code>ext4</code></span>
-      </li>
-    </ol>
-  </div>
+function renderFeatureGrid(rootPrefix) {
+  const features = [
+    {
+      title: "Instant Snapshots",
+      desc: "Freeze a live ARM64 Linux VM once and restore clean isolated copies in milliseconds with mmap Copy-on-Write memory.",
+      href: `${rootPrefix}worker-pool/`,
+      tag: "2.3 ms to 12.8 ms",
+    },
+    {
+      title: "Distros & Cowfile",
+      desc: "Spin up Alpine, Debian, Ubuntu, Fedora, Arch, or any OCI image. Build cached snapshots from Cowfile or Dockerfile.",
+      href: `${rootPrefix}distros-and-cowfile/`,
+      tag: "cowsh build",
+    },
+    {
+      title: "Parallel Matrix Testing",
+      desc: "Run one test command across multiple Linux distros concurrently with isolated project copies and structured JSON output.",
+      href: `${rootPrefix}matrix-and-mcp/`,
+      tag: "cowsh matrix",
+    },
+    {
+      title: "APFS CoW Disks & Diffs",
+      desc: "Attach ext4 disks cloned via fclonefileat(2) in microseconds. Inspect exact file changes with cowsh diff or commit them.",
+      href: `${rootPrefix}storage-and-networking/`,
+      tag: "Zero-copy APFS",
+    },
+    {
+      title: "User-Space NAT & Ports",
+      desc: "Opt into outbound TCP/UDP/DNS networking with --net and forward guest services to macOS localhost with -p. No root required.",
+      href: `${rootPrefix}storage-and-networking/#networking-and-port-forwarding`,
+      tag: "--net & -p",
+    },
+    {
+      title: "Native MCP & Rust SDK",
+      desc: "Expose isolated Linux execution and matrix testing directly to AI coding agents over stdio, or embed cowsh-sdk in Rust.",
+      href: `${rootPrefix}matrix-and-mcp/#mcp-server-for-ai-agents`,
+      tag: "cowsh mcp",
+    },
+  ];
 
-  <div class="arch-connector" aria-hidden="true">
-    <span>Immutable read-only baseline (SHA-256 + flock)</span>
-  </div>
-
-  <div class="arch-band">
-    <p class="arch-eyebrow">2. Thaw per command · <code>cowsh -c "..."</code> (12.8 ms daemonless / 2.3 ms pooled)</p>
-    <ol class="arch-steps">
-      <li class="arch-node arch-node-strong">
-        <strong>1. CoW attach</strong>
-        <span><code>MAP_PRIVATE</code> + <code>fclonefileat</code></span>
-      </li>
-      <li class="arch-node">
-        <strong>2. Restore &amp; reseed</strong>
-        <span>vTimer + <code>getentropy</code></span>
-      </li>
-      <li class="arch-node arch-node-accent">
-        <strong>3. Run isolated</strong>
-        <span><code>virtio-vsock</code> + RNG mix</span>
-      </li>
-      <li class="arch-node">
-        <strong>4. Vanish cleanly</strong>
-        <span>Dirty RAM/disk discarded</span>
-      </li>
-    </ol>
-  </div>
-  <figcaption>Figure 1: Booting and quiescing Linux happens once at freeze time; normal commands wake privately and discard dirty pages on exit.</figcaption>
-</figure>`.trim();
-}
-
-function memoryMapDiagram() {
-  return `
-<figure class="wiki-diagram" role="region" aria-label="ARM64 Guest Physical Address (IPA) Memory Map">
-  <div class="arch-split">
-    <div class="arch-col">
-      <p class="arch-eyebrow">Device MMIO Windows (below RAM)</p>
-      <ul class="ipa-list">
-        <li><code>0x0800_0000</code><span><strong>GICv3 Distributor</strong> · typ. 64 KiB</span></li>
-        <li><code>0x080A_0000</code><span><strong>GICv3 Redistributor</strong> · 128 KiB</span></li>
-        <li><code>0x0900_0000</code><span><strong>PL011 UART 0</strong> · console (INTID 33)</span></li>
-        <li><code>0x0901_0000</code><span><strong>PL011 UART 1</strong> · control (INTID 34)</span></li>
-        <li class="ipa-highlight"><code>0x0A00_0000</code><span><strong>VirtIO Slot 0 · vsock</strong> · INTID 48</span></li>
-        <li class="ipa-strong"><code>0x0A00_4000</code><span><strong>VirtIO Slot 1 · blk</strong> · INTID 49</span></li>
-        <li class="ipa-strong"><code>0x0A00_8000</code><span><strong>VirtIO Slot 2 · net</strong> · INTID 50</span></li>
-        <li class="ipa-dashed"><code>0x0A00_C000–1FFFF</code><span><strong>VirtIO Slots 3–7</strong> · reserved</span></li>
-      </ul>
-    </div>
-
-    <div class="arch-col">
-      <p class="arch-eyebrow">Guest RAM (128 MiB default · 16 KiB pages)</p>
-      <ul class="ipa-list">
-        <li class="ipa-highlight"><code>0x4000_0000 + offset</code><span><strong>ARM64 Linux Image</strong> · 2 MiB aligned, RWX</span></li>
-        <li><code>Guest Heap</code><span><strong>Kernel &amp; page cache</strong> · sparse <code>base.mem</code></span></li>
-        <li class="ipa-strong"><code>0x4600_0000</code><span><strong>initramfs.cpio.gz</strong> · BusyBox + <code>cowsh-init</code></span></li>
-        <li><code>0x47E0_0000</code><span><strong>Device Tree (.dtb)</strong> · top 2 MiB, passed in <code>X0</code></span></li>
-      </ul>
-    </div>
-  </div>
-  <figcaption>Figure 2: Guest Physical Address layout defined in <code>crates/cowsh-vmm/src/layout.rs</code> (aligned to Apple Silicon 16 KiB host pages).</figcaption>
-</figure>`.trim();
-}
-
-function poolDiagram() {
-  return `
-<figure class="wiki-diagram" role="region" aria-label="CWPL v4 Coordinator and One-Shot Worker Pool">
-  <div class="arch-band">
-    <p class="arch-eyebrow">CWPL v4 Unix Socket Dispatch (<code>pool-&lt;snapshot&gt;.sock</code>)</p>
-    <div class="pool-flow">
-      <div class="arch-node">
-        <strong>Client process</strong>
-        <span><code>OP_EXEC</code> + <code>SCM_RIGHTS</code> FDs</span>
-        <span><code>stdin</code>, <code>stdout</code>, <code>stderr</code>, cancel/signal pipes</span>
-      </div>
-      <div class="arch-node arch-node-strong">
-        <strong>Pool coordinator</strong>
-        <span>Nonblocking <code>poll(2)</code> handshake</span>
-        <span>Checks snapshot freshness; sends <code>RESP_BUSY</code> if empty</span>
-      </div>
-      <div class="pool-branches">
-        <div class="arch-node arch-node-accent">
-          <strong>One-shot worker VM</strong>
-          <span>Pre-warmed RAM + GICv3 + disk clone; runs 1 command, sends <code>RESP_EXIT</code>, exits</span>
+  const cards = features
+    .map(
+      (f) => `<a class="feature-card" href="${f.href}">
+        <div class="feature-card-top">
+          <h3>${f.title}</h3>
+          <span class="feature-tag">${f.tag}</span>
         </div>
-        <div class="arch-node arch-node-dashed">
-          <strong>Background replacement</strong>
-          <span>Coordinator spawns fresh standby worker immediately to maintain pool size</span>
-        </div>
-      </div>
-    </div>
-  </div>
-  <figcaption>Figure 3: Each dispatched command executes inside its own freshly prepared Hypervisor VM process—workers are never reused.</figcaption>
-</figure>`.trim();
+        <p>${f.desc}</p>
+      </a>`
+    )
+    .join("");
+
+  return `<div class="feature-grid">${cards}</div>`;
 }
 
-function benchmarksDiagram() {
-  return `
-<figure class="wiki-chart">
-  <div class="chart-header">
-    <strong>Apple M4 Latency — Serial Execution (v0.3.0, Linux 6.12.11, n=100)</strong>
-    <span class="chart-sub">macOS 27.2.1 · 128 MiB RAM · -c true</span>
-  </div>
-  <dl class="bar-chart">
-    <div class="bar-row">
-      <dt>Cold Boot (<code>--cold</code>)</dt>
-      <dd>
-        <div class="bar-track"><span class="bar-fill bar-cold" style="width: 100%"></span></div>
-        <span class="bar-val">74.0 ms <small>(p95 77.6 ms)</small></span>
-      </dd>
+function renderLifecycleDiagram() {
+  return `<figure class="diagram-card" aria-label="cowsh execution lifecycle">
+    <div class="flow-steps">
+      <div class="flow-step">
+        <span class="flow-num">01</span>
+        <p class="flow-title">Freeze Once</p>
+        <p class="flow-desc">Boot ARM64 Linux <code>6.12.11</code> via <code>Hypervisor.framework</code>, quiesce guest RAM and CPU/GIC/VirtIO state into <code>base.mem</code> + <code>state.bin</code>.</p>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">&rarr;</div>
+      <div class="flow-step">
+        <span class="flow-num">02</span>
+        <p class="flow-title">CoW Thaw or Pool</p>
+        <p class="flow-desc">Map <code>base.mem</code> with <code>MAP_PRIVATE</code>, APFS-clone any attached <code>ext4</code> disk, rebase vTimers, and reseed guest entropy.</p>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">&rarr;</div>
+      <div class="flow-step">
+        <span class="flow-num">03</span>
+        <p class="flow-title">Run &amp; Discard</p>
+        <p class="flow-desc">Stream TTY or command I/O over <code>virtio-vsock</code>. Exit cleanly, or inspect and commit disk changes with <code>cowsh diff</code>.</p>
+      </div>
     </div>
-    <div class="bar-row">
-      <dt>Daemonless CoW Thaw (<code>COWSH_NO_POOL=1</code>)</dt>
-      <dd>
-        <div class="bar-track"><span class="bar-fill bar-thaw" style="width: 17.3%"></span></div>
-        <span class="bar-val">12.8 ms <small>(5.8x faster · p95 14.6 ms)</small></span>
-      </dd>
+    <figcaption>Every shell runs in its own hardware-isolated Apple Silicon VM with zero shared mutable state.</figcaption>
+  </figure>`;
+}
+
+function renderMemoryMapDiagram() {
+  const rows = [
+    { addr: "0x0800_0000", size: "64 KiB", name: "GICv3 Distributor (GICD)", kind: "mmio" },
+    { addr: "0x080A_0000", size: "128 KiB / vCPU", name: "GICv3 Redistributors (GICR)", kind: "mmio" },
+    { addr: "0x0900_0000", size: "4 KiB", name: "PL011 UART0 (Console / Boot)", kind: "mmio" },
+    { addr: "0x0901_0000", size: "4 KiB", name: "PL011 UART1 (Control Fallback)", kind: "mmio" },
+    { addr: "0x0A00_0000", size: "4 KiB", name: "VirtIO-MMIO Slot 0 (virtio-vsock, IRQ 48)", kind: "virtio" },
+    { addr: "0x0A00_1000", size: "4 KiB", name: "VirtIO-MMIO Slot 1 (virtio-blk, IRQ 49)", kind: "virtio" },
+    { addr: "0x0A00_2000", size: "4 KiB", name: "VirtIO-MMIO Slot 2 (virtio-net, IRQ 50)", kind: "virtio" },
+    { addr: "0x0A00_3000", size: "4 KiB", name: "VirtIO-MMIO Slot 3 (virtio-fs, IRQ 51)", kind: "virtio" },
+    { addr: "0x4000_0000", size: "64 MiB to 16 GiB", name: "Guest RAM (Kernel Image, Initramfs, DTB, Page Heap)", kind: "ram" },
+  ];
+
+  const items = rows
+    .map(
+      (r) => `<div class="mem-row mem-${r.kind}">
+        <code class="mem-addr">${r.addr}</code>
+        <span class="mem-name">${r.name}</span>
+        <span class="mem-size">${r.size}</span>
+      </div>`
+    )
+    .join("");
+
+  return `<figure class="diagram-card" aria-label="Guest IPA memory map">
+    <div class="mem-map">${items}</div>
+    <figcaption>Fixed ARM64 Intermediate Physical Address (IPA) layout mapped inside <code>Hypervisor.framework</code>.</figcaption>
+  </figure>`;
+}
+
+function renderPoolDiagram() {
+  return `<figure class="diagram-card" aria-label="CWPL v4 worker pool dispatch flow">
+    <div class="flow-steps">
+      <div class="flow-step">
+        <span class="flow-num">01</span>
+        <p class="flow-title">Pre-Warmed Standby</p>
+        <p class="flow-desc">Coordinator keeps <code>N</code> thawed workers parked on <code>MAP_PRIVATE</code> memory, ready before you run a command.</p>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">&rarr;</div>
+      <div class="flow-step">
+        <span class="flow-num">02</span>
+        <p class="flow-title">SCM_RIGHTS Handoff</p>
+        <p class="flow-desc">CLI connects over Unix socket, sends command and TTY FDs via <code>CWPL v4</code>, and wakes one worker immediately.</p>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">&rarr;</div>
+      <div class="flow-step">
+        <span class="flow-num">03</span>
+        <p class="flow-title">One-Shot &amp; Refill</p>
+        <p class="flow-desc">Worker executes once and exits (never reused). Coordinator spawns a fresh replacement worker in the background.</p>
+      </div>
     </div>
-    <div class="bar-row">
-      <dt>Pooled CLI (<code>cowsh -c true</code>)</dt>
-      <dd>
-        <div class="bar-track"><span class="bar-fill bar-pool-cli" style="width: 9.1%"></span></div>
-        <span class="bar-val">6.7 ms <small>(11.0x faster · p95 7.0 ms)</small></span>
-      </dd>
-    </div>
-    <div class="bar-row">
-      <dt>Pooled Direct Socket (<code>PoolClient</code>)</dt>
-      <dd>
-        <div class="bar-track"><span class="bar-fill bar-pool-sock" style="width: 3.1%"></span></div>
-        <span class="bar-val">2.3 ms <small>(31.5x faster · 96/100 pool hits)</small></span>
-      </dd>
-    </div>
-  </dl>
-  <figcaption>Figure 4: Grounded from <code>benchmarks/latest-interleaved.csv</code> (2026-12-14, commit <code>a0da3c5</code>).</figcaption>
-</figure>`.trim();
+    <figcaption>Strict one-shot worker invariant: zero cross-command state leakage with sub-7 ms CLI latency.</figcaption>
+  </figure>`;
+}
+
+function renderBenchmarksDiagram() {
+  const rows = [
+    { label: "Pooled Direct (PoolClient)", median: 2.3, p95: 2.9, p99: 5.8, speedup: "31.5x", pct: 4, cls: "bar-cyan" },
+    { label: "Pooled CLI (cowsh -s default -c true)", median: 6.7, p95: 7.0, p99: 7.1, speedup: "11.0x", pct: 10, cls: "bar-cyan" },
+    { label: "Daemonless CoW Thaw (COWSH_NO_POOL=1)", median: 12.8, p95: 14.6, p99: 14.8, speedup: "5.8x", pct: 18, cls: "bar-emerald" },
+    { label: "Cold Boot (cowsh --cold -c true)", median: 74.0, p95: 77.6, p99: 80.7, speedup: "1.0x", pct: 100, cls: "bar-muted" },
+  ];
+
+  const bars = rows
+    .map(
+      (r) => `<div class="bench-row">
+        <div class="bench-head">
+          <span class="bench-name">${r.label}</span>
+          <span class="bench-metrics"><strong>${r.median.toFixed(1)} ms</strong> median · p95 ${r.p95.toFixed(1)} ms · p99 ${r.p99.toFixed(1)} ms <span class="bench-badge">${r.speedup}</span></span>
+        </div>
+        <div class="bench-track" aria-hidden="true">
+          <div class="bench-fill ${r.cls}" style="width:${r.pct}%"></div>
+        </div>
+      </div>`
+    )
+    .join("");
+
+  return `<figure class="diagram-card" aria-label="Apple M4 startup latency chart">
+    <div class="bench-chart">${bars}</div>
+    <figcaption>Apple M4 (macOS 27.2.1, Linux 6.12.11, 128 MiB RAM, n=100 interleaved runs, <code>benchmarks/latest-interleaved.csv</code>).</figcaption>
+  </figure>`;
 }

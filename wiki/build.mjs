@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Marked } from "marked";
-import { SITE, CATEGORIES, ALL_PAGES } from "./site.config.mjs";
+import { SITE, CATEGORIES, ALL_PAGES, LEGACY_REDIRECTS } from "./site.config.mjs";
 import { renderDiagram } from "./diagrams.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -94,7 +94,7 @@ function parseFrontmatter(raw) {
 function highlightCode(rawCode, lang) {
   const cleanLang = (lang || "text").toLowerCase();
   if (
-    !["bash", "sh", "zsh", "shell", "rust", "rs", "json", "toml", "yaml", "yml"].includes(
+    !["bash", "sh", "zsh", "shell", "rust", "rs", "json", "toml", "yaml", "yml", "dockerfile", "cowfile"].includes(
       cleanLang
     )
   ) {
@@ -111,13 +111,13 @@ function highlightLine(line, lang) {
   const rustKw =
     /^(pub|fn|let|mut|const|struct|enum|impl|use|mod|crate|if|else|match|for|while|loop|return|unsafe|extern|as|in|where|self|Self|true|false|Some|None|Ok|Err)\b/;
   const shKw = /^(export|if|then|else|fi|for|do|done|while|case|esac|in|function|trap)\b/;
+  const cowfileKw = /^(FROM|RUN|COPY|ENV|WORKDIR|PORT|NET|RAM|CPUS|PERSIST|MATRIX|CMD|ENTRYPOINT|EXPOSE)\b/;
 
   let out = "";
   let i = 0;
   while (i < line.length) {
-    // Comments
     if (
-      (["bash", "sh", "zsh", "shell", "toml", "yaml", "yml"].includes(lang) &&
+      (["bash", "sh", "zsh", "shell", "toml", "yaml", "yml", "dockerfile", "cowfile"].includes(lang) &&
         line[i] === "#" &&
         (i === 0 || /\s/.test(line[i - 1]))) ||
       (["rust", "rs"].includes(lang) && line.slice(i, i + 2) === "//")
@@ -126,7 +126,6 @@ function highlightLine(line, lang) {
       break;
     }
 
-    // Quoted strings (skip Rust lifetime quotes like 'static)
     if (line[i] === '"' || (line[i] === "'" && !["rust", "rs"].includes(lang))) {
       const q = line[i];
       let j = i + 1;
@@ -146,7 +145,6 @@ function highlightLine(line, lang) {
       continue;
     }
 
-    // Hex literals / numbers
     const hexMatch = line.slice(i).match(/^0x[0-9a-fA-F_]+/);
     if (hexMatch && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
       out += `<span class="tok-num">${escapeHtml(hexMatch[0])}</span>`;
@@ -154,7 +152,6 @@ function highlightLine(line, lang) {
       continue;
     }
 
-    // CLI flags / env vars in shell
     if (["bash", "sh", "zsh", "shell"].includes(lang)) {
       const envMatch = line.slice(i).match(/^(COWSH_[A-Z0-9_]+|\$COWSH_[A-Z0-9_]+|\$HOME|\$\{[^}]+\})/);
       if (envMatch && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
@@ -170,12 +167,13 @@ function highlightLine(line, lang) {
       }
     }
 
-    // Keywords
     const kwRegex = ["rust", "rs"].includes(lang)
       ? rustKw
-      : ["bash", "sh", "zsh", "shell"].includes(lang)
-        ? shKw
-        : null;
+      : ["dockerfile", "cowfile"].includes(lang)
+        ? cowfileKw
+        : ["bash", "sh", "zsh", "shell"].includes(lang)
+          ? shKw
+          : null;
     if (kwRegex && (i === 0 || !/[a-zA-Z0-9_]/.test(line[i - 1]))) {
       const kwMatch = line.slice(i).match(kwRegex);
       if (kwMatch) {
@@ -225,6 +223,49 @@ function renderPortalGrid(rootPrefix) {
     </section>`;
   }).join("");
   return `<div class="portal-grid">${cards}</div>`;
+}
+
+function renderHomeHero(rootPrefix) {
+  return `<section class="home-hero" aria-labelledby="top">
+    <div class="hero-eyebrow">
+      <span class="hero-pill">v${escapeHtml(SITE.version)}</span>
+      <span>Apple Silicon · macOS 15+ · Linux ${escapeHtml(SITE.kernelVersion)}</span>
+    </div>
+    <h1 id="top">Millisecond Linux microVMs on Apple Silicon.</h1>
+    <p class="hero-lead">Snapshot-restored Copy-on-Write ARM64 Linux shells with APFS-cloned disks, Cowfile builds, parallel distro matrix runs, and a built-in MCP server. No Docker daemon. No root.</p>
+    <div class="hero-install" data-install-tabs>
+      <div class="install-tabs" role="tablist" aria-label="Installation method">
+        <button type="button" role="tab" class="install-tab active" aria-selected="true" data-tab="cargo">Cargo</button>
+        <button type="button" role="tab" class="install-tab" aria-selected="false" data-tab="brew">Homebrew</button>
+        <button type="button" role="tab" class="install-tab" aria-selected="false" data-tab="script">Shell Script</button>
+      </div>
+      <div class="install-cmd-row">
+        <code class="install-cmd" data-install-cmd>cargo install cowsh</code>
+        <button type="button" class="copy-btn install-copy" data-copy-install>Copy</button>
+      </div>
+    </div>
+    <div class="hero-actions">
+      <a class="btn-primary" href="${pageUrl("install", rootPrefix)}">Get Started</a>
+      <a class="btn-secondary" href="${pageUrl("cli", rootPrefix)}">CLI Reference</a>
+      <a class="btn-ghost" href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </section>`;
+}
+
+function renderFooterSitemap(rootPrefix) {
+  const cols = CATEGORIES.map((cat) => {
+    const links = cat.pages
+      .map(
+        (p) =>
+          `<li><a href="${pageUrl(p.slug, rootPrefix)}">${escapeHtml(p.navLabel)}</a></li>`
+      )
+      .join("");
+    return `<div class="footer-col">
+      <p class="footer-col-title">${escapeHtml(cat.label)}</p>
+      <ul>${links}</ul>
+    </div>`;
+  }).join("");
+  return `<nav class="footer-sitemap" aria-label="Documentation sitemap">${cols}</nav>`;
 }
 
 function compileMarkdownPage(pageMeta, rootPrefix) {
@@ -342,12 +383,14 @@ function compileMarkdownPage(pageMeta, rootPrefix) {
   md.use({ renderer });
   let htmlBody = parser.parse(body);
 
-  // Replace custom diagram and portal block tokens
   htmlBody = htmlBody.replace(/<p>\{\{stats-hero\}\}<\/p>/g, () =>
-    renderDiagram("stats-hero")
+    renderDiagram("stats-hero", rootPrefix)
+  );
+  htmlBody = htmlBody.replace(/<p>\{\{feature-grid\}\}<\/p>/g, () =>
+    renderDiagram("feature-grid", rootPrefix)
   );
   htmlBody = htmlBody.replace(/<p>\{\{diagram:([a-z0-9-]+)\}\}<\/p>/g, (_, name) =>
-    renderDiagram(name)
+    renderDiagram(name, rootPrefix)
   );
   htmlBody = htmlBody.replace(/<p>\{\{category-portal\}\}<\/p>/g, () =>
     renderPortalGrid(rootPrefix)
@@ -380,7 +423,7 @@ function compileMarkdownPage(pageMeta, rootPrefix) {
     const bodyText = sectionTextById.get(h.id) || h.snippetText;
     const preview = bodyText.length > 120 ? `${bodyText.slice(0, 117)}...` : bodyText;
     searchEntries.push({
-      title: `${title} — ${h.text}`,
+      title: `${title} / ${h.text}`,
       section: pageMeta.categoryLabel,
       url: `${pageUrl(pageMeta.slug, "")}#${h.id}`,
       snippet: preview || h.snippetText,
@@ -536,14 +579,14 @@ function renderPageHtml({
   buildId,
 }) {
   const { meta, title, subtitle, headings, htmlBody } = compiled;
+  const isHome = pageMeta.slug === "index";
   const origin = SITE.defaultOrigin.replace(/\/$/, "");
-  const fullTitle =
-    pageMeta.slug === "index"
-      ? `${SITE.shortName} — Snapshot-Restored CoW Linux MicroVMs for Apple Silicon`
-      : `${title} — ${SITE.shortName} Docs`;
-  const canonicalUrl = `${origin}/${pageMeta.slug === "index" ? "" : `${pageMeta.slug}/`}`;
+  const fullTitle = isHome
+    ? `${SITE.shortName} | Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon`
+    : `${title} | ${SITE.shortName} Docs`;
+  const canonicalUrl = `${origin}/${isHome ? "" : `${pageMeta.slug}/`}`;
   const ogImageUrl = `${origin}/assets/og-image.png`;
-  const ogType = pageMeta.slug === "index" ? "website" : "article";
+  const ogType = isHome ? "website" : "article";
   const keywordsStr = Array.isArray(meta.keywords) ? meta.keywords.join(", ") : "";
   const jsonLdTag = renderJsonLd({
     pageMeta,
@@ -555,16 +598,24 @@ function renderPageHtml({
     lastmod,
   });
   const tocHtml = renderTocList(headings);
-  const metaBarHtml = pageMeta.slug === "index" ? "" : renderMetaBar(meta);
-  const relatedHtml = pageMeta.slug === "index" ? "" : renderRelatedLinks(meta, rootPrefix);
+  const relatedHtml = isHome ? "" : renderRelatedLinks(meta, rootPrefix);
   const sourceDocUrl = `${SITE.repoUrl}/blob/main/wiki/content/${pageMeta.slug}.md`;
 
-  const inlineTocHtml = tocHtml
-    ? `<details class="inline-toc">
-        <summary>Contents (${headings.filter((h) => h.depth === 2 || h.depth === 3).length})</summary>
-        <nav aria-label="Article contents">${tocHtml}</nav>
-      </details>`
-    : "";
+  const inlineTocHtml =
+    !isHome && tocHtml
+      ? `<details class="inline-toc">
+          <summary>On this page (${headings.filter((h) => h.depth === 2 || h.depth === 3).length})</summary>
+          <nav aria-label="Article contents">${tocHtml}</nav>
+        </details>`
+      : "";
+
+  const articleHeaderHtml = isHome
+    ? renderHomeHero(rootPrefix)
+    : `<div class="article-header">
+        <p class="article-kicker">${escapeHtml(pageMeta.categoryLabel)}</p>
+        <h1 id="top">${escapeHtml(title)}</h1>
+        <p class="article-lead">${escapeHtml(subtitle)}</p>
+      </div>`;
 
   const pagerHtml =
     prevPage || nextPage
@@ -586,19 +637,35 @@ function renderPageHtml({
         </nav>`
       : "";
 
+  const topNavLinks = [
+    { slug: "install", label: "Install" },
+    { slug: "distros-and-cowfile", label: "Guides" },
+    { slug: "cli", label: "CLI" },
+    { slug: "architecture", label: "Architecture" },
+  ]
+    .map((item) => {
+      const active =
+        pageMeta.slug === item.slug ||
+        (item.slug === "distros-and-cowfile" && pageMeta.categoryId === "guides");
+      return `<a href="${pageUrl(item.slug, rootPrefix)}"${
+        active ? ' class="top-nav-link active"' : ' class="top-nav-link"'
+      }>${item.label}</a>`;
+    })
+    .join("");
+
   return `<!DOCTYPE html>
 <html lang="en" data-root="${escapeHtml(rootPrefix)}" data-build="${escapeHtml(buildId)}" data-search-index="${escapeHtml(`${rootPrefix}${searchIndexAsset}`)}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <title>${escapeHtml(fullTitle)}</title>
   <meta name="description" content="${escapeHtml(subtitle)}">
   ${keywordsStr ? `<meta name="keywords" content="${escapeHtml(keywordsStr)}">` : ""}
   <meta name="author" content="${escapeHtml(SITE.author)}">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
-  <meta name="theme-color" content="#1793d1" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0b0f17" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#090d14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}">
   <link rel="sitemap" type="application/xml" title="Sitemap" href="${escapeHtml(origin)}/sitemap.xml">
   <link rel="icon" type="image/svg+xml" href="${rootPrefix}assets/favicon.svg">
@@ -613,12 +680,12 @@ function renderPageHtml({
   <meta property="og:image" content="${escapeHtml(ogImageUrl)}">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="cowsh — Snapshot-Restored Copy-on-Write Linux MicroVMs for Apple Silicon">
+  <meta property="og:image:alt" content="cowsh: Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${escapeHtml(fullTitle)}">
   <meta name="twitter:description" content="${escapeHtml(subtitle)}">
   <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">
-  <meta name="twitter:image:alt" content="cowsh — Snapshot-Restored Copy-on-Write Linux MicroVMs for Apple Silicon">
+  <meta name="twitter:image:alt" content="cowsh: Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon">
   ${jsonLdTag}
   <script>
     (function () {
@@ -635,32 +702,32 @@ function renderPageHtml({
   <link rel="stylesheet" href="${rootPrefix}assets/${escapeHtml(styleAsset)}">
 ${ANALYTICS_HEAD_HTML}
 </head>
-<body>
+<body class="${isHome ? "page-home" : "page-doc"}">
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
   <header class="site-header">
     <div class="header-inner">
       <div class="header-left">
         <button type="button" id="open-nav-btn" class="icon-btn mobile-only" aria-label="Open navigation menu" aria-haspopup="dialog" aria-controls="nav-dialog" aria-expanded="false">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
         </button>
         <a class="brand" href="${pageUrl("index", rootPrefix)}">
           <span class="brand-mark" aria-hidden="true">&gt;_</span>
           <span class="brand-name">cowsh</span>
-          <span class="brand-wiki">Wiki</span>
         </a>
         <span class="version-badge">v${escapeHtml(SITE.version)}</span>
+        <nav class="top-nav" aria-label="Top navigation">${topNavLinks}</nav>
       </div>
 
       <div class="header-actions">
-        <button type="button" id="open-search-btn" class="search-trigger" aria-haspopup="dialog" aria-controls="search-dialog" aria-label="Search wiki">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-          <span>Search wiki...</span>
+        <button type="button" id="open-search-btn" class="search-trigger" aria-haspopup="dialog" aria-controls="search-dialog" aria-label="Search documentation">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <span>Search docs</span>
           <kbd class="search-kbd" aria-hidden="true">/</kbd>
         </button>
 
-        <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Toggle color theme" title="Cycle theme: Auto / Light / Dark">
-          <span class="theme-label" id="theme-label">Theme</span>
+        <button type="button" id="theme-toggle-btn" class="icon-btn" aria-label="Toggle color theme" title="Cycle theme: Auto / Dark / Light">
+          <span class="theme-label" id="theme-label">Auto</span>
         </button>
 
         <a class="header-link" href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -669,20 +736,15 @@ ${ANALYTICS_HEAD_HTML}
   </header>
 
   <div class="wiki-shell">
-    <aside class="sidebar-rail" aria-label="Wiki categories">
-      <nav aria-label="Primary wiki navigation">
+    <aside class="sidebar-rail" aria-label="Documentation navigation">
+      <nav aria-label="Primary documentation navigation">
         ${renderSidebarNav(pageMeta.slug, rootPrefix, "side")}
       </nav>
     </aside>
 
     <main id="main-content" class="main-col" tabindex="-1">
       <article class="wiki-article">
-        <div class="article-header">
-          <p class="article-kicker">${escapeHtml(pageMeta.categoryLabel)}</p>
-          <h1 id="top">${escapeHtml(title)}</h1>
-          <p class="article-lead">${escapeHtml(subtitle)}</p>
-          ${metaBarHtml}
-        </div>
+        ${articleHeaderHtml}
 
         ${inlineTocHtml}
 
@@ -704,7 +766,7 @@ ${ANALYTICS_HEAD_HTML}
       ${
         tocHtml
           ? `<div class="toc-sticky">
-              <p class="toc-heading">Contents</p>
+              <p class="toc-heading">On this page</p>
               <nav class="toc-nav" aria-label="Page sections">
                 ${tocHtml}
               </nav>
@@ -716,43 +778,65 @@ ${ANALYTICS_HEAD_HTML}
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <p><strong>cowsh Wiki</strong> · Version <code>${escapeHtml(SITE.version)}</code> (${escapeHtml(SITE.snapshotFormat)}, ${escapeHtml(SITE.poolProtocol)}, Linux <code>${escapeHtml(SITE.kernelVersion)}</code>)</p>
-      <p>Created by <a href="${escapeHtml(SITE.authorUrl)}">${escapeHtml(SITE.author)}</a> · Licensed under <a href="${escapeHtml(SITE.repoUrl)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${escapeHtml(SITE.license)}</a> · <a href="${pageUrl("contributing", rootPrefix)}#documentation-sync-automation">Auto-synced via repository skill</a> · Press <kbd>/</kbd> to search</p>
+      ${renderFooterSitemap(rootPrefix)}
+      <div class="footer-bottom">
+        <p><strong>cowsh</strong> <code>v${escapeHtml(SITE.version)}</code> · ${escapeHtml(SITE.snapshotFormat)} · ${escapeHtml(SITE.poolProtocol)} · Linux <code>${escapeHtml(SITE.kernelVersion)}</code></p>
+        <p>Built by <a href="${escapeHtml(SITE.authorUrl)}">${escapeHtml(SITE.author)}</a> · <a href="${escapeHtml(SITE.repoUrl)}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">${escapeHtml(SITE.license)}</a> · <a href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a></p>
+      </div>
     </div>
   </footer>
 
   <dialog id="nav-dialog" class="wiki-dialog nav-drawer" aria-labelledby="nav-drawer-title" closedby="any">
     <div class="dialog-head">
-      <h2 id="nav-drawer-title">Wiki Navigation</h2>
+      <h2 id="nav-drawer-title">Navigation</h2>
       <form method="dialog">
         <button type="submit" class="icon-btn" aria-label="Close navigation menu">Close</button>
       </form>
     </div>
-    <nav class="drawer-nav" aria-label="Mobile wiki navigation">
+    <nav class="drawer-nav" aria-label="Mobile documentation navigation">
       ${renderSidebarNav(pageMeta.slug, rootPrefix, "drawer")}
     </nav>
     <div class="drawer-footer">
       <span class="version-badge">v${escapeHtml(SITE.version)}</span>
-      <a href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+      <a href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>
   </dialog>
 
   <dialog id="search-dialog" class="wiki-dialog search-dialog" aria-labelledby="search-dialog-title" closedby="any">
     <div class="dialog-head">
-      <h2 id="search-dialog-title">Search cowsh Wiki</h2>
+      <h2 id="search-dialog-title">Search cowsh Docs</h2>
       <form method="dialog">
         <button type="submit" class="icon-btn" aria-label="Close search dialog">Esc</button>
       </form>
     </div>
     <search>
-      <label for="wiki-search-input" class="visually-hidden">Search pages, flags, protocols, and sections</label>
-      <input id="wiki-search-input" type="search" placeholder="Filter by flag, protocol, IPA, or topic (e.g. CWPL, COWSHST7, clonefile)..." autocomplete="off" spellcheck="false">
+      <label for="wiki-search-input" class="visually-hidden">Search pages, commands, flags, and architecture</label>
+      <input id="wiki-search-input" type="search" placeholder="Search commands, flags, Cowfile, matrix, MCP, CWPL..." autocomplete="off" spellcheck="false">
     </search>
-    <p id="search-status" class="search-status" aria-live="polite">Type to filter across all wiki pages and headings.</p>
+    <p id="search-status" class="search-status" aria-live="polite">Type to search across all pages and sections.</p>
     <ul id="search-results" class="search-results"></ul>
   </dialog>
 
   <script src="${rootPrefix}assets/${escapeHtml(scriptAsset)}" defer></script>
+</body>
+</html>
+`;
+}
+
+function renderRedirectHtml(targetRel, origin) {
+  const absoluteTarget = `${origin}/${targetRel}`;
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="robots" content="noindex, follow">
+  <title>Redirecting | ${escapeHtml(SITE.name)}</title>
+  <link rel="canonical" href="${escapeHtml(absoluteTarget)}">
+  <meta http-equiv="refresh" content="0; url=../${escapeHtml(targetRel)}">
+  <script>location.replace("../${targetRel.replaceAll('"', '\\"')}");</script>
+</head>
+<body>
+  <p>Moved to <a href="../${escapeHtml(targetRel)}">${escapeHtml(absoluteTarget)}</a>.</p>
 </body>
 </html>
 `;
@@ -764,9 +848,9 @@ function renderNotFoundHtml(styleAsset) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow">
-  <title>Page Not Found — ${escapeHtml(SITE.name)}</title>
+  <title>Page Not Found | ${escapeHtml(SITE.name)}</title>
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./assets/${escapeHtml(styleAsset)}">
 ${ANALYTICS_HEAD_HTML}
@@ -774,8 +858,8 @@ ${ANALYTICS_HEAD_HTML}
 <body>
   <main id="main-content" class="not-found">
     <h1>Page not found</h1>
-    <p>The requested wiki article does not exist at this path.</p>
-    <p><a href="./">Return to cowsh Wiki Home</a></p>
+    <p>That documentation page does not exist at this path.</p>
+    <p><a class="btn-primary" href="./">Return to cowsh Docs</a></p>
   </main>
 </body>
 </html>
@@ -1092,12 +1176,21 @@ function build() {
       lastmod,
       priority: isHome
         ? "1.0"
-        : pageMeta.categoryId === "getting-started"
+        : pageMeta.categoryId === "start"
           ? "0.9"
-          : pageMeta.categoryId === "development"
-            ? "0.7"
+          : pageMeta.categoryId === "guides"
+            ? "0.85"
             : "0.8",
     });
+  }
+
+  const redirectFiles = [];
+  for (const r of LEGACY_REDIRECTS) {
+    const rDir = path.join(DIST_DIR, r.from);
+    fs.mkdirSync(rDir, { recursive: true });
+    const rFile = path.join(rDir, "index.html");
+    fs.writeFileSync(rFile, renderRedirectHtml(r.to, origin));
+    redirectFiles.push(rFile);
   }
 
   writeSeoFiles(sitemapEntries);
@@ -1108,7 +1201,7 @@ function build() {
 
   verifyDist(emittedHtmlFiles);
   console.log(
-    `Built ${ALL_PAGES.length} wiki pages (build=${buildId}, ${searchIndex.length} search entries, sitemap + robots + CNAME + sw.js) into ${DIST_DIR}`
+    `Built ${ALL_PAGES.length} docs pages + ${redirectFiles.length} redirects (build=${buildId}, v${SITE.version}, ${searchIndex.length} search entries) into ${DIST_DIR}`
   );
 }
 
