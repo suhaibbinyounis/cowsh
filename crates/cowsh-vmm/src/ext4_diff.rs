@@ -243,7 +243,7 @@ pub fn apply_ext4_diff_to_host(
         let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
             continue;
         };
-        let dst = host_dir.join(rel);
+        let dst = ensure_no_symlink_ancestors(host_dir, &rel)?;
         if let Ok(meta) = fs::symlink_metadata(&dst)
             && !meta.file_type().is_dir()
         {
@@ -268,7 +268,7 @@ pub fn apply_ext4_diff_to_host(
         let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
             continue;
         };
-        let dst = host_dir.join(rel);
+        let dst = ensure_no_symlink_ancestors(host_dir, &rel)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -289,7 +289,7 @@ pub fn apply_ext4_diff_to_host(
         let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
             continue;
         };
-        let dst = host_dir.join(rel);
+        let dst = ensure_no_symlink_ancestors(host_dir, &rel)?;
         match fs::symlink_metadata(&dst) {
             Ok(meta) if meta.file_type().is_dir() => {
                 let _ = fs::remove_dir_all(&dst);
@@ -340,6 +340,39 @@ pub fn resize_ext4_image(path: &Path, new_size_bytes: u64) -> io::Result<()> {
         let _ = fs::remove_file(&tmp_img);
     }
     res
+}
+
+/// Verifies that no parent component between `host_dir` and `host_dir.join(rel)` is a symlink.
+/// Prevents guest-created or pre-existing symlinks from redirecting `-v` sync-back writes or
+/// deletions outside `host_dir`.
+fn ensure_no_symlink_ancestors(host_dir: &Path, rel: &Path) -> io::Result<PathBuf> {
+    let mut cur = host_dir.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsafe relative path `{}`", rel.display()),
+                ));
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to traverse symlink `{}` during host volume sync",
+                            cur.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(host_dir.join(rel))
 }
 
 fn sanitize_ext4_rel_path(ext4_path: &str) -> io::Result<Option<PathBuf>> {
@@ -1299,6 +1332,75 @@ mod tests {
             fs::read_link(host_sync.join("link.txt")).unwrap(),
             PathBuf::from("added.txt")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_ext4_diff_rejects_symlink_traversal_outside_host_dir() {
+        let root = std::env::temp_dir().join(format!("cowsh-ext4-symesc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_a = root.join("src_a");
+        let src_b = root.join("src_b");
+        let host_sync = root.join("host_sync");
+        let outside = root.join("outside");
+        fs::create_dir_all(&src_a).unwrap();
+        fs::create_dir_all(src_b.join("escape")).unwrap();
+        fs::write(src_b.join("escape/pwned.txt"), b"escaped").unwrap();
+
+        fs::create_dir_all(&host_sync).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, host_sync.join("escape")).unwrap();
+
+        let img_a = root.join("a.ext4");
+        let img_b = root.join("b.ext4");
+        create_ext4_from_dir(&img_a, &src_a, Some(16 * 1024 * 1024)).unwrap();
+        create_ext4_from_dir(&img_b, &src_b, Some(16 * 1024 * 1024)).unwrap();
+
+        let report = Ext4DiffReport {
+            added: 1,
+            modified: 0,
+            deleted: 0,
+            entries: vec![Ext4DiffEntry {
+                change: Ext4DiffChange::Added,
+                kind: Ext4EntryKind::File,
+                path: "/escape/pwned.txt".to_owned(),
+                old_size: None,
+                new_size: Some(7),
+                old_mode: None,
+                new_mode: Some(0o644),
+                old_target: None,
+                new_target: None,
+                patch: None,
+            }],
+        };
+
+        let err = apply_ext4_diff_to_host(&img_b, &report, &host_sync).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!outside.join("pwned.txt").exists());
+        assert!(outside.join("secret.txt").exists());
+
+        let del_report = Ext4DiffReport {
+            added: 0,
+            modified: 0,
+            deleted: 1,
+            entries: vec![Ext4DiffEntry {
+                change: Ext4DiffChange::Deleted,
+                kind: Ext4EntryKind::File,
+                path: "/escape/secret.txt".to_owned(),
+                old_size: Some(4),
+                new_size: None,
+                old_mode: Some(0o644),
+                new_mode: None,
+                old_target: None,
+                new_target: None,
+                patch: None,
+            }],
+        };
+        let err_del = apply_ext4_diff_to_host(&img_b, &del_report, &host_sync).unwrap_err();
+        assert_eq!(err_del.kind(), io::ErrorKind::InvalidData);
+        assert!(outside.join("secret.txt").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

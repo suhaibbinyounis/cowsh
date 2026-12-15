@@ -378,6 +378,12 @@ impl VirtioVsock {
             let Some(chain) = self.queues[0].pop_avail(mem)? else {
                 break;
             };
+            if chain.checked_total_writable()? < VIRTIO_VSOCK_HDR_LEN {
+                if self.queues[0].push_used(mem, chain.head_index, 0)? {
+                    need_irq = true;
+                }
+                break;
+            }
             if pkt.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
                 pkt.fwd_cnt = self.host_fwd_cnt;
             }
@@ -1000,5 +1006,22 @@ mod tests {
         assert_eq!(out_buf.lock().unwrap().len(), VS_FRAME_MAX_PAYLOAD);
         assert_eq!(&*err_buf.lock().unwrap(), b"after-max\n");
         assert_eq!(vsock.exit_code(), Some(5));
+    }
+
+    #[test]
+    fn vsock_handles_undersized_rx_descriptor_for_control_packet() {
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, 1024 * 1024).unwrap();
+        let mut vsock = VirtioVsock::new(Box::new(io::sink()), Box::new(io::sink()));
+        let rx_ring = RAM_BASE + 0x1_0000;
+        setup_ring(&mut mem, &mut vsock, 0, rx_ring, 8);
+        post_rx_desc(&mut mem, rx_ring, 0, RAM_BASE + 0x3_0000, 16);
+        vsock.start_session(50_000, 1024);
+
+        vsock.process(&mem).unwrap();
+        assert_eq!(vsock.pending_ctrl.len(), 1);
+
+        post_rx_desc(&mut mem, rx_ring, 1, RAM_BASE + 0x3_1000, 128);
+        vsock.process(&mem).unwrap();
+        assert!(vsock.pending_ctrl.is_empty());
     }
 }

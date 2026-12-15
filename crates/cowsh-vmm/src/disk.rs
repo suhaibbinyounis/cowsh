@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ext4::validate_disk_size;
 
@@ -48,26 +49,45 @@ pub fn clone_disk_for_run(
     validate_disk_size(len)?;
 
     fs::create_dir_all(temp_dir)?;
-    let dst_name = unique_clone_name();
-    let dst_path = temp_dir.join(&dst_name);
-    let _ = fs::remove_file(&dst_path);
-
     let dir_fd = open_dir_nofollow(temp_dir)?;
-    let c_name = CString::new(dst_name.as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let clone_rc =
-        unsafe { fclonefileat(src_file.as_raw_fd(), dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
-    if clone_rc != 0 {
+    let mut dst_path = None;
+    for _ in 0..16 {
+        let dst_name = unique_clone_name();
+        let candidate = temp_dir.join(&dst_name);
+        let c_name = CString::new(dst_name.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let clone_rc =
+            unsafe { fclonefileat(src_file.as_raw_fd(), dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        if clone_rc == 0 {
+            dst_path = Some(candidate);
+            break;
+        }
         let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
         if matches!(
             err.raw_os_error(),
             Some(libc::EXDEV | libc::ENOTSUP | libc::EINVAL)
         ) {
-            copy_fd_to_dir_file(src_file, &dst_path)?;
+            match copy_fd_to_dir_file(src_file, &candidate) {
+                Ok(()) => {
+                    dst_path = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
         } else {
             return Err(err);
         }
     }
+    let dst_path = dst_path.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique CoW clone path after retries",
+        )
+    })?;
 
     let c_dst = CString::new(dst_path.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -145,8 +165,12 @@ fn copy_fd_to_dir_file(src_file: &File, dst_path: &Path) -> io::Result<()> {
 }
 
 fn unique_clone_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let nonce = CLONE_NONCE.fetch_add(1, Ordering::Relaxed);
-    format!("run-{}-{nonce}.ext4", std::process::id())
+    format!("run-{}-{nanos}-{nonce}.ext4", std::process::id())
 }
 
 fn open_dir_nofollow(dir: &Path) -> io::Result<File> {
@@ -192,8 +216,15 @@ mod tests {
         clone2.file.seek(SeekFrom::Start(128 * 1024)).unwrap();
         clone2.file.read_exact(&mut check).unwrap();
         assert_eq!(check, [0u8; 12]);
+        let clone3 = clone_disk_for_run(&src_file, &base_dir, true).unwrap();
+        let preserved3 = clone3.preserved_path.clone().unwrap();
+        assert_ne!(preserved, preserved3);
+        assert!(preserved.is_file());
+        assert!(preserved3.is_file());
+
         drop(clone1);
         drop(clone2);
+        drop(clone3);
         let _ = fs::remove_dir_all(&base_dir);
     }
 }

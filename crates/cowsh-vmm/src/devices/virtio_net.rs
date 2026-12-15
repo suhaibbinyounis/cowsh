@@ -244,7 +244,12 @@ impl VirtioNet {
             let Some(frame) = nat.pop_rx_frame() else {
                 break;
             };
-            let written = chain.write_slices(mem, &[&hdr, &frame])?;
+            let needed = hdr.len() + frame.len();
+            let written = if chain.checked_total_writable()? < needed {
+                0
+            } else {
+                chain.write_slices(mem, &[&hdr, &frame])?
+            };
             if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
                 need_irq = true;
             }
@@ -314,7 +319,10 @@ impl MmioDevice for VirtioNet {
             0x030 => self.queue_sel = val,
             0x038 => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.num = (val as u16).min(q.num_max);
+                    let v = (val as u16).min(q.num_max);
+                    if v > 0 && v.is_power_of_two() {
+                        q.num = v;
+                    }
                 }
             }
             0x044 => {
@@ -363,5 +371,67 @@ impl MmioDevice for VirtioNet {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::net_nat::{GATEWAY_IP, GUEST_IP};
+    use crate::devices::virtio_queue::VRING_DESC_F_WRITE;
+    use crate::layout::RAM_BASE;
+
+    #[test]
+    fn virtio_net_drops_oversized_rx_frame_and_validates_queue_num() {
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, 1024 * 1024).unwrap();
+        let mut net = VirtioNet::new();
+        net.enable_nat(&[]).unwrap();
+
+        net.write(0x030, 4, 0);
+        net.write(0x038, 4, 3);
+        assert_eq!(net.queues[0].num, 256);
+        net.write(0x038, 4, 8);
+        assert_eq!(net.queues[0].num, 8);
+
+        let rx_ring = RAM_BASE + 0x1_0000;
+        net.write(0x080, 4, rx_ring);
+        net.write(0x084, 4, rx_ring >> 32);
+        net.write(0x090, 4, rx_ring + 0x1000);
+        net.write(0x094, 4, (rx_ring + 0x1000) >> 32);
+        net.write(0x0a0, 4, rx_ring + 0x2000);
+        net.write(0x0a4, 4, (rx_ring + 0x2000) >> 32);
+        net.write(0x044, 4, 1);
+
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&(RAM_BASE + 0x3_0000).to_le_bytes());
+        desc[8..12].copy_from_slice(&16u32.to_le_bytes());
+        desc[12..14].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
+        mem.write_at_ipa(rx_ring, &desc).unwrap();
+        mem.write_at_ipa(rx_ring + 0x1004, &0u16.to_le_bytes())
+            .unwrap();
+        mem.write_at_ipa(rx_ring + 0x1002, &1u16.to_le_bytes())
+            .unwrap();
+
+        let mut arp = Vec::with_capacity(42);
+        arp.extend_from_slice(&[0xff; 6]);
+        arp.extend_from_slice(&GUEST_MAC);
+        arp.extend_from_slice(&0x0806u16.to_be_bytes());
+        arp.extend_from_slice(&1u16.to_be_bytes());
+        arp.extend_from_slice(&0x0800u16.to_be_bytes());
+        arp.push(6);
+        arp.push(4);
+        arp.extend_from_slice(&1u16.to_be_bytes());
+        arp.extend_from_slice(&GUEST_MAC);
+        arp.extend_from_slice(&GUEST_IP.octets());
+        arp.extend_from_slice(&[0; 6]);
+        arp.extend_from_slice(&GATEWAY_IP.octets());
+        net.nat.as_mut().unwrap().handle_guest_tx(&arp);
+        assert!(net.has_pending_work());
+
+        net.poll_backend(&mem).unwrap();
+        assert!(!net.nat.as_ref().unwrap().has_rx_frames());
+        let mut used_len = [0u8; 4];
+        mem.read_at_ipa(rx_ring + 0x2008, &mut used_len).unwrap();
+        assert_eq!(u32::from_le_bytes(used_len), 0);
     }
 }

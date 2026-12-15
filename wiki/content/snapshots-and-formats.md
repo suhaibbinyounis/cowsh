@@ -18,6 +18,7 @@ Each saved snapshot lives in a self-contained directory under `$COWSH_HOME/snaps
 
 ```text
 ~/.cowsh/
+├── default-snapshot           # Optional active default snapshot name (set via `cowsh distro use`)
 ├── kernels/linux-arm64/       # Downloaded Linux 6.12.11 Image + initramfs.cpio.gz + SHA256SUMS
 ├── snapshots/
 │   ├── .freeze-<name>.lock    # Exclusive/shared flock(2) coordination inode

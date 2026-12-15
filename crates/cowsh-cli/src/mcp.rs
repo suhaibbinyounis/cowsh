@@ -138,7 +138,7 @@ fn tool_definitions() -> Value {
                     },
                     "snapshot": {
                         "type": "string",
-                        "description": "Frozen snapshot name to thaw from (default: \"default\")."
+                        "description": "Frozen snapshot name to thaw from (defaults to the active default snapshot)."
                     },
                     "timeout_secs": {
                         "type": "number",
@@ -172,7 +172,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "snapshot": {
                         "type": "string",
-                        "description": "Snapshot name to inspect (default: \"default\")."
+                        "description": "Snapshot name to inspect (defaults to the active default snapshot)."
                     }
                 }
             }
@@ -199,7 +199,8 @@ fn handle_tool_call(sdk: &Cowsh, params: &Value) -> Result<Value, (i32, String)>
             let snapshot = args
                 .get("snapshot")
                 .and_then(Value::as_str)
-                .unwrap_or("default");
+                .map(str::to_owned)
+                .unwrap_or_else(|| sdk.store().active_default_snapshot());
             let timeout_secs = args
                 .get("timeout_secs")
                 .and_then(Value::as_f64)
@@ -223,7 +224,7 @@ fn handle_tool_call(sdk: &Cowsh, params: &Value) -> Result<Value, (i32, String)>
                 cols: 80,
             };
 
-            match sdk.exec(snapshot, command, &opts) {
+            match sdk.exec(&snapshot, command, &opts) {
                 Ok(out) => {
                     let stdout_text = truncate_lossy(&out.stdout, MAX_MCP_OUTPUT_BYTES);
                     let stderr_text = truncate_lossy(&out.stderr, MAX_MCP_OUTPUT_BYTES);
@@ -285,8 +286,9 @@ fn handle_tool_call(sdk: &Cowsh, params: &Value) -> Result<Value, (i32, String)>
             let snapshot = args
                 .get("snapshot")
                 .and_then(Value::as_str)
-                .unwrap_or("default");
-            match sdk.pool_status(snapshot) {
+                .map(str::to_owned)
+                .unwrap_or_else(|| sdk.store().active_default_snapshot());
+            match sdk.pool_status(&snapshot) {
                 Ok(Some(status)) => Ok(json!({
                     "content": [{
                         "type": "text",
@@ -377,5 +379,27 @@ mod tests {
         .unwrap();
         let unknown_json: Value = serde_json::from_str(&unknown).unwrap();
         assert_eq!(unknown_json["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn mcp_pool_status_uses_configured_active_default_snapshot() {
+        let home = std::env::temp_dir().join(format!("cowsh-mcp-def-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let sdk = Cowsh::with_home(&home);
+        std::fs::create_dir_all(sdk.store().snapshot("ubuntu").unwrap()).unwrap();
+        sdk.store().set_default_snapshot("ubuntu").unwrap();
+
+        let reply = handle_line(
+            &sdk,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cowsh_pool_status","arguments":{}}}"#,
+        )
+        .unwrap();
+        let json: Value = serde_json::from_str(&reply).unwrap();
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["snapshot"], "ubuntu");
+        assert_eq!(payload["running"], false);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

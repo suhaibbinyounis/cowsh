@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+# 1. Block accidental VM/disk/runtime artifacts
+STAGED="$(git diff --cached --name-only)"
+if echo "$STAGED" | grep -Eq '(^|/)(base\.mem|base\.state|\.cowsh/)|\.ext4$'; then
+    echo "pre-commit: refusing to commit VM disk/memory/runtime artifacts:" >&2
+    echo "$STAGED" | grep -E '(^|/)(base\.mem|base\.state|\.cowsh/)|\.ext4$' >&2
+    exit 1
+fi
+
+# 2. Verify wiki builds cleanly when wiki/content changes (wiki/dist is gitignored)
+if echo "$STAGED" | grep -q '^wiki/content/' && [[ -f wiki/build.mjs ]] && command -v node >/dev/null 2>&1; then
+    node wiki/build.mjs >/dev/null
+fi
+
+# 3. Rust formatting check
+cargo fmt --all -- --check
+
+# 4. Version consistency check
+./scripts/check-versions.sh

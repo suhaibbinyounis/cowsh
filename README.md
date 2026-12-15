@@ -2,13 +2,13 @@
 
 # cowsh
 
-**Snapshot-restored Copy-on-Write Linux microVM execution engine for Apple Silicon.**
+**Instant, disposable ARM64 Linux microVMs on Apple Silicon, restored from Copy-on-Write snapshots.**
 
-Boot Linux once, save its machine state, and run each command in a fresh VM restored from that snapshot over `Hypervisor.framework` with `virtio-vsock` I/O, optional APFS `clonefile(2)` writable `ext4` disks, host directory volumes, OCI image imports, native MCP server mode, and opt-in `virtio-net` NAT. On Apple M4 (`cowsh v0.3.0`, Linux `6.12.11`), the latest serial baseline measured **12.8 ms daemonless CoW thaw**, **6.7 ms pooled CLI**, and **2.3 ms pooled direct socket** (vs **74.0 ms** cold boot).
+Docker Desktop, OrbStack, and Lima keep one persistent shared-kernel VM running in the background; cold-boot microVMs reboot Linux on every run. `cowsh` boots Linux once, freezes its full machine state, and restores a fresh hardware-virtualized VM per command over raw `Hypervisor.framework` with `MAP_PRIVATE` RAM sharing and APFS `clonefile(2)` CoW `ext4` disks. Dirty writes vanish on exit unless you opt into `--persist` or `--keep-disk`. On Apple M4 (`cowsh v0.3.0`, Linux `6.12.11`), the latest serial baseline measured **12.8 ms daemonless CoW thaw**, **6.7 ms pooled CLI**, and **2.3 ms pooled direct socket** (vs **74.0 ms** cold boot).
 
 [![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-000000?style=flat-square)](https://developer.apple.com/documentation/hypervisor)
 [![Architecture](https://img.shields.io/badge/arch-ARM64%20%2F%20AArch64-2563eb?style=flat-square)](#architecture)
-[![Latest release](https://img.shields.io/badge/latest%20release-v0.2.0-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.2.0)
+[![Latest release](https://img.shields.io/badge/latest%20release-v0.4.1-0ea5e9?style=flat-square)](https://github.com/suhaibbinyounis/cowsh/releases/tag/v0.4.1)
 [![Wiki](https://img.shields.io/badge/docs-cowsh.suhaib.in-1793d1?style=flat-square)](https://cowsh.suhaib.in/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-16a34a?style=flat-square)](LICENSE)
 
@@ -50,85 +50,42 @@ brew install cowsh
 # Or build HEAD from main:
 # brew install --HEAD suhaibbinyounis/cowsh/cowsh
 
-# Or zero-dependency curl installer (downloads v0.2.0 latest release into /usr/local/bin)
+# Or zero-dependency curl installer (downloads the latest GitHub Release into /usr/local/bin)
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
 ```
 
-By default this installs the latest published GitHub Release (`v0.2.0`) into `/usr/local/bin`. Install without `sudo` or pin a release using environment variables:
+Install without `sudo` or pin a specific release tag using environment variables:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | \
-  COWSH_VERSION=v0.2.0 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
+  COWSH_VERSION=v0.4.1 COWSH_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
-Run a command or open a Linux shell:
+Run a command, open a shell, or set up a full Linux distro as your default:
 
 ```bash
 cowsh doctor
 cowsh -c "uname -a"
+cowsh distro create ubuntu && cowsh distro use ubuntu
 cowsh
 ```
 
-On first use, `cowsh` downloads and verifies its pinned base kernel and initramfs, then freezes the default snapshot. Later invocations thaw from that snapshot.
+On first use, `cowsh` downloads and verifies its pinned base kernel and initramfs, then freezes the `default` snapshot. Later invocations thaw from that snapshot (or from whichever distro you selected with `cowsh distro use`).
 
 ### Updating cowsh
 
-On builds from `main` (and releases after `v0.2.0`), `cowsh` can update itself in place—stopping running pools, downloading and SHA-256-verifying the signed release tarball, re-signing with the Hypervisor entitlement, swapping the binary atomically, and checking `cowsh doctor`:
+`cowsh` updates itself in place: stopping running pools, downloading and SHA-256-verifying the release tarball, re-signing with the Hypervisor entitlement, swapping the binary atomically, and checking `cowsh doctor`:
 
 ```bash
 cowsh --update            # or: cowsh update
 cowsh --update --refresh  # also clears cached base kernel/initramfs and rebuilds `default`
 ```
 
-If you are currently on `v0.2.0` or earlier (before self-update was added) or want to update manually:
-
-1. **Stop any running worker pools** so old coordinator/worker processes do not linger:
-
-   ```bash
-   cowsh pool stop
-   ```
-
-2. **Update the binary** by re-running the installer (matching `COWSH_INSTALL_DIR` if you installed outside `/usr/local/bin`):
-
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | sh
-   ```
-
-   If you built from source, pull and rebuild/install instead:
-
-   ```bash
-   git pull
-   make build
-   sudo install -m 755 target/release/cowsh /usr/local/bin/cowsh
-   ./scripts/sign.sh /usr/local/bin/cowsh
-   ```
-
-3. **Verify and refresh snapshots & base images:**
-
-   ```bash
-   cowsh doctor
-   ```
-
-   * **Upgrading snapshots:** Whenever a release changes snapshot format (`COWSHST*`) or VMM version, regenerate existing snapshots. On `v0.2.0` release binaries upgrading from `v0.1.x` (or for any custom/named snapshot), run:
-
-     ```bash
-     cowsh freeze default --force
-     # Repeat for custom snapshots (re-passing --disk / -m as needed):
-     # cowsh freeze <name> --force
-     ```
-
-     *(Builds on `main` after `v0.2.0` automatically refresh plain, diskless `default` snapshots on the next `cowsh` run or during `cowsh --update`.)*
-
-   * **Refreshing the cached kernel/initramfs bundle:** To re-download the pinned Linux `Image` + `initramfs.cpio.gz` into `~/.cowsh/kernels/linux-arm64/`:
-
-     ```bash
-     rm -rf ~/.cowsh/kernels/linux-arm64
-     cowsh freeze default --force
-     ```
+Plain diskless `default` snapshots auto-refresh across snapshot format upgrades. For custom or distro snapshots, run `cowsh freeze <name> --force`. If you installed via Homebrew, run `brew upgrade cowsh`; if you built from source, run `git pull && make build && sudo install -m 755 target/release/cowsh /usr/local/bin/cowsh && ./scripts/sign.sh /usr/local/bin/cowsh`.
 
 ### Uninstalling cowsh
 
-On builds from `main` (and releases after `v0.2.0`), stop pools, remove the `cowsh` binary, and delete `$COWSH_HOME` (`~/.cowsh`) in one command:
+Stop running pools, remove the `cowsh` binary (and any `.cowsh.update.*` staging leftovers), clear `$TMPDIR` runtime files, and delete `$COWSH_HOME` (`~/.cowsh`, including read-only trees and all distro snapshots) in one command:
 
 ```bash
 cowsh --uninstall               # interactive confirmation
@@ -137,35 +94,7 @@ cowsh --uninstall --keep-data   # delete binary only; keep ~/.cowsh
 cowsh --uninstall --data-only   # delete ~/.cowsh only; keep binary
 ```
 
-To uninstall manually (or on `v0.2.0` and earlier binaries):
-
-1. **Stop any running worker pools** and (optionally) delete individual snapshots first:
-
-   ```bash
-   cowsh pool stop
-   # Optional: remove individual snapshots instead of everything
-   # cowsh snapshot list && cowsh snapshot rm <name>
-   ```
-
-2. **Delete the binary** from your install path (default `/usr/local/bin/cowsh`, or `~/.local/bin/cowsh` if you set `COWSH_INSTALL_DIR`):
-
-   ```bash
-   # Check which binary path(s) are installed:
-   which -a cowsh
-
-   # Default system install:
-   sudo rm -f /usr/local/bin/cowsh
-   # Or user-local install:
-   rm -f ~/.local/bin/cowsh
-   ```
-
-3. **Delete cached snapshots, kernels, pool runtime files, and preserved `--keep-disk` clones** under `$COWSH_HOME` (default `~/.cowsh`):
-
-   ```bash
-   rm -rf "${COWSH_HOME:-$HOME/.cowsh}"
-   ```
-
-   `cowsh` installs no background launch agents, kernel extensions, or files outside the binary and `$COWSH_HOME`.
+If you installed via Homebrew, also run `brew uninstall cowsh && brew untap suhaibbinyounis/cowsh`. `cowsh` installs no background launch agents, kernel extensions, or files outside the binary, `$COWSH_HOME`, and transient `$TMPDIR` staging files.
 
 ### Build from source (including Milestone 002/003 VirtIO features)
 
@@ -246,12 +175,13 @@ cowsh freeze app-branch --from-snapshot app-warm -c "sleep 30 &"
 cowsh --net -c "ip -4 addr show dev eth0"
 cowsh -s app-warm -p 8080:80 -c "busybox httpd -f -p 80"
 
-# First-class Linux distros, persistent package installs, host volumes & MCP
+# First-class Linux distros, default selection, persistent installs, host volumes & MCP
 cowsh distro list                                   # List built-in ARM64 distro presets
 cowsh distro create alpine                          # Pull alpine:3.21 into sparse ext4 & freeze
 cowsh distro create ubuntu                          # Pull ubuntu:24.04 (512 MiB RAM, 4 GiB sparse ext4)
-cowsh -d ubuntu --net --persist -c "apt-get update && apt-get install -y curl"
-cowsh -d ubuntu                                     # Instant interactive bash shell with curl baked in
+cowsh distro use ubuntu                             # Set ubuntu as default for cowsh / cowsh -c / pool
+cowsh --net --persist -c "apt-get update && apt-get install -y curl"
+cowsh                                               # Instant interactive bash shell with curl baked in
 cowsh -v ./project:/workspace -c "ls /workspace && echo done > /workspace/out.txt"
 cowsh -v ./project:/app:ro -c "cat /app/out.txt"    # Read-only mount; host stays untouched
 cowsh freeze custom --image ghcr.io/org/img:tag     # Pull any linux/arm64 OCI image into sparse ext4

@@ -2590,6 +2590,11 @@ impl StdinPump {
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        for fd in fds {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
         let shutdown_rd = fds[0];
         let shutdown_wr = fds[1];
         let (sender, receiver) = if stdin_fd.is_some() || signal_fd.is_some() || resize_fd.is_some()

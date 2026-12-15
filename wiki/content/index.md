@@ -33,9 +33,9 @@ cowsh -c "uname -a"
 Use multi-vCPU snapshots, warm runtime branching, opt-in networking, `ext4` diff/commit, worker pools, or the embeddable [`cowsh-sdk`](./contributing/#embedding-cowsh-sdk) Rust crate:
 
 ```bash
-# First-class Linux distros, persistent package installs, host volumes & MCP
-cowsh distro list && cowsh distro create ubuntu
-cowsh -d ubuntu --net --persist -c "apt-get update && apt-get install -y curl"
+# First-class Linux distros, default snapshot switching, persistent packages, host volumes & MCP
+cowsh distro list && cowsh distro create ubuntu && cowsh distro use ubuntu
+cowsh --net --persist -c "apt-get update && apt-get install -y curl"
 cowsh -v ./project:/workspace -c "ls /workspace && echo done > /workspace/out.txt"
 cowsh mcp
 

@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cowsh_vmm::ext4::create_ext4_from_dir;
+use cowsh_vmm::sha256::sha256_file_hex;
 use serde_json::Value;
 
 const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
@@ -279,6 +280,7 @@ pub fn import_oci_image_to_ext4(
                     ),
                 )
             })?;
+            validate_sha256_digest(&digest)?;
             let _ = writeln!(progress, "  selected linux/arm64 manifest {digest}");
             let arch_url = format!(
                 "https://{}/v2/{}/manifests/{digest}",
@@ -304,6 +306,7 @@ pub fn import_oci_image_to_ext4(
             let digest = layer.get("digest").and_then(Value::as_str).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "layer missing digest")
             })?;
+            validate_sha256_digest(digest)?;
             let layer_size = layer.get("size").and_then(Value::as_u64).unwrap_or(0);
             let _ = writeln!(
                 progress,
@@ -318,6 +321,7 @@ pub fn import_oci_image_to_ext4(
                 parsed.registry, parsed.repository
             );
             download_blob(&blob_url, token.as_deref(), &blob_path)?;
+            verify_blob_digest(&blob_path, digest)?;
             apply_oci_whiteouts_and_extract_layer(&blob_path, &rootfs_dir)?;
             let _ = fs::remove_file(&blob_path);
         }
@@ -331,8 +335,63 @@ pub fn import_oci_image_to_ext4(
         create_ext4_from_dir(dest_ext4, &rootfs_dir, size_bytes)
     })();
 
-    let _ = fs::remove_dir_all(&work_dir);
+    remove_tree_force(&work_dir);
     res.map(|final_size| (parsed, final_size))
+}
+
+/// Validates that an OCI digest has the form `sha256:<64 hex chars>` and returns the hex slice.
+pub fn validate_sha256_digest(digest: &str) -> io::Result<&str> {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported OCI digest `{digest}` (expected sha256:...)"),
+        ));
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed OCI sha256 digest `{digest}`"),
+        ));
+    }
+    Ok(hex)
+}
+
+/// Verifies that `blob_path` matches the expected `sha256:<hex>` OCI digest.
+pub fn verify_blob_digest(blob_path: &Path, digest: &str) -> io::Result<()> {
+    let expected = validate_sha256_digest(digest)?;
+    let actual = sha256_file_hex(blob_path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "OCI layer digest mismatch for {}: expected sha256:{expected}, got sha256:{actual}",
+                blob_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn remove_tree_force(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn make_dirs_writable(dir: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if !meta.file_type().is_dir() {
+                return;
+            }
+            let mode = meta.permissions().mode();
+            if (mode & 0o700) != 0o700 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    make_dirs_writable(&entry.path());
+                }
+            }
+        }
+    }
+    make_dirs_writable(root);
+    let _ = fs::remove_dir_all(root);
 }
 
 fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
@@ -349,6 +408,7 @@ fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
             "/dev/null",
             "-H",
             &format!("Accept: {ACCEPT_MANIFEST_HEADERS}"),
+            "--",
             &ping_url,
         ])
         .output()?;
@@ -373,6 +433,12 @@ fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
     let Some((realm, service, scope)) = parse_www_authenticate_bearer(&challenge) else {
         return Ok(None);
     };
+    if !realm.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing non-HTTPS OCI bearer auth realm `{realm}`"),
+        ));
+    }
 
     let mut token_url = realm;
     let mut sep = if token_url.contains('?') { '&' } else { '?' };
@@ -387,7 +453,9 @@ fn fetch_registry_token(parsed: &OciImageRef) -> io::Result<Option<String>> {
     token_url.push_str("scope=");
     token_url.push_str(&scope_val);
 
-    let tok_out = Command::new("curl").args(["-fsSL", &token_url]).output()?;
+    let tok_out = Command::new("curl")
+        .args(["-fsSL", "--", &token_url])
+        .output()?;
     if !tok_out.status.success() {
         return Err(io::Error::other(format!(
             "failed to obtain OCI bearer token: {}",
@@ -410,7 +478,7 @@ fn fetch_json_with_token(url: &str, token: Option<&str>) -> io::Result<Value> {
     if let Some(tok) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
@@ -428,7 +496,7 @@ fn download_blob(url: &str, token: Option<&str>, dest: &Path) -> io::Result<()> 
     if let Some(tok) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
-    cmd.arg("-o").arg(dest).arg(url);
+    cmd.arg("-o").arg(dest).arg("--").arg(url);
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
@@ -479,6 +547,44 @@ pub fn apply_oci_whiteouts_and_extract_layer(
     Ok(())
 }
 
+/// Resolves `rel_dir` under `rootfs_dir` while verifying that no path component is a symlink.
+/// Returns `Ok(None)` if any component does not exist or is not a directory, and `Err(InvalidData)`
+/// if any component is a symlink (preventing symlink-escape host deletions).
+fn resolve_safe_subdir(
+    rootfs_dir: &Path,
+    rel_dir: Option<&Path>,
+) -> io::Result<Option<std::path::PathBuf>> {
+    let mut cur = rootfs_dir.to_path_buf();
+    let Some(rel) = rel_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(Some(cur));
+    };
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe OCI whiteout parent path `{}`", rel.display()),
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing OCI whiteout through symlink directory `{}`",
+                        cur.display()
+                    ),
+                ));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some(cur))
+}
+
 /// Processes OCI whiteout entries (`.wh..wh..opq` and `.wh.<target>`) against `rootfs_dir`.
 pub fn apply_whiteout_paths<'a>(
     entries: impl Iterator<Item = &'a str>,
@@ -501,17 +607,20 @@ pub fn apply_whiteout_paths<'a>(
             continue;
         };
         if fname == ".wh..wh..opq" {
-            let target_dir = match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => rootfs_dir.join(p),
-                _ => rootfs_dir.to_path_buf(),
+            let Some(target_dir) = resolve_safe_subdir(rootfs_dir, path.parent())? else {
+                continue;
             };
-            if target_dir.is_dir() {
+            if let Ok(meta) = fs::symlink_metadata(&target_dir)
+                && meta.file_type().is_dir()
+            {
                 for child in fs::read_dir(&target_dir)? {
                     let child_path = child?.path();
-                    if child_path.is_dir() && !child_path.is_symlink() {
-                        let _ = fs::remove_dir_all(&child_path);
-                    } else {
-                        let _ = fs::remove_file(&child_path);
+                    if let Ok(cmeta) = fs::symlink_metadata(&child_path) {
+                        if cmeta.file_type().is_dir() {
+                            remove_tree_force(&child_path);
+                        } else {
+                            let _ = fs::remove_file(&child_path);
+                        }
                     }
                 }
             }
@@ -519,13 +628,13 @@ pub fn apply_whiteout_paths<'a>(
             if victim.is_empty() || victim.contains('/') || victim == ".." {
                 continue;
             }
-            let target = match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => rootfs_dir.join(p).join(victim),
-                _ => rootfs_dir.join(victim),
+            let Some(parent_dir) = resolve_safe_subdir(rootfs_dir, path.parent())? else {
+                continue;
             };
+            let target = parent_dir.join(victim);
             if let Ok(meta) = fs::symlink_metadata(&target) {
                 if meta.file_type().is_dir() {
-                    let _ = fs::remove_dir_all(&target);
+                    remove_tree_force(&target);
                 } else {
                     let _ = fs::remove_file(&target);
                 }
@@ -701,5 +810,54 @@ mod tests {
         assert!(root.join("root").is_dir());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn whiteout_rejects_symlink_escape_without_deleting_host_files() {
+        let base = std::env::temp_dir().join(format!("cowsh-oci-symesc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("rootfs");
+        let outside = base.join("host_secret");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("keep.txt");
+        fs::write(&secret, b"do-not-delete").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("etc/escape")).unwrap();
+
+        let err_file =
+            apply_whiteout_paths(["etc/escape/.wh.keep.txt"].into_iter(), &root).unwrap_err();
+        assert_eq!(err_file.kind(), io::ErrorKind::InvalidData);
+        assert!(secret.exists());
+
+        let err_opq =
+            apply_whiteout_paths(["etc/escape/.wh..wh..opq"].into_iter(), &root).unwrap_err();
+        assert_eq!(err_opq.kind(), io::ErrorKind::InvalidData);
+        assert!(secret.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verifies_oci_blob_sha256_and_rejects_tampered_or_malformed_digests() {
+        let path = std::env::temp_dir().join(format!("cowsh-oci-sha-{}", std::process::id()));
+        fs::write(&path, b"abc").unwrap();
+
+        verify_blob_digest(
+            &path,
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .unwrap();
+
+        let mismatch = verify_blob_digest(
+            &path,
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.kind(), io::ErrorKind::InvalidData);
+
+        assert!(validate_sha256_digest("sha512:deadbeef").is_err());
+        assert!(validate_sha256_digest("sha256:not-hex").is_err());
+
+        let _ = fs::remove_file(&path);
     }
 }

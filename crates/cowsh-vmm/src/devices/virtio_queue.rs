@@ -303,7 +303,10 @@ impl Virtqueue {
         if !self.is_configured() {
             return Ok(None);
         }
-        let avail_idx = read_u16(mem, self.driver_addr + 2)?;
+        let avail_idx_addr = self.driver_addr.checked_add(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "virtqueue avail addr overflow")
+        })?;
+        let avail_idx = read_u16(mem, avail_idx_addr)?;
         fence(Ordering::Acquire);
         let pending = avail_idx.wrapping_sub(self.last_avail_idx);
         if pending == 0 {
@@ -317,7 +320,13 @@ impl Virtqueue {
         }
 
         let ring_slot = u64::from(self.last_avail_idx % self.num);
-        let head_index = read_u16(mem, self.driver_addr + 4 + ring_slot * 2)?;
+        let slot_addr = self
+            .driver_addr
+            .checked_add(4 + ring_slot * 2)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "virtqueue avail slot overflow")
+            })?;
+        let head_index = read_u16(mem, slot_addr)?;
         if head_index >= self.num {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -372,7 +381,15 @@ impl Virtqueue {
             return Ok(false);
         }
         let ring_slot = u64::from(self.used_idx % self.num);
-        let elem_addr = self.device_addr + 4 + ring_slot * 8;
+        let elem_addr = self
+            .device_addr
+            .checked_add(4 + ring_slot * 8)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "virtqueue used elem overflow")
+            })?;
+        let used_idx_addr = self.device_addr.checked_add(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "virtqueue used idx overflow")
+        })?;
         let mut elem = [0u8; 8];
         elem[0..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
         elem[4..8].copy_from_slice(&len.to_le_bytes());
@@ -380,7 +397,7 @@ impl Virtqueue {
 
         fence(Ordering::Release);
         self.used_idx = self.used_idx.wrapping_add(1);
-        mem.write_dma_relaxed_at_ipa(self.device_addr + 2, &self.used_idx.to_le_bytes())?;
+        mem.write_dma_relaxed_at_ipa(used_idx_addr, &self.used_idx.to_le_bytes())?;
 
         fence(Ordering::SeqCst);
         let avail_flags = read_u16(mem, self.driver_addr)?;
@@ -594,5 +611,27 @@ mod tests {
         let err = chain.read_all_bounded(&mem, &mut out, 1024).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(out.capacity(), 0);
+    }
+
+    #[test]
+    fn rejects_near_max_ring_addresses_without_overflow() {
+        let mem = GuestMemory::allocate_anonymous(RAM_BASE, 1024 * 1024).unwrap();
+        let mut vq = Virtqueue::new(8);
+        vq.num = 8;
+        vq.ready = true;
+        vq.desc_addr = RAM_BASE + 0x1_0000;
+        vq.driver_addr = u64::MAX - 1;
+        vq.device_addr = RAM_BASE + 0x1_2000;
+        assert_eq!(
+            vq.pop_avail(&mem).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        vq.driver_addr = RAM_BASE + 0x1_1000;
+        vq.device_addr = u64::MAX - 1;
+        assert_eq!(
+            vq.push_used(&mem, 0, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

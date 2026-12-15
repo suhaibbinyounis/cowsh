@@ -29,10 +29,14 @@ const TCP_ACK: u8 = 0x10;
 use std::sync::OnceLock;
 
 const TCP_MSS: usize = 1460;
+const MAX_UDP_RX_PAYLOAD: usize = 1472;
 const TCP_HOST_BUF_CAP: usize = 256 * 1024;
 const MAX_UDP_FLOWS: usize = 256;
 const MAX_TCP_CONNS: usize = 512;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_FIN_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RX_FRAMES: usize = 1024;
 
 fn trace_net_enabled() -> bool {
@@ -394,7 +398,7 @@ impl NetNat {
         }
         resp[o] = 255;
         resp.truncate(o + 1);
-        let udp = build_udp_segment(GATEWAY_IP, GUEST_IP, 67, 68, &resp);
+        let udp = build_udp_segment(GATEWAY_IP, Ipv4Addr::BROADCAST, 67, 68, &resp);
         let frame = self.build_ipv4_frame(GATEWAY_IP, Ipv4Addr::BROADCAST, IP_PROTO_UDP, &udp);
         self.push_rx(frame);
     }
@@ -415,7 +419,7 @@ impl NetNat {
         self.udp_flows
             .retain(|_, flow| now.saturating_duration_since(flow.last_active) < UDP_IDLE_TIMEOUT);
         let keys: Vec<UdpKey> = self.udp_flows.keys().copied().collect();
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; MAX_UDP_RX_PAYLOAD + 1];
         for key in keys {
             let mut responses = Vec::new();
             if let Some(flow) = self.udp_flows.get_mut(&key) {
@@ -423,7 +427,9 @@ impl NetNat {
                     match flow.socket.recv_from(&mut buf) {
                         Ok((n, _)) => {
                             flow.last_active = now;
-                            responses.push(buf[..n].to_vec());
+                            if n <= MAX_UDP_RX_PAYLOAD {
+                                responses.push(buf[..n].to_vec());
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => break,
@@ -577,7 +583,10 @@ impl NetNat {
                     }
                 }
                 TcpPhase::Established | TcpPhase::FinWaitGuest | TcpPhase::CloseWaitGuest => {
-                    if flags & TCP_ACK != 0 && seq_gt(ack, conn.guest_acked_seq) {
+                    if flags & TCP_ACK != 0
+                        && seq_gt(ack, conn.guest_acked_seq)
+                        && !seq_gt(ack, conn.host_seq)
+                    {
                         conn.guest_acked_seq = ack;
                     }
                     conn.guest_window = window;
@@ -739,11 +748,22 @@ impl NetNat {
     }
 
     fn poll_tcp(&mut self) {
+        let now = Instant::now();
         let keys: Vec<TcpKey> = self.tcp_conns.keys().copied().collect();
         for key in keys {
             let Some(mut conn) = self.tcp_conns.remove(&key) else {
                 continue;
             };
+            let idle = now.saturating_duration_since(conn.last_active);
+            let timeout = match conn.phase {
+                TcpPhase::Connecting | TcpPhase::InboundSynSent => TCP_HANDSHAKE_TIMEOUT,
+                TcpPhase::FinWaitGuest => TCP_FIN_WAIT_TIMEOUT,
+                TcpPhase::Established | TcpPhase::CloseWaitGuest => TCP_IDLE_TIMEOUT,
+            };
+            if idle >= timeout {
+                self.send_tcp_rst(key, conn.host_seq, conn.guest_next_seq);
+                continue;
+            }
             let mut keep = true;
             match conn.phase {
                 TcpPhase::Connecting => {
@@ -767,6 +787,7 @@ impl NetNat {
                         };
                         if grc == 0 && so_err == 0 {
                             conn.phase = TcpPhase::Established;
+                            conn.last_active = now;
                             let isn = conn.host_seq.wrapping_sub(1);
                             let seg = build_tcp_segment(
                                 key.remote_ip,
@@ -791,9 +812,12 @@ impl NetNat {
                 }
                 TcpPhase::InboundSynSent => {}
                 TcpPhase::Established | TcpPhase::CloseWaitGuest | TcpPhase::FinWaitGuest => {
+                    let prev_len = conn.to_host.len();
                     if !conn.to_host.is_empty() && flush_tcp_to_host(&mut conn).is_err() {
                         self.send_tcp_rst(key, conn.host_seq, conn.guest_next_seq);
                         keep = false;
+                    } else if conn.to_host.len() < prev_len {
+                        conn.last_active = now;
                     }
                     if keep && conn.phase == TcpPhase::CloseWaitGuest && conn.to_host.is_empty() {
                         unsafe {
@@ -1306,5 +1330,87 @@ mod tests {
         }
         let rx = tcp_rx.expect("expected TCP reply frame");
         assert!(rx.windows(9).any(|w| w == b"world-tcp"));
+    }
+
+    #[test]
+    fn dhcp_reply_uses_broadcast_udp_checksum_matching_ipv4_dst() {
+        let mut nat = NetNat::new(&[]).unwrap();
+        let mut bootp = vec![0u8; 250];
+        bootp[0] = 1;
+        bootp[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        bootp[28..34].copy_from_slice(&GUEST_MAC);
+        bootp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        bootp[240..244].copy_from_slice(&[53, 1, 1, 255]);
+
+        let udp = build_udp_segment(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, 68, 67, &bootp);
+        let frame = nat.build_ipv4_frame(
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::BROADCAST,
+            IP_PROTO_UDP,
+            &udp,
+        );
+        nat.handle_guest_tx(&frame);
+        let reply = nat.pop_rx_frame().expect("expected DHCP OFFER");
+        let ip = &reply[ETH_HDR_LEN..];
+        let src = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+        let dst = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
+        assert_eq!(dst, Ipv4Addr::BROADCAST);
+        let udp_reply = &ip[20..];
+        assert_eq!(transport_checksum(src, dst, IP_PROTO_UDP, udp_reply), 0);
+    }
+
+    #[test]
+    fn tcp_ignores_future_ack_and_expires_idle_connections() {
+        let mut nat = NetNat::new(&[]).unwrap();
+        let mut pipe_fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let _peer_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let key = TcpKey {
+            guest_port: 40000,
+            remote_ip: GATEWAY_IP,
+            remote_port: 80,
+        };
+        nat.tcp_conns.insert(
+            key,
+            TcpConn {
+                key,
+                fd,
+                phase: TcpPhase::Established,
+                guest_next_seq: 100,
+                host_seq: 500,
+                guest_acked_seq: 400,
+                guest_window: 65535,
+                host_eof: false,
+                fin_sent_to_guest: false,
+                to_host: VecDeque::new(),
+                last_active: Instant::now(),
+            },
+        );
+
+        let bogus_ack = build_tcp_segment(
+            GUEST_IP,
+            GATEWAY_IP,
+            key.guest_port,
+            key.remote_port,
+            100,
+            9999,
+            TCP_ACK,
+            65535,
+            None,
+            &[],
+        );
+        let frame = nat.build_ipv4_frame(GUEST_IP, GATEWAY_IP, IP_PROTO_TCP, &bogus_ack);
+        nat.handle_guest_tx(&frame);
+        let conn = nat.tcp_conns.get_mut(&key).unwrap();
+        assert_eq!(conn.guest_acked_seq, 400);
+        assert!(conn.can_send_to_guest() > 0);
+
+        conn.last_active = Instant::now() - TCP_IDLE_TIMEOUT - Duration::from_secs(1);
+        nat.poll_tcp();
+        assert!(!nat.tcp_conns.contains_key(&key));
+        let rst = nat.pop_rx_frame().expect("expected RST on timeout");
+        assert_ne!(rst[ETH_HDR_LEN + 33] & TCP_RST, 0);
     }
 }
