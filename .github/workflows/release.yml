@@ -51,3 +51,23 @@ jobs:
             dist/cowsh-darwin-arm64.tar.gz
             dist/cowsh-darwin-arm64.tar.gz.sha256
             dist/cowsh.rb
+      - name: Update Homebrew tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not set; skipping automatic homebrew-tap update."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/suhaibbinyounis/homebrew-tap.git" /tmp/homebrew-tap
+          cp dist/cowsh.rb /tmp/homebrew-tap/Formula/cowsh.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet Formula/cowsh.rb; then
+            echo "Formula/cowsh.rb already up to date."
+            exit 0
+          fi
+          git add Formula/cowsh.rb
+          git commit -m "Update cowsh to ${GITHUB_REF_NAME}"
+          git push origin main
