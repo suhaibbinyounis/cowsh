@@ -2631,6 +2631,25 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Stops any running pool for `snapshot_name` and removes all associated pool runtime files
+/// (`.sock`, `.pid`, `.lock`, `.start.lock`, and `.log`) from `$COWSH_HOME/run/`.
+pub fn cleanup_pool_artifacts(store: &Store, snapshot_name: &str) -> io::Result<bool> {
+    let stopped = stop_if_running(store, snapshot_name)?;
+    for path in [
+        store.pool_socket(snapshot_name),
+        store.pool_pid(snapshot_name),
+        store.pool_lock(snapshot_name),
+        store.pool_start_lock(snapshot_name),
+        store.pool_log(snapshot_name),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = fs::remove_file(path);
+    }
+    Ok(stopped)
+}
+
 /// Discovers and stops any running or stale pools under `$COWSH_HOME/run/`, returning the
 /// snapshot names of pools that were actively stopped.
 pub fn stop_all_running(store: &Store) -> io::Result<Vec<String>> {

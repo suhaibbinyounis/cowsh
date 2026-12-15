@@ -1,7 +1,7 @@
 ---
 title: Install, Update & Uninstall
 subtitle: Installing, updating, and removing cowsh on Apple Silicon, refreshing snapshots and base images, verifying Hypervisor entitlements, and compiling from source
-applies_to: cowsh v0.4.0
+applies_to: cowsh v0.4.1
 platform: macOS 15.0+ (Sequoia) · Apple Silicon (M1–M4+)
 crates: cowsh-sdk, cowsh-cli, guest/cowsh-init
 protocol: com.apple.security.hypervisor · Homebrew Formula · base-0.3.0
@@ -152,7 +152,10 @@ cowsh --uninstall --keep-data  # remove binary only; keep ~/.cowsh
 cowsh --uninstall --data-only  # remove ~/.cowsh only; keep binary
 ```
 
-`cowsh --uninstall` stops all running pools under `$COWSH_HOME/run/`, deletes `$COWSH_HOME` (unless `--keep-data`), unlinks the running binary (using `sudo` if required, unless `--data-only`), and warns if any extra `cowsh` binaries remain on `PATH`.
+`cowsh --uninstall` stops all running pools under `$COWSH_HOME/run/`, deletes `$COWSH_HOME` including all snapshots, installed distros, cached kernels, pool state, and temp disks (unless `--keep-data`), sweeps any leftover `cowsh-*` runtime temp artifacts from `$TMPDIR`, unlinks the running binary and any leftover `.cowsh.update.*`/`.cowsh.tmp.*` staging files (using `sudo` if required, unless `--data-only`), and warns if any extra `cowsh` binaries remain on `PATH`.
+
+> [!TIP]
+> To remove a single distro or snapshot cleanly (including its running pool and `$COWSH_HOME/run/pool-<name>.*` files) without uninstalling `cowsh`, run `cowsh distro rm <name>` or `cowsh snapshot rm <name>`.
 
 ### Manual uninstall (or `v0.2.0` and earlier)
 

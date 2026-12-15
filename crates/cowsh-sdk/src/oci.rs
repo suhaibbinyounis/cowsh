@@ -540,12 +540,24 @@ pub fn prepare_distro_rootfs(rootfs_dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     // Debian/Ubuntu `apt` drops privileges to `_apt` by default, which can fail when tar
-    // layers were unpacked unprivileged on macOS. Force root sandbox user inside the microVM.
+    // layers were unpacked unprivileged on macOS. Also disable heavy recommended/suggested
+    // packages and keep non-interactive conffile defaults so package installs stay fast and lean.
     let apt_dir = rootfs_dir.join("etc/apt");
     if apt_dir.is_dir() {
         let conf_d = apt_dir.join("apt.conf.d");
         fs::create_dir_all(&conf_d)?;
-        fs::write(conf_d.join("99cowsh"), b"APT::Sandbox::User \"root\";\n")?;
+        fs::write(
+            conf_d.join("99cowsh"),
+            concat!(
+                "APT::Sandbox::User \"root\";\n",
+                "APT::Install-Recommends \"false\";\n",
+                "APT::Install-Suggests \"false\";\n",
+                "Dpkg::Options {\n",
+                "    \"--force-confdef\";\n",
+                "    \"--force-confold\";\n",
+                "};\n",
+            ),
+        )?;
     }
 
     // Ensure `/etc/hosts` resolves localhost and cowsh even offline.
@@ -680,6 +692,9 @@ mod tests {
 
         let apt_conf = fs::read_to_string(root.join("etc/apt/apt.conf.d/99cowsh")).unwrap();
         assert!(apt_conf.contains("APT::Sandbox::User \"root\";"));
+        assert!(apt_conf.contains("APT::Install-Recommends \"false\";"));
+        assert!(apt_conf.contains("APT::Install-Suggests \"false\";"));
+        assert!(apt_conf.contains("--force-confold"));
         let hosts = fs::read_to_string(root.join("etc/hosts")).unwrap();
         assert!(hosts.contains("127.0.0.1 localhost cowsh"));
         assert!(root.join("tmp").is_dir());

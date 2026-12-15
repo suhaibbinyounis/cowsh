@@ -87,6 +87,10 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             println!("Removed distro snapshot `{name}`");
             Ok(0)
         }
+        Action::SnapshotDefault { name, reset } => {
+            snapshot_default(name.as_deref(), reset)?;
+            Ok(0)
+        }
         Action::Update {
             version,
             force,
@@ -110,15 +114,15 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             size,
             foreground,
         } => {
-            pool_start(&snapshot, size, foreground)?;
+            pool_start(snapshot.as_deref(), size, foreground)?;
             Ok(0)
         }
         Action::PoolStatus { snapshot, json } => {
-            pool_status(&snapshot, json)?;
+            pool_status(snapshot.as_deref(), json)?;
             Ok(0)
         }
         Action::PoolStop { snapshot } => {
-            pool_stop(&snapshot)?;
+            pool_stop(snapshot.as_deref())?;
             Ok(0)
         }
         Action::PoolExec {
@@ -129,7 +133,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             timeout_secs,
             trace_startup,
         } => pool_exec(
-            &snapshot,
+            snapshot.as_deref(),
             command,
             batch,
             no_fallback,
@@ -284,7 +288,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             timeout_secs,
             trace_startup,
         } => run_guest(
-            &name,
+            name.as_deref(),
             command,
             cold,
             disk,
@@ -627,7 +631,7 @@ fn shell_single_quote(s: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn run_guest(
-    name: &str,
+    name: Option<&str>,
     command: Option<String>,
     cold: bool,
     disk: Option<PathBuf>,
@@ -645,6 +649,11 @@ fn run_guest(
     let trace_start = (trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some())
         .then_some(process_start);
     let store = Store::open()?;
+    let resolved_name = match name {
+        Some(n) => n.to_owned(),
+        None => store.active_default_snapshot(),
+    };
+    let name = resolved_name.as_str();
     let mut _vol_guard = TempFilesGuard::default();
     let mut vol_sync: Option<(PathBuf, PathBuf, PathBuf)> = None;
     let mut effective_cold = cold;
@@ -929,11 +938,16 @@ impl Drop for TempPoolGuard<'_> {
 }
 
 fn pool_start(
-    snapshot: &str,
+    snapshot: Option<&str>,
     size: usize,
     foreground: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
+    let snapshot_owned = match snapshot {
+        Some(n) => n.to_owned(),
+        None => store.active_default_snapshot(),
+    };
+    let snapshot = snapshot_owned.as_str();
     store.ensure()?;
     ensure_snapshot(snapshot, &store)?;
     if foreground {
@@ -957,8 +971,13 @@ fn format_mib(bytes: u64) -> f64 {
     (bytes as f64) / (1024.0 * 1024.0)
 }
 
-fn pool_status(snapshot: &str, json_out: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn pool_status(snapshot: Option<&str>, json_out: bool) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
+    let snapshot_owned = match snapshot {
+        Some(n) => n.to_owned(),
+        None => store.active_default_snapshot(),
+    };
+    let snapshot = snapshot_owned.as_str();
     if let Some(status) = pool::query_status(&store, snapshot)? {
         if json_out {
             println!("{}", serde_json::to_string_pretty(&status.raw_json)?);
@@ -1029,7 +1048,7 @@ fn pool_status(snapshot: &str, json_out: bool) -> Result<(), Box<dyn std::error:
 }
 
 fn pool_exec(
-    snapshot: &str,
+    snapshot: Option<&str>,
     command: Option<String>,
     batch: bool,
     no_fallback: bool,
@@ -1038,6 +1057,11 @@ fn pool_exec(
     process_start: Instant,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let store = Store::open()?;
+    let snapshot_owned = match snapshot {
+        Some(n) => n.to_owned(),
+        None => store.active_default_snapshot(),
+    };
+    let snapshot = snapshot_owned.as_str();
     if !batch {
         ensure_snapshot(snapshot, &store)?;
         let cmd_str = command.unwrap_or_default();
@@ -1081,7 +1105,7 @@ fn pool_exec(
             .into());
         }
         return run_guest(
-            snapshot,
+            Some(snapshot),
             Some(cmd_str),
             false,
             None,
@@ -1185,8 +1209,13 @@ fn pool_exec(
     Ok(overall_code.clamp(0, 255) as u8)
 }
 
-fn pool_stop(snapshot: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn pool_stop(snapshot: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
+    let snapshot_owned = match snapshot {
+        Some(n) => n.to_owned(),
+        None => store.active_default_snapshot(),
+    };
+    let snapshot = snapshot_owned.as_str();
     if pool::stop_if_running(&store, snapshot)? {
         println!("Stopped pool for `{snapshot}`");
     } else {
@@ -1784,6 +1813,34 @@ fn percentile(values: &[f64], pct: usize) -> f64 {
     values[((values.len() * pct).div_ceil(100)).saturating_sub(1)]
 }
 
+fn snapshot_default(name: Option<&str>, reset: bool) -> io::Result<()> {
+    let store = Store::open()?;
+    if reset || name == Some("default") {
+        store.clear_default_snapshot()?;
+        println!("Default snapshot reset to `default`");
+        return Ok(());
+    }
+    if let Some(name) = name {
+        let dir = store.snapshot(name)?;
+        if !dir.join("manifest.json").is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "snapshot `{name}` does not exist; create it with `cowsh distro create {name}` or `cowsh freeze {name}` first"
+                ),
+            ));
+        }
+        store.set_default_snapshot(name)?;
+        println!("Default snapshot set to `{name}`");
+        println!(
+            "Run `cowsh` or `cowsh -c \"...\"` directly without `-d`. Reset anytime with `cowsh distro use default`."
+        );
+        return Ok(());
+    }
+    println!("{}", store.active_default_snapshot());
+    Ok(())
+}
+
 fn snapshot_list() -> io::Result<()> {
     let store = Store::open()?;
     let snapshots = store.manifests()?;
@@ -1803,18 +1860,49 @@ fn snapshot_list() -> io::Result<()> {
             manifest.created_at_unix
         );
     }
+    if let Some(custom) = store.configured_default_snapshot() {
+        println!();
+        println!("Active default: {custom}");
+    }
     Ok(())
 }
 
 fn snapshot_remove(name: &str) -> io::Result<()> {
     let store = Store::open()?;
-    let _ = pool::stop_if_running(&store, name);
+    let _ = pool::cleanup_pool_artifacts(&store, name);
     let dir = store.snapshot(name)?;
-    snapshot::remove_snapshot_dir(&dir)
+    let res = snapshot::remove_snapshot_dir(&dir);
+    // Also sweep any leftover atomic staging or trash directories for this snapshot.
+    if let Ok(entries) = fs::read_dir(store.snapshots()) {
+        let staging_prefix = format!(".{name}.staging-");
+        let trash_prefix = format!(".{name}.trash-");
+        let tmp_prefix = format!(".tmp-{name}-");
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if let Some(s) = fname.to_str()
+                && (s.starts_with(&staging_prefix)
+                    || s.starts_with(&trash_prefix)
+                    || s.starts_with(&tmp_prefix))
+            {
+                let p = entry.path();
+                if p.is_dir() && !p.is_symlink() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    if store.configured_default_snapshot().as_deref() == Some(name) {
+        let _ = store.clear_default_snapshot();
+        eprintln!("Reset default snapshot to `default`");
+    }
+    res
 }
 
 fn distro_list() -> io::Result<()> {
     let store = Store::open()?;
+    let active_default = store.active_default_snapshot();
     let installed: std::collections::HashSet<String> = store
         .manifests()
         .unwrap_or_default()
@@ -1824,7 +1912,11 @@ fn distro_list() -> io::Result<()> {
     println!("DISTRO\tIMAGE\tRAM\tDISK\tINSTALLED\tDESCRIPTION");
     for preset in oci::DISTRO_PRESETS {
         let status = if installed.contains(preset.name) {
-            "yes"
+            if preset.name == active_default {
+                "yes (default)"
+            } else {
+                "yes"
+            }
         } else {
             "no"
         };
@@ -1843,6 +1935,7 @@ fn distro_list() -> io::Result<()> {
     println!(
         "Run it with:      cowsh -d <name>  (add --net for packages, --persist to save changes)"
     );
+    println!("Set default with: cowsh distro use <name>  (reset with `cowsh distro use default`)");
     Ok(())
 }
 
@@ -1904,7 +1997,9 @@ fn distro_create(
         Vec::new(),
         None,
     )?;
-    println!("Ready! Launch with: cowsh -d {snap_name}");
+    println!(
+        "Ready! Launch with: cowsh -d {snap_name}  (or set as default: cowsh distro use {snap_name})"
+    );
     Ok(())
 }
 
@@ -2097,6 +2192,9 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
                 "default snapshot: incompatible ({reason}; rebuild with `cowsh freeze default --force`)"
             );
         }
+    }
+    if let Some(custom) = store.configured_default_snapshot() {
+        println!("active default snapshot: {custom}");
     }
     println!("cowsh home: {}", store.root().display());
     Ok(())

@@ -725,6 +725,8 @@ fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMo
     command.env("TMPDIR", "/tmp");
     let mut has_term = false;
     let mut has_lang = false;
+    let mut has_lc_all = false;
+    let mut has_debian_frontend = false;
     for entry in &wake.env {
         if let Some((key, value)) = entry.split_once('=')
             && !matches!(key, "PATH" | "HOME" | "USER" | "SHELL" | "TMPDIR")
@@ -733,8 +735,28 @@ fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMo
         {
             if key == "TERM" {
                 has_term = true;
+            } else if key == "DEBIAN_FRONTEND" {
+                has_debian_frontend = true;
+            } else if disk_mode == DiskMode::ChrootRootfs && matches!(key, "LANG" | "LC_ALL") {
+                // Minimal OCI distro images rarely ship host-specific locales (e.g. macOS
+                // en_IN.UTF-8), which triggers perl/dpkg locale warnings. Normalize unknown
+                // locales to C.UTF-8 while preserving explicit C / POSIX / C.UTF-8 values.
+                let safe_locale = if matches!(value, "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
+                    value
+                } else {
+                    "C.UTF-8"
+                };
+                if key == "LANG" {
+                    has_lang = true;
+                } else {
+                    has_lc_all = true;
+                }
+                command.env(key, safe_locale);
+                continue;
             } else if key == "LANG" {
                 has_lang = true;
+            } else if key == "LC_ALL" {
+                has_lc_all = true;
             }
             command.env(key, value);
         }
@@ -742,8 +764,16 @@ fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMo
     if !has_term {
         command.env("TERM", "xterm-256color");
     }
-    if !has_lang && disk_mode == DiskMode::ChrootRootfs {
-        command.env("LANG", "C.UTF-8");
+    if disk_mode == DiskMode::ChrootRootfs {
+        if !has_lang {
+            command.env("LANG", "C.UTF-8");
+        }
+        if !has_lc_all {
+            command.env("LC_ALL", "C.UTF-8");
+        }
+        if !is_interactive_mode(wake.mode) && !has_debian_frontend {
+            command.env("DEBIAN_FRONTEND", "noninteractive");
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 ---
 title: cowsh
 subtitle: Snapshot-restored Copy-on-Write Linux microVMs for Apple Silicon — boot Linux once, execute commands in milliseconds
-applies_to: cowsh v0.4.0
+applies_to: cowsh v0.4.1
 platform: macOS 15.0+ · Apple Silicon
 crates: cowsh-hv, cowsh-fdt, cowsh-vmm, cowsh-sdk, cowsh-cli, cowsh-init
 protocol: COWSHST7 · virtio-vsock · virtio-blk · virtio-net · CWPL v4
@@ -19,7 +19,7 @@ keywords: [cowsh, microvm, hypervisor, apple silicon, copy-on-write, snapshot, v
 Install the latest signed release and run your first Linux command:
 
 ```bash
-# Install latest tagged release (v0.4.0) via Homebrew or 7-step progress curl script:
+# Install latest tagged release (v0.4.1) via Homebrew or 7-step progress curl script:
 brew tap suhaibbinyounis/cowsh https://github.com/suhaibbinyounis/cowsh && brew install cowsh
 # Or build HEAD directly from main:
 # brew install --HEAD suhaibbinyounis/cowsh/cowsh
@@ -109,12 +109,12 @@ Traditional macOS tools force a choice between speed and isolation:
 | **Lima / Colima** | Persistent VM + SSH/socket | Shared kernel inside VM | qcow2/raw disks, virtiofs/9p, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Cold boot per microVM | Fresh kernel per run | OCI / disk attachments via host APIs | `Virtualization.framework` (Apple entitlements) |
 | **`libkrun`** | Cold boot inside host process | Fresh kernel per run | VirtIO block, filesystem, networking (`tsi`) | `Hypervisor.framework` |
-| **`cowsh` (`v0.4.0`)** | CoW snapshot thaw (**12.8 ms**; **2.3 ms** pooled) | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `-v` volumes + OCI/distros + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` (ad-hoc `codesign` only) |
+| **`cowsh` (`v0.4.1`)** | CoW snapshot thaw (**12.8 ms**; **2.3 ms** pooled) | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `-v` volumes + OCI/distros + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` (ad-hoc `codesign` only) |
 
 ## Browse documentation
 
 {{category-portal}}
 
-## Milestone status (`v0.4.0`)
+## Milestone status (`v0.4.1`)
 
-* **Shipped (M1 + M2 + M3 + M4 foundations):** `cowsh-sdk` embeddable crate, hardware ARM64 SMP vCPUs (`1..=8` with PSCI `CPU_ON`/`CPU_OFF`), transactional `COWSHST7` snapshots (`base.mem` + `base.state` + `base.ext4`) with `RNDADDENTROPY` CSPRNG reseeding + `CLOCK_REALTIME` sync, `virtio-vsock` separated `stdout`/`stderr` + signals + `SIGWINCH`, pure-Rust sparse `ext4` creation/import/resize + `cowsh diff`/`snapshot commit`/`disk discard` + APFS `fclonefileat` CoW disks (`DataMount` & `ChrootRootfs`), first-class Linux distro snapshots (`cowsh distro list|create|rm`, `-d`/`--distro`, `--persist`), host directory sharing (`-v HOST:GUEST[:ro]`), zero-dependency OCI Registry v2 import (`cowsh freeze --image`), native JSON-RPC 2.0 MCP server (`cowsh mcp`), `--from-running` / `--from-snapshot` warm runtime branching, opt-in `virtio-net` user-space NAT (`--net`, `-p HOST:GUEST`, 512 TCP / 256 UDP), optional `CWPL` v4 pre-warmed pools, `cowsh update`/`uninstall`, and `Formula/cowsh.rb`.
+* **Shipped (M1 + M2 + M3 + M4 foundations):** `cowsh-sdk` embeddable crate, hardware ARM64 SMP vCPUs (`1..=8` with PSCI `CPU_ON`/`CPU_OFF`), transactional `COWSHST7` snapshots (`base.mem` + `base.state` + `base.ext4`) with `RNDADDENTROPY` CSPRNG reseeding + `CLOCK_REALTIME` sync, `virtio-vsock` separated `stdout`/`stderr` + signals + `SIGWINCH`, pure-Rust sparse `ext4` creation/import/resize + `cowsh diff`/`snapshot commit`/`disk discard` + APFS `fclonefileat` CoW disks (`DataMount` & `ChrootRootfs`), first-class Linux distro snapshots (`cowsh distro list|create|use|rm`, `cowsh snapshot default`, `-d`/`--distro`, `--persist`), host directory sharing (`-v HOST:GUEST[:ro]`), zero-dependency OCI Registry v2 import (`cowsh freeze --image`), native JSON-RPC 2.0 MCP server (`cowsh mcp`), `--from-running` / `--from-snapshot` warm runtime branching, opt-in `virtio-net` user-space NAT (`--net`, `-p HOST:GUEST`, 512 TCP / 256 UDP), optional `CWPL` v4 pre-warmed pools, `cowsh update`/`uninstall`, and `Formula/cowsh.rb`.

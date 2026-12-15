@@ -1,7 +1,7 @@
 ---
 title: Pre-Warmed Worker Pool
 subtitle: CWPL v4 coordinator architecture, one-shot disposable VM isolation, --batch execution, crash recovery, and memory economics
-applies_to: cowsh v0.4.0
+applies_to: cowsh v0.4.1
 platform: macOS 15.0+ · Unix Domain Socket (AF_UNIX)
 crates: crates/cowsh-sdk/src/pool.rs · docs/pool-protocol.md
 protocol: CWPL v4 · SCM_RIGHTS

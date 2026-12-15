@@ -348,6 +348,8 @@ struct GroupState {
     inodes_per_group: u32,
 }
 
+const EXT4_WRITE_CHUNK_BLOCKS: usize = 64; // 256 KiB sequential write buffer
+
 struct Ext4Builder {
     file: File,
     groups: Vec<GroupState>,
@@ -359,6 +361,7 @@ struct Ext4Builder {
     total_free_blocks: u32,
     total_free_inodes: u32,
     now_secs: u32,
+    io_buf: Vec<u8>,
 }
 
 impl Ext4Builder {
@@ -485,18 +488,27 @@ impl Ext4Builder {
             total_free_blocks,
             total_free_inodes,
             now_secs: now_unix_secs(),
+            io_buf: vec![0u8; EXT4_WRITE_CHUNK_BLOCKS * EXT_BLOCK_SIZE],
         })
     }
 
     fn alloc_block(&mut self) -> io::Result<u32> {
+        let (blk, _) = self.alloc_contiguous_blocks(1)?;
+        Ok(blk)
+    }
+
+    fn alloc_contiguous_blocks(&mut self, max_count: usize) -> io::Result<(u32, usize)> {
+        debug_assert!(max_count > 0);
         for g in &mut self.groups {
             if g.free_blocks > 0 && g.next_block_rel < g.group_blocks {
-                let rel = g.next_block_rel;
-                g.next_block_rel += 1;
-                g.free_blocks -= 1;
-                g.bmap[(rel / 8) as usize] |= 1 << (rel % 8);
-                self.total_free_blocks -= 1;
-                return Ok(g.group_start + rel);
+                let avail = (g.group_blocks - g.next_block_rel).min(g.free_blocks) as usize;
+                let n = max_count.min(avail);
+                let start_rel = g.next_block_rel;
+                g.next_block_rel += n as u32;
+                g.free_blocks -= n as u32;
+                mark_bits(&mut g.bmap, start_rel..start_rel + n as u32);
+                self.total_free_blocks -= n as u32;
+                return Ok((g.group_start + start_rel, n));
             }
         }
         Err(io::Error::new(
@@ -588,19 +600,31 @@ impl Ext4Builder {
         mtime: u32,
     ) -> io::Result<u32> {
         let ino = self.alloc_inode(false)?;
-        let mut src = File::open(host_path)?;
         let num_blocks = size.div_ceil(EXT_BLOCK_SIZE as u64) as usize;
         let mut data_blocks = Vec::with_capacity(num_blocks);
-        let mut buf = [0u8; EXT_BLOCK_SIZE];
-        let mut remaining = size;
-        while remaining > 0 {
-            let want = remaining.min(EXT_BLOCK_SIZE as u64) as usize;
-            buf.fill(0);
-            src.read_exact(&mut buf[..want])?;
-            let blk = self.alloc_block()?;
-            write_block(&mut self.file, blk, &buf)?;
-            data_blocks.push(blk);
-            remaining -= want as u64;
+        if size > 0 {
+            let mut src = File::open(host_path)?;
+            let max_chunk_blocks = self.io_buf.len() / EXT_BLOCK_SIZE;
+            let mut remaining = size;
+            while remaining > 0 {
+                let remaining_blocks = remaining.div_ceil(EXT_BLOCK_SIZE as u64) as usize;
+                let want_blocks = remaining_blocks.min(max_chunk_blocks);
+                let (start_blk, got_blocks) = self.alloc_contiguous_blocks(want_blocks)?;
+                let chunk_cap = got_blocks * EXT_BLOCK_SIZE;
+                let to_read = remaining.min(chunk_cap as u64) as usize;
+                src.read_exact(&mut self.io_buf[..to_read])?;
+                if to_read < chunk_cap {
+                    self.io_buf[to_read..chunk_cap].fill(0);
+                }
+                self.file.seek(SeekFrom::Start(
+                    u64::from(start_blk) * EXT_BLOCK_SIZE as u64,
+                ))?;
+                self.file.write_all(&self.io_buf[..chunk_cap])?;
+                for offset in 0..got_blocks {
+                    data_blocks.push(start_blk + offset as u32);
+                }
+                remaining -= to_read as u64;
+            }
         }
         let (i_block, total_blks) = self.write_blocks_for_data(&data_blocks)?;
         let ts = if mtime == 0 { self.now_secs } else { mtime };
@@ -1130,10 +1154,12 @@ mod tests {
         fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Large file (> 48 KiB) to exercise single-indirect blocks
+        // Large non-block-aligned file (> 256 KiB) to exercise multi-chunk contiguous writes
+        // and single-indirect blocks, plus a 0-byte file to verify the empty-file fast path.
         let big = src.join("nested/deep/big.bin");
-        let big_data: Vec<u8> = (0..(80 * 1024)).map(|i| (i % 251) as u8).collect();
+        let big_data: Vec<u8> = (0..(300 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
         fs::write(&big, &big_data).unwrap();
+        fs::write(src.join("nested/deep/empty.txt"), b"").unwrap();
 
         // Short inline symlink + long (>60B) block-backed symlink
         std::os::unix::fs::symlink("bin/hello.sh", src.join("short_link")).unwrap();

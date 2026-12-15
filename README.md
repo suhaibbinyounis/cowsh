@@ -22,15 +22,15 @@ Created by [Suhaib Bin Younis](https://suhaibbinyounis.com/) · [Personal notes]
 
 ## Release status
 
-**Release `0.4.0`** builds on Milestone 003 (`cowsh-sdk`, SMP, warm branching, `ext4` diff/commit, `virtio-net` NAT, `CWPL` v4 pools) with first-class Linux distros, host directory sharing, OCI imports, and MCP support:
+**Release `0.4.1`** builds on `0.4.0` with default snapshot selection, complete uninstall and snapshot-removal cleanup, and faster distro/ext4 workflows:
 
-- **First-class Linux distros (`cowsh distro list|create|rm`, `-d`/`--distro`, `--persist`)** with curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`), `apt` root sandbox prep, `/dev/shm` + offline `lo`, interactive `bash`/`ash` preference, and clean-exit auto-commit.
-- **Zero-dependency OCI Registry v2 import (`cowsh freeze <name> --image <ref>`)** with Bearer auth, `linux/arm64` manifest selection, and OCI whiteout extraction into sparse `ext4`.
-- **Host directory sharing (`-v HOST:GUEST[:ro]`)** plus pure-Rust **`cowsh disk import`** and **`cowsh disk resize`**.
-- **Native MCP stdio server (`cowsh mcp`)** exposing `cowsh_exec`, `cowsh_list_snapshots`, and `cowsh_pool_status` for AI agents and IDE clients.
+- **Default snapshot selection (`cowsh distro use <name>`, `cowsh snapshot default [name|--reset]`)** stored in `$COWSH_HOME/default-snapshot` so `cowsh`, `cowsh -c`, and `cowsh pool` target your preferred distro without repeating `-d`.
+- **First-class Linux distros (`cowsh distro list|create|use|rm`, `-d`/`--distro`, `--persist`)** with curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`), lean non-interactive `apt` defaults, `C.UTF-8` locale normalization, faster 256 KiB chunked `ext4` packing, and clean-exit auto-commit.
+- **Complete cleanup on `cowsh --uninstall` and `cowsh distro rm`/`snapshot rm`** covering read-only trees, `$TMPDIR` runtime staging files, `.cowsh.update.*` binary leftovers, and per-snapshot pool/staging artifacts.
+- **Zero-dependency OCI Registry v2 import (`cowsh freeze <name> --image <ref>`)**, **host directory sharing (`-v HOST:GUEST[:ro]`)**, **`cowsh disk import`/`resize`**, and **native MCP stdio server (`cowsh mcp`)**.
 - **Multi-vCPU SMP (`--cpus 1..=8`), warm runtime branching, `virtio-net` NAT (512 TCP / 256 UDP), `CWPL` v4 pools, `cowsh-sdk`, and self-management** (`cowsh update`, `cowsh uninstall`, `Formula/cowsh.rb`).
 
-See [docs/release-0.4.0.md](docs/release-0.4.0.md) and [docs/release-0.3.0.md](docs/release-0.3.0.md) for release gates. When upgrading snapshots across formats (`COWSHST1`–`COWSHST6` -> `COWSHST7`), plain diskless `default` snapshots auto-refresh automatically; run `cowsh freeze <name> --force` for custom snapshots.
+See [docs/release-0.4.1.md](docs/release-0.4.1.md) and [docs/release-0.4.0.md](docs/release-0.4.0.md) for release gates. When upgrading snapshots across formats (`COWSHST1`–`COWSHST6` -> `COWSHST7`), plain diskless `default` snapshots auto-refresh automatically; run `cowsh freeze <name> --force` for custom snapshots.
 
 ## Quick start
 
@@ -204,7 +204,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 | **Lima / Colima** | General Linux VMs + containerd/Docker | Flexible VM customization | Persistent disks, virtiofs/9p, SSH, networking | QEMU / `Virtualization.framework` |
 | **Apple `container` / `vfkit`** | Per-container / embedded microVMs | Native Apple platform integration | OCI / disk images via host frameworks | `Virtualization.framework` |
 | **`libkrun`** | Embeddable microVM library | Embedding Linux VMs in tools | VirtIO block, filesystem, networking | `Hypervisor.framework` |
-| **`cowsh` (`0.4.0`)** | CoW snapshot thaw + warm branching + distros | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `-v` volumes + OCI/distros + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` |
+| **`cowsh` (`0.4.1`)** | CoW snapshot thaw + warm branching + distros | Fresh disposable VM per command (`1..=8` vCPUs) | `virtio-vsock` streams + APFS CoW `ext4` disks + `-v` volumes + OCI/distros + opt-in `virtio-net` NAT | Raw `Hypervisor.framework` |
 
 #### VM lifecycle and memory sharing
 
@@ -219,7 +219,7 @@ Running Linux workloads on macOS usually means choosing between persistent reuse
 
 ## Capabilities and limits
 
-`cowsh` (`0.4.0`) includes:
+`cowsh` (`0.4.1`) includes:
 
 - Transactional `COWSHST7` snapshots (`format_version = 7`, `device_layout_version = 4`) supporting `1..=8` ARM64 vCPUs via PSCI SMP (`CPU_ON`, `CPU_OFF`, `AFFINITY_INFO`), SHA-256 integrity checks (`base.mem`, `base.state`, optional `base.ext4`), CRC32 state framing, GICv3 redistributor/ICC validation, `O_NOFOLLOW` symlink rejection, and `cowsh snapshot verify`.
 - Warm runtime freezing & branching (`cowsh freeze --from-running` and `--from-snapshot BASE`), keeping setup files, packages, and resident processes ready in RAM across interactive or `-c` scripted provisioning.

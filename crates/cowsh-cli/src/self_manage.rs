@@ -121,6 +121,13 @@ pub fn update(
     Ok(())
 }
 
+const RUNTIME_TEMP_PREFIXES: &[&str] = &[
+    "cowsh-oci-",
+    "cowsh-update-",
+    "cowsh-resize-stage-",
+    "cowsh-disk-",
+];
+
 pub fn uninstall(
     store: &Store,
     yes: bool,
@@ -129,6 +136,18 @@ pub fn uninstall(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let exe_path = std::env::current_exe()?;
     let data_exists = store.root().exists();
+    let installed_snapshots: Vec<String> = store
+        .manifests()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let temp_root = std::env::temp_dir();
+    let temp_leftovers = if keep_data {
+        Vec::new()
+    } else {
+        find_runtime_temp_entries(&temp_root)
+    };
 
     if !yes {
         if !io::stdin().is_terminal() {
@@ -138,17 +157,37 @@ pub fn uninstall(
             )
             .into());
         }
-        eprintln!("This will perform:");
-        eprintln!("  - Stop any running cowsh worker pools");
+        eprintln!("This will perform a complete cleanup:");
+        eprintln!("  - Stop all running cowsh worker pools");
         if !data_only {
-            eprintln!("  - Delete binary: {}", exe_path.display());
+            eprintln!(
+                "  - Delete binary and staging files: {}",
+                exe_path.display()
+            );
         }
         if !keep_data {
+            let detail = if !data_exists {
+                " (not present)".to_owned()
+            } else if installed_snapshots.is_empty() {
+                " (cached kernels, pool state, and temp disks)".to_owned()
+            } else {
+                format!(
+                    " (all {} snapshot(s)/distro(s): {}; cached kernels, pool state, and temp disks)",
+                    installed_snapshots.len(),
+                    installed_snapshots.join(", ")
+                )
+            };
             eprintln!(
-                "  - Delete cowsh home directory: {}{}",
-                store.root().display(),
-                if data_exists { "" } else { " (not present)" }
+                "  - Delete cowsh home directory: {}{detail}",
+                store.root().display()
             );
+            if !temp_leftovers.is_empty() {
+                eprintln!(
+                    "  - Delete {} leftover runtime temp item(s) in {}",
+                    temp_leftovers.len(),
+                    temp_root.display()
+                );
+            }
         }
         eprint!("Proceed? [y/N] ");
         io::stderr().flush()?;
@@ -166,10 +205,21 @@ pub fn uninstall(
     }
 
     if !keep_data {
+        let mut removed_any_data = false;
         if data_exists {
-            fs::remove_dir_all(store.root())?;
+            remove_dir_all_force(store.root())?;
             println!("Removed {}", store.root().display());
-        } else if data_only {
+            removed_any_data = true;
+        }
+        let removed_temps = cleanup_runtime_temp_entries_in(&temp_root);
+        if removed_temps > 0 {
+            println!(
+                "Removed {removed_temps} leftover runtime temp item(s) from {}",
+                temp_root.display()
+            );
+            removed_any_data = true;
+        }
+        if data_only && !removed_any_data {
             println!(
                 "{} does not exist; nothing to remove.",
                 store.root().display()
@@ -179,8 +229,16 @@ pub fn uninstall(
 
     if !data_only {
         let removed_canon = exe_path.canonicalize().unwrap_or_else(|_| exe_path.clone());
+        if let Some(parent) = exe_path.parent() {
+            let _ = cleanup_binary_staging_files(parent);
+        }
         remove_binary(&exe_path)?;
         println!("Removed {}", exe_path.display());
+        if removed_canon.to_string_lossy().contains("/Cellar/cowsh/") {
+            eprintln!(
+                "Note: this binary was inside Homebrew's Cellar; run `brew uninstall cowsh` to also clear Homebrew metadata."
+            );
+        }
         let others = find_other_cowsh_in_path(&removed_canon);
         if !others.is_empty() {
             eprintln!(
@@ -593,6 +651,92 @@ fn remove_binary(exe_path: &Path) -> io::Result<()> {
     }
 }
 
+fn make_writable_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_writable_recursive(&entry.path());
+            }
+        }
+    } else {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn remove_dir_all_force(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable_recursive(path);
+            fs::remove_dir_all(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_runtime_temp_name(name: &str) -> bool {
+    RUNTIME_TEMP_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn find_runtime_temp_entries(temp_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let fname = entry.file_name();
+            let s = fname.to_str()?;
+            is_runtime_temp_name(s).then(|| entry.path())
+        })
+        .collect()
+}
+
+fn cleanup_runtime_temp_entries_in(temp_root: &Path) -> usize {
+    let mut removed = 0usize;
+    for path in find_runtime_temp_entries(temp_root) {
+        let ok = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_dir() => remove_dir_all_force(&path).is_ok(),
+            Ok(_) => fs::remove_file(&path).is_ok(),
+            Err(_) => false,
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_binary_staging_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        if s.starts_with(".cowsh.update.") || s.starts_with(".cowsh.tmp.") {
+            let p = entry.path();
+            if remove_binary(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 fn find_other_cowsh_in_path(removed_canon: &Path) -> Vec<PathBuf> {
     let Some(path_var) = std::env::var_os("PATH") else {
         return Vec::new();
@@ -615,6 +759,41 @@ fn find_other_cowsh_in_path(removed_canon: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_removes_readonly_trees_and_cleans_runtime_temp_and_staging() {
+        let root = create_private_temp_dir("cowsh-uninstall-unit").unwrap();
+        let ro_dir = root.join("home/snapshots/ubuntu/ro");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("locked.conf");
+        fs::write(&ro_file, b"readonly").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        remove_dir_all_force(&root.join("home")).unwrap();
+        assert!(!root.join("home").exists());
+
+        // Runtime temp cleanup removes only cowsh runtime prefixes.
+        let tmp_sim = root.join("tmp");
+        fs::create_dir_all(tmp_sim.join("cowsh-oci-123")).unwrap();
+        fs::create_dir_all(tmp_sim.join("cowsh-update-456")).unwrap();
+        fs::create_dir_all(tmp_sim.join("cowsh-resize-stage-789")).unwrap();
+        fs::write(tmp_sim.join("cowsh-disk-1.ext4"), b"x").unwrap();
+        fs::create_dir_all(tmp_sim.join("unrelated-dir")).unwrap();
+        assert_eq!(cleanup_runtime_temp_entries_in(&tmp_sim), 4);
+        assert!(tmp_sim.join("unrelated-dir").exists());
+
+        // Binary staging cleanup removes .cowsh.update.* and .cowsh.tmp.* only.
+        let bin_sim = root.join("bin");
+        fs::create_dir_all(&bin_sim).unwrap();
+        fs::write(bin_sim.join(".cowsh.update.111"), b"a").unwrap();
+        fs::write(bin_sim.join(".cowsh.tmp.222"), b"b").unwrap();
+        fs::write(bin_sim.join("keep-tool"), b"c").unwrap();
+        assert_eq!(cleanup_binary_staging_files(&bin_sim), 2);
+        assert!(bin_sim.join("keep-tool").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn validates_release_tags_and_asset_urls() {

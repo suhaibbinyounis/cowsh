@@ -1,7 +1,7 @@
 ---
 title: Copy-on-Write Storage, Diffs & Rootfs
 subtitle: Pure-Rust sparse ext4 creation, APFS fclonefileat(2) cloning, --keep-disk diff/commit/discard workflows, and automatic chroot rootfs switching
-applies_to: cowsh v0.4.0
+applies_to: cowsh v0.4.1
 platform: APFS (with non-APFS copy fallback) · Linux ext4/ext2
 crates: crates/cowsh-vmm/src/{ext4.rs, ext4_diff.rs, disk.rs, devices/virtio_blk.rs} · guest/cowsh-init
 protocol: virtio-blk (Slot 1 · 0x0A00_4000 · SPI 17)
@@ -67,8 +67,10 @@ Create ready-to-use `linux/arm64` distro snapshots with one command (curated pre
 cowsh distro list
 cowsh distro create alpine
 cowsh distro create ubuntu
-cowsh -d ubuntu --net --persist -c "apt-get update && apt-get install -y curl"
-cowsh -d ubuntu                              # Instant bash shell with curl already installed
+cowsh distro use ubuntu                      # Make Ubuntu the default for `cowsh` and `cowsh -c`
+cowsh --net --persist -c "apt-get update && apt-get install -y curl"
+cowsh                                        # Instant Ubuntu bash shell with curl already installed
+cowsh distro use default                     # Reset default back to the built-in BusyBox snapshot
 cowsh freeze custom --image alpine:3.21      # Or import any custom OCI image directly
 ```
 

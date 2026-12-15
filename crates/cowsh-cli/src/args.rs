@@ -10,7 +10,7 @@ pub struct VolumeMount {
 #[derive(Debug)]
 pub enum Action {
     Run {
-        snapshot: String,
+        snapshot: Option<String>,
         command: Option<String>,
         cold: bool,
         disk: Option<PathBuf>,
@@ -35,6 +35,10 @@ pub enum Action {
     },
     DistroRemove {
         name: String,
+    },
+    SnapshotDefault {
+        name: Option<String>,
+        reset: bool,
     },
     Freeze {
         name: String,
@@ -97,19 +101,19 @@ pub enum Action {
     },
     Doctor,
     PoolStart {
-        snapshot: String,
+        snapshot: Option<String>,
         size: usize,
         foreground: bool,
     },
     PoolStatus {
-        snapshot: String,
+        snapshot: Option<String>,
         json: bool,
     },
     PoolStop {
-        snapshot: String,
+        snapshot: Option<String>,
     },
     PoolExec {
-        snapshot: String,
+        snapshot: Option<String>,
         command: Option<String>,
         batch: bool,
         no_fallback: bool,
@@ -148,7 +152,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let first = args.next();
     match first.as_deref() {
         None => Ok(Action::Run {
-            snapshot: "default".into(),
+            snapshot: None,
             command: None,
             cold: false,
             disk: None,
@@ -182,7 +186,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
 }
 
 fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
-    let mut snapshot = "default".to_owned();
+    let mut snapshot = None;
     let mut command = None;
     let mut cold = false;
     let mut disk = None;
@@ -200,7 +204,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => return Ok(Action::Version),
             "-s" | "--snapshot" | "-d" | "--distro" => {
-                snapshot = args.next().ok_or("missing value for --snapshot/--distro")?;
+                snapshot = Some(args.next().ok_or("missing value for --snapshot/--distro")?);
             }
             "-c" => command = Some(args.next().ok_or("missing command after -c")?),
             "--disk" => {
@@ -708,11 +712,42 @@ fn parse_snapshot(mut args: impl Iterator<Item = String>) -> Result<Action, Stri
                 keep_clone,
             })
         }
+        Some("default" | "use") => parse_snapshot_default(args, false),
+        Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown snapshot command `{cmd}`")),
-        None => {
-            Err("expected `list`, `inspect`, `verify`, `commit`, or `rm` after `snapshot`".into())
+        None => Err(
+            "expected `list`, `default`, `inspect`, `verify`, `commit`, or `rm` after `snapshot`"
+                .into(),
+        ),
+    }
+}
+
+fn parse_snapshot_default(
+    args: impl Iterator<Item = String>,
+    require_target: bool,
+) -> Result<Action, String> {
+    let mut name = None;
+    let mut reset = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "--reset" | "--clear" => reset = true,
+            val if val.starts_with('-') => {
+                return Err(format!("unknown default snapshot option `{val}`"));
+            }
+            val if name.is_none() => name = Some(val.to_owned()),
+            val => return Err(format!("unexpected argument `{val}`")),
         }
     }
+    if reset && name.is_some() {
+        return Err("`--reset` cannot be combined with a snapshot name".into());
+    }
+    if require_target && !reset && name.is_none() {
+        return Err(
+            "expected snapshot name or `--reset` in `cowsh distro use <NAME|--reset>`".into(),
+        );
+    }
+    Ok(Action::SnapshotDefault { name, reset })
 }
 
 fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
@@ -780,15 +815,16 @@ fn parse_pool_size(raw: String) -> Result<usize, String> {
 fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     match args.next().as_deref() {
         Some("start") => {
-            let mut snapshot = "default".to_owned();
+            let mut snapshot = None;
             let mut size = default_pool_size();
             let mut foreground = false;
             let mut name_seen = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Action::Help),
-                    "-s" | "--snapshot" => {
-                        snapshot = args.next().ok_or("missing value for --snapshot")?;
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
                         name_seen = true;
                     }
                     "-n" | "--size" => {
@@ -799,7 +835,7 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
                         return Err(format!("unknown pool start option `{val}`"));
                     }
                     val if !name_seen => {
-                        snapshot = val.to_owned();
+                        snapshot = Some(val.to_owned());
                         name_seen = true;
                     }
                     val => return Err(format!("unexpected argument `{val}`")),
@@ -812,22 +848,23 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
             })
         }
         Some("status") => {
-            let mut snapshot = "default".to_owned();
+            let mut snapshot = None;
             let mut json = false;
             let mut name_seen = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Action::Help),
                     "--json" => json = true,
-                    "-s" | "--snapshot" => {
-                        snapshot = args.next().ok_or("missing value for --snapshot")?;
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
                         name_seen = true;
                     }
                     val if val.starts_with('-') => {
                         return Err(format!("unknown pool status option `{val}`"));
                     }
                     val if !name_seen => {
-                        snapshot = val.to_owned();
+                        snapshot = Some(val.to_owned());
                         name_seen = true;
                     }
                     val => return Err(format!("unexpected argument `{val}`")),
@@ -836,20 +873,21 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
             Ok(Action::PoolStatus { snapshot, json })
         }
         Some("stop") => {
-            let mut snapshot = "default".to_owned();
+            let mut snapshot = None;
             let mut name_seen = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Action::Help),
-                    "-s" | "--snapshot" => {
-                        snapshot = args.next().ok_or("missing value for --snapshot")?;
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
                         name_seen = true;
                     }
                     val if val.starts_with('-') => {
                         return Err(format!("unknown pool stop option `{val}`"));
                     }
                     val if !name_seen => {
-                        snapshot = val.to_owned();
+                        snapshot = Some(val.to_owned());
                         name_seen = true;
                     }
                     val => return Err(format!("unexpected argument `{val}`")),
@@ -858,7 +896,7 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
             Ok(Action::PoolStop { snapshot })
         }
         Some("exec") => {
-            let mut snapshot = "default".to_owned();
+            let mut snapshot = None;
             let mut command = None;
             let mut batch = false;
             let mut no_fallback = false;
@@ -867,8 +905,9 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "-h" | "--help" => return Ok(Action::Help),
-                    "-s" | "--snapshot" => {
-                        snapshot = args.next().ok_or("missing value for --snapshot")?;
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
                     }
                     "-c" => command = Some(args.next().ok_or("missing command after -c")?),
                     "--batch" => batch = true,
@@ -1057,13 +1096,15 @@ fn parse_distro(mut args: impl Iterator<Item = String>) -> Result<Action, String
                 force,
             })
         }
+        Some("use") => parse_snapshot_default(args, true),
+        Some("default") => parse_snapshot_default(args, false),
         Some("rm" | "remove") => {
             let name = args.next().ok_or("missing distro snapshot name")?;
             no_extra(args, Action::DistroRemove { name })
         }
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown distro command `{cmd}`")),
-        None => Err("expected `list`, `create`, or `rm` after `distro`".into()),
+        None => Err("expected `list`, `create`, `use`, `default`, or `rm` after `distro`".into()),
     }
 }
 
@@ -1072,14 +1113,14 @@ pub fn help() -> &'static str {
 
 USAGE:
     cowsh [OPTIONS] [-d DISTRO] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
-    cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|rm NAME
+    cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|use NAME|--reset|default [NAME|--reset]|rm NAME
     cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
     cowsh disk create PATH --size MB
     cowsh disk import SRC_DIR DEST.ext4 [--size MB]
     cowsh disk resize PATH --size MB
     cowsh disk discard PATH
     cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
-    cowsh snapshot list|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
+    cowsh snapshot list|default [NAME|--reset]|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
@@ -1089,7 +1130,7 @@ USAGE:
     cowsh bench [-n ITERS] [--pool] [--pool-matrix] [--raw-csv PATH]
 
 OPTIONS:
-    -s, --snapshot NAME   Snapshot to run (default: default)
+    -s, --snapshot NAME   Snapshot to run (default: active default snapshot, initially `default`)
     -d, --distro NAME     Alias for `-s NAME` (run a frozen Linux distro snapshot)
     -c COMMAND            Run a command instead of an interactive shell
     -v, --volume H:G[:ro] Sync host directory H into guest path G (writes sync back on exit unless :ro)
@@ -1204,7 +1245,7 @@ mod tests {
                 size,
                 foreground,
             } => {
-                assert_eq!(snapshot, "demo");
+                assert_eq!(snapshot.as_deref(), Some("demo"));
                 assert_eq!(size, 6);
                 assert!(foreground);
             }
@@ -1213,7 +1254,7 @@ mod tests {
 
         match parse_vec(&["pool", "status", "-s", "demo", "--json"]).unwrap() {
             Action::PoolStatus { snapshot, json } => {
-                assert_eq!(snapshot, "demo");
+                assert_eq!(snapshot.as_deref(), Some("demo"));
                 assert!(json);
             }
             other => panic!("unexpected action: {other:?}"),
@@ -1227,7 +1268,7 @@ mod tests {
                 command,
                 ..
             } => {
-                assert_eq!(snapshot, "demo");
+                assert_eq!(snapshot.as_deref(), Some("demo"));
                 assert!(batch);
                 assert!(no_fallback);
                 assert!(command.is_none());
@@ -1236,7 +1277,7 @@ mod tests {
         }
 
         match parse_vec(&["pool", "stop"]).unwrap() {
-            Action::PoolStop { snapshot } => assert_eq!(snapshot, "default"),
+            Action::PoolStop { snapshot } => assert_eq!(snapshot, None),
             other => panic!("unexpected action: {other:?}"),
         }
 
@@ -1559,12 +1600,39 @@ mod tests {
                 net,
                 ..
             } => {
-                assert_eq!(snapshot, "ubuntu");
+                assert_eq!(snapshot.as_deref(), Some("ubuntu"));
                 assert!(persist);
                 assert!(net);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+        match parse_vec(&["-c", "uname -a"]).unwrap() {
+            Action::Run { snapshot, .. } => assert_eq!(snapshot, None),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["distro", "use", "ubuntu"]).unwrap() {
+            Action::SnapshotDefault { name, reset } => {
+                assert_eq!(name.as_deref(), Some("ubuntu"));
+                assert!(!reset);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["distro", "use", "--reset"]).unwrap() {
+            Action::SnapshotDefault { name, reset } => {
+                assert_eq!(name, None);
+                assert!(reset);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["snapshot", "default"]).unwrap() {
+            Action::SnapshotDefault { name, reset } => {
+                assert_eq!(name, None);
+                assert!(!reset);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["distro", "use"]).is_err());
+        assert!(parse_vec(&["snapshot", "default", "ubuntu", "--reset"]).is_err());
         assert!(parse_vec(&["--persist", "--keep-disk", "-c", "true"]).is_err());
         assert!(parse_vec(&["--persist", "--cold", "-c", "true"]).is_err());
     }

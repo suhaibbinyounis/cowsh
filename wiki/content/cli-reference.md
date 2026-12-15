@@ -1,7 +1,7 @@
 ---
 title: CLI & Environment Reference
 subtitle: Every cowsh subcommand, command-line flag, allowed numeric range, environment variable, and exit status
-applies_to: cowsh v0.4.0
+applies_to: cowsh v0.4.1
 platform: macOS 15.0+ · Apple Silicon
 crates: crates/cowsh-cli/src/{args.rs, main.rs, self_manage.rs} · crates/cowsh-sdk/src/
 protocol: POSIX Exit Codes · SIGINT/SIGTERM/SIGWINCH
@@ -18,14 +18,14 @@ A single `cowsh` binary handles running commands, freezing snapshots, creating d
 
 ```text
 cowsh [OPTIONS] [-d DISTRO] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
-cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|rm NAME
+cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|use NAME|--reset|default [NAME|--reset]|rm NAME
 cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [--net] [-p HOST:GUEST] [-T SECS]
 cowsh disk create PATH --size MB
 cowsh disk import SRC_DIR DEST.ext4 [--size MB]
 cowsh disk resize PATH --size MB
 cowsh disk discard PATH
 cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
-cowsh snapshot list|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
+cowsh snapshot list|default [NAME|--reset]|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
 cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
 cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
 cowsh mcp
@@ -41,8 +41,8 @@ Omitting `-c` starts an interactive Linux shell inside the guest; `-c COMMAND` e
 
 | Flag | Default | Valid rule & description |
 | :--- | :--- | :--- |
-| `-s`, `--snapshot NAME` | `default` | Run from snapshot under `$COWSH_HOME/snapshots/NAME`. |
-| `-d`, `--distro NAME` | None | Alias for `-s NAME` (launch a frozen Linux distro snapshot). |
+| `-s`, `--snapshot NAME` | Active default (`default`) | Run from snapshot under `$COWSH_HOME/snapshots/NAME` (or the snapshot configured via `cowsh distro use` / `cowsh snapshot default`). |
+| `-d`, `--distro NAME` | Active default | Alias for `-s NAME` (launch a frozen Linux distro snapshot). |
 | `-c COMMAND` | Interactive shell | UTF-8 command string to execute in the guest. |
 | `-v`, `--volume H:G[:ro]` | None | Sync host directory `H` into guest path `G` via sparse ext4 + APFS clone; writes sync back to `H` on exit unless `:ro`. Mutually exclusive with `--disk`, `--keep-disk`, and `--persist`. |
 | `--persist` | `false` | Auto-commit disk changes back into the snapshot on clean exit (`0`); discards clone on non-zero exit. Mutually exclusive with `--keep-disk` and `--cold`. |
@@ -77,13 +77,15 @@ cowsh freeze pybox-branch --from-snapshot pybox -c "python3 -m http.server 8000 
 
 ### `cowsh distro`
 
-* `cowsh distro list` (`ls`): List curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`) with default RAM/disk sizes and installed status.
+* `cowsh distro list` (`ls`): List curated `linux/arm64` presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`) with default RAM/disk sizes, installed status, and active default marker.
 * `cowsh distro create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]` (aliases `add`, `pull`): Pull a curated distro preset or any custom `linux/arm64` OCI reference (e.g. `ubuntu:24.04`, `ghcr.io/org/img:tag`), prepare distro compatibility defaults (`apt` root sandbox, `/etc/hosts`, `/tmp`, `/root`), pack into sparse `ext4`, and freeze.
-* `cowsh distro rm NAME` (alias `remove`): Stop any active pool for `NAME` and remove the distro snapshot.
+* `cowsh distro use NAME|--reset` (or `cowsh distro default [NAME|--reset]`): Set the active default snapshot stored in `$COWSH_HOME/default-snapshot` so `cowsh` and `cowsh -c "..."` run it directly without `-d`, or reset back to `default`.
+* `cowsh distro rm NAME` (alias `remove`): Stop any active pool for `NAME`, reset the default snapshot if it pointed to `NAME`, and remove the distro snapshot.
 
 ### `cowsh snapshot`, `cowsh diff` & `cowsh disk`
 
-* `cowsh snapshot list` (`ls`): Show saved snapshots, sizes, and creation dates.
+* `cowsh snapshot list` (`ls`): Show saved snapshots, sizes, creation dates, and active default snapshot (when customized).
+* `cowsh snapshot default [NAME|--reset]`: Show, set, or reset the active default snapshot used when `-s`/`-d` is omitted.
 * `cowsh snapshot inspect NAME`: Print parsed `manifest.json` metadata and hashes.
 * `cowsh snapshot verify NAME`: Acquire a shared lock, check for symlinks, and recompute full SHA-256 digests + `COWSHST7` CRC-32.
 * `cowsh snapshot commit NAME CLONE [--keep-clone]`: Commit an updated `ext4` clone back into an existing disk-backed snapshot `NAME` (re-freezing atomically via `--force` while preserving `ram_size` and `vcpu_count`). Clones inside `$COWSH_HOME/tmp/` are removed on commit unless `--keep-clone` is passed.
