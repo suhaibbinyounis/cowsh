@@ -1,7 +1,12 @@
+pub mod cowfile;
 pub mod fetch;
+pub mod matrix;
 pub mod oci;
 pub mod pool;
 pub mod store;
+
+pub use cowfile::{BuildStep, Cowfile, ResolvedBase};
+pub use matrix::{MatrixConfig, MatrixCopySpec, MatrixReport, MatrixStatus, MatrixTargetResult};
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -715,6 +720,11 @@ impl Cowsh {
     pub fn discard_disk(&self, clone_path: &Path) -> io::Result<()> {
         let _ = validate_ext4_image(clone_path)?;
         fs::remove_file(clone_path)
+    }
+
+    /// Runs a command in parallel across multiple frozen snapshots or distros.
+    pub fn matrix(&self, executable: &Path, config: &MatrixConfig) -> io::Result<MatrixReport> {
+        matrix::run_matrix(&self.store, executable, config)
     }
 }
 

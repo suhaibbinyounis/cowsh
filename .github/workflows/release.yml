@@ -16,7 +16,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build and sign cowsh
         run: |
-          cargo build --release -p cowsh-cli
+          cargo build --release -p cowsh
           ./scripts/sign.sh target/release/cowsh
           codesign --verify --strict target/release/cowsh
       - name: Package release tarball and Homebrew formula

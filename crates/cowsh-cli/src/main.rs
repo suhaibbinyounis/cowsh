@@ -30,13 +30,76 @@ use cowsh_vmm::{
     snapshot::{self, IfExists, SnapshotGicCompat},
 };
 
+const HYPERVISOR_ENTITLEMENTS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.hypervisor</key>
+    <true/>
+</dict>
+</plist>
+"#;
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
+            if is_missing_hypervisor_entitlement(&error.to_string())
+                && std::env::var_os("COWSH_RESIGNED").is_none()
+            {
+                try_self_sign_and_reexec();
+            }
             eprintln!("cowsh: {error}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn is_missing_hypervisor_entitlement(msg: &str) -> bool {
+    msg.contains("HV_DENIED") || msg.contains("com.apple.security.hypervisor")
+}
+
+/// Automatically applies the ad-hoc macOS `com.apple.security.hypervisor` entitlement
+/// when running an unsigned binary (for example, right after `cargo install cowsh`),
+/// then seamlessly re-execs the original command. Zero overhead on already-signed runs.
+fn try_self_sign_and_reexec() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let plist = std::env::temp_dir().join(format!(
+            "cowsh-entitlements-{}-{nanos}.plist",
+            std::process::id()
+        ));
+        if fs::write(&plist, HYPERVISOR_ENTITLEMENTS_PLIST).is_err() {
+            return;
+        }
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--entitlements"])
+            .arg(&plist)
+            .arg(&exe)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file(&plist);
+        if !matches!(status, Ok(s) if s.success()) {
+            return;
+        }
+        eprintln!(
+            "cowsh: applied macOS Hypervisor entitlement to {}; continuing...",
+            exe.display()
+        );
+        let mut cmd = Command::new(&exe);
+        cmd.env("COWSH_RESIGNED", "1")
+            .args(std::env::args_os().skip(1));
+        let _ = cmd.exec();
     }
 }
 
@@ -85,6 +148,63 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         Action::DistroRemove { name } => {
             snapshot_remove(&name)?;
             println!("Removed distro snapshot `{name}`");
+            Ok(0)
+        }
+        Action::Matrix {
+            targets,
+            command,
+            jobs,
+            fail_fast,
+            auto_create,
+            net,
+            timeout_secs,
+            copy,
+            excludes,
+            workdir,
+            env,
+            verbose,
+            json,
+        } => matrix_command(
+            targets,
+            command,
+            jobs,
+            fail_fast,
+            auto_create,
+            net,
+            timeout_secs,
+            copy,
+            excludes,
+            workdir,
+            env,
+            verbose,
+            json,
+        ),
+        Action::Build {
+            file,
+            context,
+            tag,
+            build_args,
+            memory_mb,
+            cpus,
+            disk_size_mb,
+            net,
+            no_cache,
+            force,
+            timeout_secs,
+        } => {
+            build_command(
+                file,
+                context,
+                tag,
+                build_args,
+                memory_mb,
+                cpus,
+                disk_size_mb,
+                net,
+                no_cache,
+                force,
+                timeout_secs,
+            )?;
             Ok(0)
         }
         Action::SnapshotDefault { name, reset } => {
@@ -2000,6 +2120,346 @@ fn distro_create(
     println!(
         "Ready! Launch with: cowsh -d {snap_name}  (or set as default: cowsh distro use {snap_name})"
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matrix_command(
+    targets: Vec<String>,
+    command: String,
+    jobs: usize,
+    fail_fast: bool,
+    auto_create: bool,
+    net: bool,
+    timeout_secs: Option<f64>,
+    copy: Option<cowsh_sdk::MatrixCopySpec>,
+    excludes: Vec<String>,
+    workdir: Option<String>,
+    env: Vec<String>,
+    verbose: bool,
+    json_out: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    store.ensure()?;
+    let targets = if targets.is_empty() {
+        if let Some(cf_path) = cowsh_sdk::cowfile::find_cowfile(Path::new(".")) {
+            let cf = cowsh_sdk::Cowfile::from_file(&cf_path, &[])?;
+            if cf.matrix.is_empty() {
+                return Err(invalid_input(
+                    "no targets specified and Cowfile has no `MATRIX` directive; pass `-d alpine,ubuntu`",
+                )
+                .into());
+            }
+            cf.matrix
+        } else {
+            return Err(invalid_input(
+                "`cowsh matrix` requires targets via `-d`/`--distro`, `-s`/`--snapshot`, or a `MATRIX` directive in ./Cowfile",
+            )
+            .into());
+        }
+    } else {
+        targets
+    };
+    let targets = cowsh_sdk::matrix::validate_targets(&targets)?;
+    let executable = std::env::current_exe()?;
+
+    let missing = cowsh_sdk::matrix::find_missing_snapshots(&store, &targets)?;
+    if !missing.is_empty() {
+        let mut still_missing = Vec::new();
+        for target in &missing {
+            if target == "default" {
+                ensure_snapshot("default", &store)?;
+            } else if auto_create && oci::lookup_distro_preset(target).is_some() {
+                eprintln!("Auto-creating missing distro snapshot `{target}`...");
+                let status = Command::new(&executable)
+                    .env("COWSH_HOME", store.root())
+                    .args(["distro", "create", target])
+                    .status()?;
+                if !status.success() {
+                    return Err(io::Error::other(format!(
+                        "failed to auto-create distro snapshot `{target}` ({status})"
+                    ))
+                    .into());
+                }
+            } else {
+                still_missing.push(target.clone());
+            }
+        }
+        if !still_missing.is_empty() {
+            let has_preset = still_missing
+                .iter()
+                .any(|t| oci::lookup_distro_preset(t).is_some());
+            let hint = if has_preset {
+                "pass `--auto-create` or run `cowsh distro create <name>` first"
+            } else {
+                "create them first with `cowsh freeze <name>` or `cowsh distro create <distro>`"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "missing matrix snapshot(s): {}; {hint}",
+                    still_missing.join(", ")
+                ),
+            )
+            .into());
+        }
+    }
+
+    let cfg = cowsh_sdk::MatrixConfig {
+        targets,
+        command,
+        jobs,
+        fail_fast,
+        net,
+        timeout: timeout_secs.map(Duration::from_secs_f64),
+        copy,
+        excludes,
+        workdir,
+        env,
+    };
+
+    let report = cowsh_sdk::matrix::run_matrix(&store, &executable, &cfg)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(report.exit_code().clamp(0, 255) as u8);
+    }
+
+    let target_w = report
+        .results
+        .iter()
+        .map(|r| r.target.len())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    println!(
+        "{:<target_w$}  {:<9}  {:>4}  {:>10}",
+        "TARGET", "STATUS", "EXIT", "TIME"
+    );
+    for r in &report.results {
+        let exit_str = r
+            .exit_code
+            .map_or_else(|| "-".to_owned(), |c| c.to_string());
+        println!(
+            "{:<target_w$}  {:<9}  {:>4}  {:>7.1} ms",
+            r.target,
+            r.status.as_label(),
+            exit_str,
+            r.duration_ms
+        );
+    }
+    println!();
+    if report.cancelled > 0 {
+        println!(
+            "{}/{} passed, {} failed, {} cancelled ({:.1} ms total)",
+            report.passed, report.total, report.failed, report.cancelled, report.duration_ms
+        );
+    } else {
+        println!(
+            "{}/{} passed, {} failed ({:.1} ms total)",
+            report.passed, report.total, report.failed, report.duration_ms
+        );
+    }
+
+    for r in &report.results {
+        let show_logs = verbose || r.status != cowsh_sdk::MatrixStatus::Passed;
+        if !show_logs {
+            continue;
+        }
+        if r.stdout.is_empty() && r.stderr.is_empty() && r.error.is_none() {
+            continue;
+        }
+        let exit_str = r
+            .exit_code
+            .map_or_else(|| "-".to_owned(), |c| c.to_string());
+        println!(
+            "\n=== {} ({}, exit {}) ===",
+            r.target,
+            r.status.as_label(),
+            exit_str
+        );
+        if let Some(ref err) = r.error {
+            eprintln!("error: {err}");
+        }
+        if !r.stdout.is_empty() {
+            print!("{}", r.stdout);
+            if !r.stdout.ends_with('\n') {
+                println!();
+            }
+        }
+        if !r.stderr.is_empty() {
+            eprint!("{}", r.stderr);
+            if !r.stderr.ends_with('\n') {
+                eprintln!();
+            }
+        }
+    }
+
+    Ok(report.exit_code().clamp(0, 255) as u8)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_command(
+    file: Option<PathBuf>,
+    context: PathBuf,
+    tag: Option<String>,
+    build_args: Vec<(String, String)>,
+    memory_mb: Option<usize>,
+    cpus: Option<u32>,
+    disk_size_mb: Option<u64>,
+    net: Option<bool>,
+    no_cache: bool,
+    force: bool,
+    timeout_secs: Option<f64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    if !context.is_dir() {
+        return Err(invalid_input(format!(
+            "build context `{}` is not a directory",
+            context.display()
+        ))
+        .into());
+    }
+    let cowfile_path = match file {
+        Some(p) => p,
+        None => cowsh_sdk::cowfile::find_cowfile(&context).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no Cowfile or Dockerfile found in `{}`; pass `-f PATH`",
+                    context.display()
+                ),
+            )
+        })?,
+    };
+    let cowfile = cowsh_sdk::Cowfile::from_file(&cowfile_path, &build_args)?;
+    let target_name = cowfile.resolve_target_name(tag.as_deref(), &context)?;
+    let build_hash = cowfile.compute_build_hash(&context)?;
+    let short_hash = &build_hash[..12];
+
+    let store = Store::open()?;
+    store.ensure()?;
+    let snap_dir = store.snapshot(&target_name)?;
+
+    if !no_cache
+        && !force
+        && snap_dir.join("manifest.json").is_file()
+        && cowsh_sdk::cowfile::read_cached_build_hash(&snap_dir).as_deref()
+            == Some(build_hash.as_str())
+        && matches!(
+            inspect_snapshot_compat(&snap_dir, None, false),
+            SnapshotCompatStatus::Ready(_)
+        )
+    {
+        println!("Cached snapshot `{target_name}` is up to date ({short_hash})");
+        return Ok(());
+    }
+
+    let base = cowsh_sdk::cowfile::resolve_base(&store, &cowfile.from)?;
+    let effective_net = net.unwrap_or_else(|| cowfile.effective_net());
+    let timeout = timeout_secs.map(Duration::from_secs_f64);
+    let sdk = Cowsh::with_home(store.root());
+    let mut _oci_tmp_guard = TempFilesGuard::default();
+
+    let (stdout, stderr) = match base {
+        cowsh_sdk::ResolvedBase::Snapshot(base_snap) => {
+            if base_snap == "default" {
+                ensure_snapshot("default", &store)?;
+            }
+            let (script, stdin_tar) = cowfile.compile_warm_setup(&context)?;
+            println!(
+                "Building snapshot `{target_name}` from snapshot `{base_snap}` ({})...",
+                cowfile_path.display()
+            );
+            let cfg = cowsh_sdk::FreezeConfig {
+                from_snapshot: Some(base_snap),
+                setup_command: Some(script),
+                setup_stdin: stdin_tar,
+                net: effective_net,
+                force: true,
+                timeout,
+                ..cowsh_sdk::FreezeConfig::default()
+            };
+            let (_manifest, out, err) = sdk.freeze_with_output(&target_name, &cfg)?;
+            (out, err)
+        }
+        cowsh_sdk::ResolvedBase::OciImage {
+            image_ref,
+            default_ram_mb,
+            default_disk_mb,
+        } => {
+            let ram_mb = memory_mb.or(cowfile.memory_mb).unwrap_or(default_ram_mb);
+            let disk_mb = disk_size_mb
+                .or(cowfile.disk_size_mb)
+                .unwrap_or(default_disk_mb);
+            let vcpu_count = cpus.or(cowfile.cpus).unwrap_or(1);
+            let ram_size = ram_bytes_from_mb(ram_mb)?;
+            let disk_bytes = disk_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| invalid_input("disk size overflow"))?;
+
+            println!(
+                "Building snapshot `{target_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {vcpu_count} vCPU)..."
+            );
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let oci_disk = store
+                .tmp_dir()
+                .join(format!("cowfile-oci-{}-{nanos}.ext4", std::process::id()));
+            _oci_tmp_guard.push(oci_disk.clone());
+            oci::import_oci_image_to_ext4(
+                &image_ref,
+                &oci_disk,
+                Some(disk_bytes),
+                &mut io::stderr(),
+            )?;
+
+            let (kernel, initrd) = resolve_base_images(&store)?;
+            let (from_running, setup_command, setup_stdin) = if cowfile.needs_warm_setup() {
+                let (script, tar) = cowfile.compile_warm_setup(&context)?;
+                (true, Some(script), tar)
+            } else {
+                (false, None, None)
+            };
+
+            let cfg = cowsh_sdk::FreezeConfig {
+                kernel: Some(kernel),
+                initrd: Some(initrd),
+                disk: FreezeDisk::File(oci_disk),
+                ram_size,
+                vcpu_count,
+                force: true,
+                from_running,
+                from_snapshot: None,
+                setup_command,
+                setup_stdin,
+                net: effective_net,
+                publish: Vec::new(),
+                timeout,
+            };
+            let (_manifest, out, err) = sdk.freeze_with_output(&target_name, &cfg)?;
+            (out, err)
+        }
+    };
+
+    if !stdout.is_empty() {
+        io::stdout().write_all(&stdout)?;
+        if !stdout.ends_with(b"\n") {
+            println!();
+        }
+    }
+    if !stderr.is_empty() {
+        io::stderr().write_all(&stderr)?;
+        if !stderr.ends_with(b"\n") {
+            eprintln!();
+        }
+    }
+
+    cowsh_sdk::cowfile::write_cached_build_hash(&snap_dir, &build_hash)?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("Built snapshot `{target_name}` in {elapsed_ms:.0} ms (hash {short_hash})");
     Ok(())
 }
 

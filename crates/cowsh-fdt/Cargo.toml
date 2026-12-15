@@ -1,7 +1,12 @@
 [package]
 name = "cowsh-fdt"
+description = "Pure-Rust ARM64 Flattened Device Tree (FDT) builder for cowsh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories = ["virtualization", "embedded"]
 
 [dependencies]

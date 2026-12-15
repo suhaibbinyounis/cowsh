@@ -15,8 +15,16 @@ exclude = [
 version = "0.4.1"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/suhaibbinyounis/cowsh"
+authors = ["Suhaib bin Younis"]
+keywords = ["macos", "hypervisor", "microvm", "arm64", "sandbox"]
+categories = ["virtualization", "command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
+cowsh-hv = { version = "0.4.1", path = "crates/cowsh-hv" }
+cowsh-fdt = { version = "0.4.1", path = "crates/cowsh-fdt" }
+cowsh-vmm = { version = "0.4.1", path = "crates/cowsh-vmm" }
+cowsh-sdk = { version = "0.4.1", path = "crates/cowsh-sdk" }
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

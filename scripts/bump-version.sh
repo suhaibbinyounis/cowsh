@@ -21,14 +21,20 @@ import pathlib, re, sys
 new_ver = sys.argv[1]
 root = pathlib.Path(".")
 
-# 1. Read & update Cargo.toml [workspace.package] version
+# 1. Read & update Cargo.toml [workspace.package] version and internal [workspace.dependencies]
 cargo_path = root / "Cargo.toml"
 cargo_text = cargo_path.read_text()
 m = re.search(r'(?ms)(^\[workspace\.package\].*?^version\s*=\s*")([^"]+)(")', cargo_text)
 if not m:
     sys.exit("Could not find [workspace.package] version in Cargo.toml")
 old_ver = m.group(2)
-cargo_path.write_text(cargo_text[:m.start(2)] + new_ver + cargo_text[m.end(2):])
+cargo_text = cargo_text[:m.start(2)] + new_ver + cargo_text[m.end(2):]
+cargo_text = re.sub(
+    r'(?m)^(cowsh-(?:hv|fdt|vmm|sdk)\s*=\s*\{\s*version\s*=\s*")[^"]+(")',
+    rf'\g<1>{new_ver}\g<2>',
+    cargo_text,
+)
+cargo_path.write_text(cargo_text)
 
 # 2. Update README.md current-release references (leaves historical milestone links untouched)
 readme_path = root / "README.md"

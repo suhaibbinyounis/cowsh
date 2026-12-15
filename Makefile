@@ -8,11 +8,11 @@ BIN_DEBUG := $(ROOT)/target/debug/cowsh
 all: build
 
 build:
-	cargo build --release -p cowsh-cli
+	cargo build --release -p cowsh
 	./scripts/sign.sh $(BIN_RELEASE)
 
 debug:
-	cargo build -p cowsh-cli
+	cargo build -p cowsh
 	./scripts/sign.sh $(BIN_DEBUG)
 
 sign:
@@ -35,15 +35,16 @@ test-e2e:
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_vsock_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_blk_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-sdk --test sdk_e2e -- --nocapture
-	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
-	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test self_manage_e2e -- --nocapture
-	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_diff_commit_e2e -- --nocapture
-	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_warm_freeze_e2e -- --nocapture
-	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_smp_e2e -- --nocapture
-	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-cli --test m3_net_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test pool_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test self_manage_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m3_diff_commit_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m3_warm_freeze_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m3_smp_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m3_net_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m4_matrix_cowfile_e2e -- --nocapture
 
 test-release-pool: build
-	COWSH_REQUIRE_E2E=1 COWSH_TEST_BIN="$(BIN_RELEASE)" COWSH_TEST_SKIP_FAULT_INJECTION=1 cargo test -p cowsh-cli --test pool_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 COWSH_TEST_BIN="$(BIN_RELEASE)" COWSH_TEST_SKIP_FAULT_INJECTION=1 cargo test -p cowsh --test pool_e2e -- --nocapture
 
 bench: build
 	./scripts/bench.sh

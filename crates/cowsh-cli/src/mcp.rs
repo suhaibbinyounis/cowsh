@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
-use cowsh_sdk::{Cowsh, ExecOptions};
+use cowsh_sdk::{Cowsh, ExecOptions, MatrixConfig};
 use serde_json::{Value, json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -176,6 +176,50 @@ fn tool_definitions() -> Value {
                     }
                 }
             }
+        },
+        {
+            "name": "cowsh_matrix",
+            "description": "Run a shell command in parallel across multiple frozen snapshots/distros and return per-target status, exit codes, timing, and stdout/stderr.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of snapshot/distro names to run the command against."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute inside each target microVM."
+                    },
+                    "jobs": {
+                        "type": "integer",
+                        "description": "Max concurrent microVMs (default: auto)."
+                    },
+                    "fail_fast": {
+                        "type": "boolean",
+                        "description": "Cancel remaining targets on first failure (default: false)."
+                    },
+                    "net": {
+                        "type": "boolean",
+                        "description": "Enable user-space NAT networking (default: false)."
+                    },
+                    "timeout_secs": {
+                        "type": "number",
+                        "description": "Per-target timeout in seconds (default: 30, max: 300)."
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": "Absolute guest working directory to cd into before running the command."
+                    },
+                    "env": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional KEY=VALUE environment variables exported in each guest."
+                    }
+                },
+                "required": ["targets", "command"]
+            }
         }
     ])
 }
@@ -315,6 +359,100 @@ fn handle_tool_call(sdk: &Cowsh, params: &Value) -> Result<Value, (i32, String)>
                 })),
             }
         }
+        "cowsh_matrix" => {
+            let targets = args
+                .get("targets")
+                .and_then(Value::as_array)
+                .ok_or_else(|| (-32602, "missing required array `targets`".to_owned()))?
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        (
+                            -32602,
+                            "each target in `targets` must be a string".to_owned(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<String>, _>>()?;
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing required string `command`".to_owned()))?;
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
+                .clamp(0.1, 300.0);
+            let mut cfg = MatrixConfig::new(targets, command);
+            cfg.jobs = args
+                .get("jobs")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(0);
+            cfg.fail_fast = args
+                .get("fail_fast")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            cfg.net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
+            cfg.timeout = Some(Duration::from_secs_f64(timeout_secs));
+            cfg.workdir = args
+                .get("workdir")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(env_arr) = args.get("env").and_then(Value::as_array) {
+                cfg.env = env_arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(str::to_owned).ok_or_else(|| {
+                            (-32602, "each entry in `env` must be a string".to_owned())
+                        })
+                    })
+                    .collect::<Result<Vec<String>, _>>()?;
+            }
+
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(err) => {
+                    return Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("failed to resolve current executable: {err}")
+                        }],
+                        "isError": true
+                    }));
+                }
+            };
+
+            match sdk.matrix(&exe, &cfg) {
+                Ok(mut report) => {
+                    for item in &mut report.results {
+                        if item.stdout.len() > MAX_MCP_OUTPUT_BYTES {
+                            item.stdout =
+                                truncate_lossy(item.stdout.as_bytes(), MAX_MCP_OUTPUT_BYTES);
+                        }
+                        if item.stderr.len() > MAX_MCP_OUTPUT_BYTES {
+                            item.stderr =
+                                truncate_lossy(item.stderr.as_bytes(), MAX_MCP_OUTPUT_BYTES);
+                        }
+                    }
+                    let is_err = report.exit_code() != 0;
+                    Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&report).unwrap_or_default()
+                        }],
+                        "isError": is_err
+                    }))
+                }
+                Err(err) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("cowsh_matrix failed: {err}")
+                    }],
+                    "isError": true
+                })),
+            }
+        }
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
 }
@@ -367,10 +505,11 @@ mod tests {
         .unwrap();
         let list_json: Value = serde_json::from_str(&list_reply).unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert_eq!(tools[0]["name"], "cowsh_exec");
         assert_eq!(tools[1]["name"], "cowsh_list_snapshots");
         assert_eq!(tools[2]["name"], "cowsh_pool_status");
+        assert_eq!(tools[3]["name"], "cowsh_matrix");
 
         let unknown = handle_line(
             &sdk,

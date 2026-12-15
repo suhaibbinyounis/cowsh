@@ -26,7 +26,7 @@ done
 
 if [[ ! -x "${BIN}" ]]; then
     echo "Building release binary..."
-    cargo build --release -p cowsh-cli
+    cargo build --release -p cowsh
     "${ROOT_DIR}/scripts/sign.sh" "${BIN}"
 fi
 

@@ -16,11 +16,19 @@ if not m:
 ver = m.group(1)
 errors = []
 
-# 1. Cargo.lock workspace crate versions
+# 1. Internal [workspace.dependencies] versions in Cargo.toml
+for dm in re.finditer(
+    r'(?m)^(cowsh-(?:hv|fdt|vmm|sdk))\s*=\s*\{\s*version\s*=\s*"([^"]+)"',
+    cargo_toml,
+):
+    if dm.group(2) != ver:
+        errors.append(f"Cargo.toml [workspace.dependencies]: {dm.group(1)} is {dm.group(2)}, expected {ver}")
+
+# 2. Cargo.lock workspace crate versions
 lock_path = root / "Cargo.lock"
 if lock_path.exists():
     lock = lock_path.read_text()
-    for crate in ("cowsh-cli", "cowsh-sdk", "cowsh-vmm", "cowsh-hv", "cowsh-fdt"):
+    for crate in ("cowsh", "cowsh-sdk", "cowsh-vmm", "cowsh-hv", "cowsh-fdt"):
         cm = re.search(
             rf'(?ms)^\[\[package\]\]\s*\nname\s*=\s*"{re.escape(crate)}"\s*\nversion\s*=\s*"([^"]+)"',
             lock,

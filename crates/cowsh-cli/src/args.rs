@@ -139,6 +139,34 @@ pub enum Action {
         force: bool,
         refresh: bool,
     },
+    Matrix {
+        targets: Vec<String>,
+        command: String,
+        jobs: usize,
+        fail_fast: bool,
+        auto_create: bool,
+        net: bool,
+        timeout_secs: Option<f64>,
+        copy: Option<cowsh_sdk::MatrixCopySpec>,
+        excludes: Vec<String>,
+        workdir: Option<String>,
+        env: Vec<String>,
+        verbose: bool,
+        json: bool,
+    },
+    Build {
+        file: Option<PathBuf>,
+        context: PathBuf,
+        tag: Option<String>,
+        build_args: Vec<(String, String)>,
+        memory_mb: Option<usize>,
+        cpus: Option<u32>,
+        disk_size_mb: Option<u64>,
+        net: Option<bool>,
+        no_cache: bool,
+        force: bool,
+        timeout_secs: Option<f64>,
+    },
     Uninstall {
         yes: bool,
         keep_data: bool,
@@ -171,6 +199,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("mcp") => no_extra(args, Action::Mcp),
         Some("distro") => parse_distro(args),
+        Some("matrix") => parse_matrix(args),
+        Some("build") => parse_build(args),
         Some("update" | "--update") => parse_update(args),
         Some("uninstall" | "--uninstall") => parse_uninstall(args),
         Some("freeze") => parse_freeze(args),
@@ -1108,11 +1138,238 @@ fn parse_distro(mut args: impl Iterator<Item = String>) -> Result<Action, String
     }
 }
 
+fn parse_matrix(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut targets = Vec::new();
+    let mut command = None;
+    let mut jobs = 0usize;
+    let mut fail_fast = false;
+    let mut auto_create = false;
+    let mut net = false;
+    let mut timeout_secs = None;
+    let mut copy = None;
+    let mut excludes = Vec::new();
+    let mut workdir = None;
+    let mut env = Vec::new();
+    let mut verbose = false;
+    let mut json = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-d" | "--distro" | "-s" | "--snapshot" => {
+                let raw = args
+                    .next()
+                    .ok_or("missing comma-separated targets for --distro/--snapshot")?;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        targets.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "-c" => {
+                if command.is_some() {
+                    return Err("`cowsh matrix` accepts only one command".into());
+                }
+                command = Some(args.next().ok_or("missing command after -c")?);
+            }
+            "-j" | "--jobs" => {
+                let raw = args.next().ok_or("missing value for --jobs")?;
+                jobs = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0 && n <= 64)
+                    .ok_or("--jobs must be an integer between 1 and 64")?;
+            }
+            "--copy" => {
+                let spec = args.next().ok_or("missing HOST:GUEST for --copy")?;
+                if copy.is_some() {
+                    return Err("only one `--copy` source is currently supported".into());
+                }
+                copy = Some(parse_matrix_copy(&spec)?);
+            }
+            "--exclude" => {
+                let pat = args.next().ok_or("missing pattern for --exclude")?;
+                excludes.push(pat);
+            }
+            "-w" | "--workdir" => {
+                let wd = args.next().ok_or("missing path for --workdir")?;
+                if !wd.starts_with('/') || wd.contains('\0') {
+                    return Err(format!("--workdir `{wd}` must be an absolute Linux path"));
+                }
+                workdir = Some(wd);
+            }
+            "-e" | "--env" => {
+                let kv = args.next().ok_or("missing KEY=VALUE for --env")?;
+                if !kv.contains('=') {
+                    return Err(format!("invalid `--env {kv}`; expected KEY=VALUE"));
+                }
+                env.push(kv);
+            }
+            "--net" => net = true,
+            "-T" | "--timeout" => {
+                timeout_secs = Some(parse_timeout_secs(
+                    args.next().ok_or("missing value for --timeout")?,
+                )?);
+            }
+            "--auto-create" => auto_create = true,
+            "--fail-fast" => fail_fast = true,
+            "-v" | "--verbose" => verbose = true,
+            "--json" => json = true,
+            "--" => {
+                let rest: Vec<String> = args.collect();
+                if rest.is_empty() {
+                    return Err("missing command after `--` in `cowsh matrix`".into());
+                }
+                if command.is_some() {
+                    return Err(
+                        "`cowsh matrix` accepts either `-c COMMAND` or `-- COMMAND`, not both"
+                            .into(),
+                    );
+                }
+                let joined = if rest.len() == 1 {
+                    rest[0].clone()
+                } else {
+                    rest.iter()
+                        .map(|a| cowsh_sdk::matrix::shell_single_quote(a))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                command = Some(joined);
+                break;
+            }
+            other => return Err(format!("unknown matrix option `{other}`")),
+        }
+    }
+
+    let command = command.ok_or(
+        "`cowsh matrix` requires `-c COMMAND` or `-- COMMAND` (e.g. `cowsh matrix -d alpine,ubuntu -- ./test.sh`)",
+    )?;
+
+    Ok(Action::Matrix {
+        targets,
+        command,
+        jobs,
+        fail_fast,
+        auto_create,
+        net,
+        timeout_secs,
+        copy,
+        excludes,
+        workdir,
+        env,
+        verbose,
+        json,
+    })
+}
+
+fn parse_build(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut file = None;
+    let mut context = PathBuf::from(".");
+    let mut context_seen = false;
+    let mut tag = None;
+    let mut build_args = Vec::new();
+    let mut memory_mb = None;
+    let mut cpus = None;
+    let mut disk_size_mb = None;
+    let mut net = None;
+    let mut no_cache = false;
+    let mut force = false;
+    let mut timeout_secs = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Action::Help),
+            "-f" | "--file" => {
+                file = Some(PathBuf::from(args.next().ok_or("missing path for --file")?));
+            }
+            "-t" | "--tag" => {
+                tag = Some(args.next().ok_or("missing snapshot name for --tag")?);
+            }
+            "--build-arg" => {
+                let raw = args.next().ok_or("missing KEY=VALUE for --build-arg")?;
+                let Some((k, v)) = raw.split_once('=') else {
+                    return Err(format!("invalid `--build-arg {raw}`; expected KEY=VALUE"));
+                };
+                build_args.push((k.to_owned(), v.to_owned()));
+            }
+            "-m" | "--memory" => {
+                memory_mb = Some(parse_memory_mb(
+                    args.next().ok_or("missing value for --memory")?,
+                )?);
+            }
+            "--cpus" => {
+                cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
+            }
+            "--disk-size" => {
+                disk_size_mb = Some(parse_disk_size_mb(
+                    args.next().ok_or("missing value for --disk-size")?,
+                )?);
+            }
+            "--net" => net = Some(true),
+            "--no-net" => net = Some(false),
+            "--no-cache" => no_cache = true,
+            "--force" => force = true,
+            "-T" | "--timeout" => {
+                timeout_secs = Some(parse_timeout_secs(
+                    args.next().ok_or("missing value for --timeout")?,
+                )?);
+            }
+            val if val.starts_with('-') => {
+                return Err(format!("unknown build option `{val}`"));
+            }
+            val if !context_seen => {
+                context = PathBuf::from(val);
+                context_seen = true;
+            }
+            val => return Err(format!("unexpected argument `{val}`")),
+        }
+    }
+
+    Ok(Action::Build {
+        file,
+        context,
+        tag,
+        build_args,
+        memory_mb,
+        cpus,
+        disk_size_mb,
+        net,
+        no_cache,
+        force,
+        timeout_secs,
+    })
+}
+
+fn parse_matrix_copy(raw: &str) -> Result<cowsh_sdk::MatrixCopySpec, String> {
+    let Some((host, guest)) = raw.split_once(':') else {
+        return Err(format!(
+            "invalid copy spec `{raw}`; expected HOST_PATH:GUEST_PATH"
+        ));
+    };
+    let host = host.trim();
+    let guest = guest.trim();
+    if host.is_empty() {
+        return Err(format!("empty host path in `--copy {raw}`"));
+    }
+    if !guest.starts_with('/') || guest.contains('\0') {
+        return Err(format!(
+            "guest path `{guest}` in `--copy {raw}` must be an absolute Linux path"
+        ));
+    }
+    Ok(cowsh_sdk::MatrixCopySpec {
+        host_path: PathBuf::from(host),
+        guest_path: guest.to_owned(),
+    })
+}
+
 pub fn help() -> &'static str {
     r#"cowsh — Copy-on-Write Linux microVM shell for Apple Silicon
 
 USAGE:
     cowsh [OPTIONS] [-d DISTRO] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
+    cowsh build [-f COWFILE] [-t NAME] [--build-arg K=V] [--no-cache] [--force] [-m MB] [--cpus N] [--disk-size MB] [--net | --no-net] [-T SECS] [PATH]
+    cowsh matrix [-d|--distro LIST] [--copy HOST:GUEST] [-w DIR] [-e KEY=VAL] [-j N] [--auto-create] [--fail-fast] [--net] [-T SECS] [-v] [--json] (-c CMD | -- CMD...)
     cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|use NAME|--reset|default [NAME|--reset]|rm NAME
     cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
     cowsh disk create PATH --size MB
@@ -1635,5 +1892,142 @@ mod tests {
         assert!(parse_vec(&["snapshot", "default", "ubuntu", "--reset"]).is_err());
         assert!(parse_vec(&["--persist", "--keep-disk", "-c", "true"]).is_err());
         assert!(parse_vec(&["--persist", "--cold", "-c", "true"]).is_err());
+    }
+
+    #[test]
+    fn parses_matrix_options_and_commands() {
+        match parse_vec(&[
+            "matrix",
+            "-d",
+            "alpine,ubuntu",
+            "-s",
+            "debian",
+            "-j",
+            "3",
+            "--copy",
+            ".:/work",
+            "--exclude",
+            "target",
+            "-w",
+            "/work",
+            "-e",
+            "CI=1",
+            "--auto-create",
+            "--fail-fast",
+            "--net",
+            "-T",
+            "15",
+            "--json",
+            "--",
+            "./test.sh",
+            "--flag",
+            "hello world",
+        ])
+        .unwrap()
+        {
+            Action::Matrix {
+                targets,
+                command,
+                jobs,
+                fail_fast,
+                auto_create,
+                net,
+                timeout_secs,
+                copy,
+                excludes,
+                workdir,
+                env,
+                verbose,
+                json,
+            } => {
+                assert_eq!(targets, vec!["alpine", "ubuntu", "debian"]);
+                assert_eq!(command, "'./test.sh' '--flag' 'hello world'");
+                assert_eq!(jobs, 3);
+                assert!(fail_fast);
+                assert!(auto_create);
+                assert!(net);
+                assert_eq!(timeout_secs, Some(15.0));
+                assert_eq!(
+                    copy,
+                    Some(cowsh_sdk::MatrixCopySpec {
+                        host_path: PathBuf::from("."),
+                        guest_path: "/work".into(),
+                    })
+                );
+                assert_eq!(excludes, vec!["target"]);
+                assert_eq!(workdir.as_deref(), Some("/work"));
+                assert_eq!(env, vec!["CI=1"]);
+                assert!(!verbose);
+                assert!(json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_vec(&["matrix", "-d", "alpine", "--", "uname -a && id"]).unwrap() {
+            Action::Matrix { command, .. } => assert_eq!(command, "uname -a && id"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["matrix", "-d", "alpine", "-c", "echo hi"]).unwrap() {
+            Action::Matrix { command, .. } => assert_eq!(command, "echo hi"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["matrix", "-d", "alpine"]).is_err());
+        // Empty targets are allowed at parse time so Cowfile MATRIX fallback can supply them.
+        assert!(matches!(
+            parse_vec(&["matrix", "--", "true"]).unwrap(),
+            Action::Matrix { targets, .. } if targets.is_empty()
+        ));
+        assert!(parse_vec(&["matrix", "-d", "alpine", "-c", "a", "--", "b"]).is_err());
+        assert!(parse_vec(&["matrix", "-d", "alpine", "-w", "rel", "--", "true"]).is_err());
+        assert!(parse_vec(&["matrix", "-d", "alpine", "-e", "NOEQUALS", "--", "true"]).is_err());
+
+        match parse_vec(&[
+            "build",
+            "-f",
+            "Dockerfile",
+            "-t",
+            "myapp",
+            "--build-arg",
+            "PY=3.12",
+            "--no-cache",
+            "--force",
+            "-m",
+            "512",
+            "--cpus",
+            "2",
+            "--disk-size",
+            "2048",
+            "--no-net",
+            "./app",
+        ])
+        .unwrap()
+        {
+            Action::Build {
+                file,
+                context,
+                tag,
+                build_args,
+                memory_mb,
+                cpus,
+                disk_size_mb,
+                net,
+                no_cache,
+                force,
+                ..
+            } => {
+                assert_eq!(file, Some(PathBuf::from("Dockerfile")));
+                assert_eq!(context, PathBuf::from("./app"));
+                assert_eq!(tag.as_deref(), Some("myapp"));
+                assert_eq!(build_args, vec![("PY".into(), "3.12".into())]);
+                assert_eq!(memory_mb, Some(512));
+                assert_eq!(cpus, Some(2));
+                assert_eq!(disk_size_mb, Some(2048));
+                assert_eq!(net, Some(false));
+                assert!(no_cache);
+                assert!(force);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["build", "--build-arg", "NOEQUALS"]).is_err());
     }
 }

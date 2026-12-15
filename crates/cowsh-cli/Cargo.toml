@@ -1,16 +1,22 @@
 [package]
-name = "cowsh-cli"
+name = "cowsh"
+description = "Sub-2ms Copy-on-Write ARM64 Linux microVM shell for Apple Silicon"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "cowsh"
 path = "src/main.rs"
 
 [dependencies]
-cowsh-hv = { path = "../cowsh-hv" }
-cowsh-sdk = { path = "../cowsh-sdk" }
-cowsh-vmm = { path = "../cowsh-vmm" }
+cowsh-hv = { workspace = true }
+cowsh-sdk = { workspace = true }
+cowsh-vmm = { workspace = true }
 libc = { workspace = true }
 serde_json = { workspace = true }
