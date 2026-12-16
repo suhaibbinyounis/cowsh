@@ -250,7 +250,7 @@ enum ObjectKind {
 }
 
 struct ShmPool {
-    fd: OwnedFd,
+    fd: Option<OwnedFd>,
     ptr: *mut u8,
     size: usize,
 }
@@ -271,23 +271,30 @@ impl ShmPool {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
-            fd,
+            fd: Some(fd),
             ptr: ptr.cast::<u8>(),
             size,
         })
+    }
+
+    fn close_fd(&mut self) {
+        self.fd = None;
     }
 
     fn resize(&mut self, new_size: usize) -> io::Result<()> {
         if new_size <= self.size {
             return Ok(());
         }
+        let Some(fd) = self.fd.as_ref() else {
+            return Ok(());
+        };
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 new_size,
                 libc::PROT_READ,
                 libc::MAP_SHARED,
-                self.fd.as_raw_fd(),
+                fd.as_raw_fd(),
                 0,
             )
         };
@@ -336,7 +343,7 @@ struct BufferState {
 struct SurfaceState {
     pending_buffer: Option<u32>,
     pending_buffer_set: bool,
-    pending_frame_cb: Option<u32>,
+    pending_frame_cbs: Vec<u32>,
     xdg_surface_id: Option<u32>,
     host_window_id: Option<u32>,
     subsurface_id: Option<u32>,
@@ -352,7 +359,7 @@ impl Default for SurfaceState {
         Self {
             pending_buffer: None,
             pending_buffer_set: false,
-            pending_frame_cb: None,
+            pending_frame_cbs: Vec::new(),
             xdg_surface_id: None,
             host_window_id: None,
             subsurface_id: None,
@@ -937,7 +944,10 @@ impl WaylandServer {
                 return Ok(false);
             };
             let mut new_fds = Vec::new();
-            let n = recv_unix_chunk(client.fd.as_raw_fd(), &mut buf, &mut new_fds)?;
+            let n = match recv_unix_chunk(client.fd.as_raw_fd(), &mut buf, &mut new_fds) {
+                Ok(status) => status,
+                Err(_) => return Ok(false),
+            };
             for fd in new_fds {
                 client.in_fds.push_back(fd);
             }
@@ -1308,9 +1318,11 @@ impl WaylandServer {
                     }
                 }
                 1 => {
-                    // destroy (existing wl_buffers keep the pool alive via Rc)
+                    // destroy (existing wl_buffers keep the mmap alive via Rc; drop FD immediately)
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.pools.remove(&obj_id);
+                        if let Some(pool) = c.pools.remove(&obj_id) {
+                            pool.borrow_mut().close_fd();
+                        }
                         c.delete_client_object(obj_id);
                     }
                 }
@@ -1372,7 +1384,7 @@ impl WaylandServer {
                     if let Some(c) = self.clients.get_mut(&cid)
                         && let Some(surf) = c.surfaces.get_mut(&obj_id)
                     {
-                        surf.pending_frame_cb = Some(cb_id);
+                        surf.pending_frame_cbs.push(cb_id);
                     }
                 }
                 6 => {
@@ -1779,6 +1791,7 @@ impl WaylandServer {
                     if let Some(c) = self.clients.get_mut(&cid)
                         && let Some(fd) = c.in_fds.pop_front()
                     {
+                        let _ = set_nonblock(fd.as_raw_fd());
                         let bytes = self.clipboard_text.as_bytes();
                         let mut off = 0;
                         while off < bytes.len() {
@@ -1853,11 +1866,11 @@ impl WaylandServer {
         }
 
         // 2. Apply pending SHM buffer to this surface's cached pixel buffer.
-        let (pending_cb, released_buf, root_to_present) = {
+        let (pending_cbs, released_buf, root_to_present) = {
             let Some(c) = self.clients.get_mut(&cid) else {
                 return Ok(());
             };
-            let (pending_buf, pending_buf_set, pending_cb) = {
+            let (pending_buf, pending_buf_set, pending_cbs) = {
                 let Some(surf) = c.surfaces.get_mut(&surface_id) else {
                     return Ok(());
                 };
@@ -1866,7 +1879,7 @@ impl WaylandServer {
                 (
                     surf.pending_buffer.take(),
                     buf_set,
-                    surf.pending_frame_cb.take(),
+                    std::mem::take(&mut surf.pending_frame_cbs),
                 )
             };
             let mut released_buf = None;
@@ -1922,7 +1935,7 @@ impl WaylandServer {
             } else {
                 None
             };
-            (pending_cb, released_buf, present)
+            (pending_cbs, released_buf, present)
         };
 
         let _ = vsock_fd;
@@ -1939,8 +1952,8 @@ impl WaylandServer {
             c.push_event(buf_id, 0, &[]); // wl_buffer.release
         }
 
-        // 3. Queue frame callback for 60 Hz pacing so multi-tab clients do not spin-flood vsock.
-        if let Some(cb_id) = pending_cb {
+        // 3. Queue frame callbacks for 60 Hz pacing so multi-tab clients do not spin-flood vsock.
+        for cb_id in pending_cbs {
             self.pending_frame_callbacks.push((cid, cb_id));
         }
 
@@ -2693,7 +2706,7 @@ enum RecvStatus {
 }
 
 #[repr(C, align(8))]
-struct CmsgBuf([u8; 256]);
+struct CmsgBuf([u8; 1024]);
 
 fn recv_unix_chunk(
     fd: RawFd,
@@ -2704,7 +2717,7 @@ fn recv_unix_chunk(
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     }];
-    let mut cmsg_buf = CmsgBuf([0u8; 256]);
+    let mut cmsg_buf = CmsgBuf([0u8; 1024]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = 1;
@@ -2771,7 +2784,7 @@ fn send_unix_chunk(fd: RawFd, bytes: &[u8], fds: &[OwnedFd]) -> io::Result<usize
         iov_base: bytes.as_ptr() as *mut libc::c_void,
         iov_len: bytes.len(),
     }];
-    let mut cmsg_buf = CmsgBuf([0u8; 256]);
+    let mut cmsg_buf = CmsgBuf([0u8; 1024]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = 1;

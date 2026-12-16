@@ -29,14 +29,21 @@ fn main() {
     let mut vsock_conn: Option<OwnedFd> = None;
     if let Err(error) = run(&mut control, &mut vsock_conn) {
         let msg = format!("cowsh-init: {error}\n");
+        let mut reported = false;
         if let Some(ref conn) = vsock_conn {
-            let _ = write_vsock_frame_fd(conn.as_raw_fd(), VS_FRAME_STDERR, msg.as_bytes());
-            let _ = write_vsock_frame_fd(conn.as_raw_fd(), VS_FRAME_EXIT, &1i32.to_le_bytes());
+            let err_ok =
+                write_vsock_frame_fd(conn.as_raw_fd(), VS_FRAME_STDERR, msg.as_bytes()).is_ok();
+            let exit_ok =
+                write_vsock_frame_fd(conn.as_raw_fd(), VS_FRAME_EXIT, &1i32.to_le_bytes()).is_ok();
             unsafe {
                 let _ = libc::shutdown(conn.as_raw_fd(), libc::SHUT_WR);
             }
-            drain_vsock_until_eof(conn.as_raw_fd());
-        } else {
+            if err_ok && exit_ok {
+                drain_vsock_until_eof(conn.as_raw_fd());
+                reported = true;
+            }
+        }
+        if !reported {
             if let Ok(mut con) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
                 let _ = con.write_all(msg.as_bytes());
                 unsafe {
