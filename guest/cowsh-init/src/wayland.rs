@@ -5,6 +5,7 @@
 //! locally inside the guest, and exchanges compact window/frame/input messages
 //! with the macOS host over `virtio-vsock` (`VS_FRAME_GUI_C2H` / `VS_FRAME_GUI_H2C`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
@@ -322,14 +323,46 @@ struct BufferState {
     format: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SurfaceState {
     pending_buffer: Option<u32>,
+    pending_buffer_set: bool,
     pending_frame_cb: Option<u32>,
     xdg_surface_id: Option<u32>,
     host_window_id: Option<u32>,
+    subsurface_id: Option<u32>,
+    children: Vec<u32>,
+    buffer_scale: u32,
     width: u32,
     height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Default for SurfaceState {
+    fn default() -> Self {
+        Self {
+            pending_buffer: None,
+            pending_buffer_set: false,
+            pending_frame_cb: None,
+            xdg_surface_id: None,
+            host_window_id: None,
+            subsurface_id: None,
+            children: Vec::new(),
+            buffer_scale: 1,
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SubsurfaceState {
+    surface_id: u32,
+    parent_id: u32,
+    x: i32,
+    y: i32,
+    sync: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -381,6 +414,7 @@ struct WaylandClient {
     pools: HashMap<u32, ShmPool>,
     buffers: HashMap<u32, BufferState>,
     surfaces: HashMap<u32, SurfaceState>,
+    subsurfaces: HashMap<u32, SubsurfaceState>,
     positioners: HashMap<u32, PositionerState>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, XdgToplevelState>,
@@ -406,6 +440,7 @@ impl WaylandClient {
             pools: HashMap::new(),
             buffers: HashMap::new(),
             surfaces: HashMap::new(),
+            subsurfaces: HashMap::new(),
             positioners: HashMap::new(),
             xdg_surfaces: HashMap::new(),
             toplevels: HashMap::new(),
@@ -1051,20 +1086,126 @@ impl WaylandServer {
                 }
                 1 => {
                     // get_subsurface(id, surface, parent)
-                    let Some(sub_id) = r.u32() else { return Ok(()) };
+                    let (Some(sub_id), Some(surf_id), Some(parent_id)) =
+                        (r.u32(), r.u32(), r.u32())
+                    else {
+                        return Ok(());
+                    };
                     if let Some(c) = self.clients.get_mut(&cid) {
                         c.objects.insert(sub_id, ObjectKind::Subsurface);
+                        c.subsurfaces.insert(
+                            sub_id,
+                            SubsurfaceState {
+                                surface_id: surf_id,
+                                parent_id,
+                                x: 0,
+                                y: 0,
+                                sync: true,
+                            },
+                        );
+                        if let Some(surf) = c.surfaces.get_mut(&surf_id) {
+                            surf.subsurface_id = Some(sub_id);
+                        }
+                        if let Some(parent) = c.surfaces.get_mut(&parent_id)
+                            && !parent.children.contains(&sub_id)
+                        {
+                            parent.children.push(sub_id);
+                        }
                     }
                 }
                 _ => {}
             },
-            ObjectKind::Subsurface => {
-                if opcode == 0
-                    && let Some(c) = self.clients.get_mut(&cid)
-                {
-                    c.delete_client_object(obj_id);
+            ObjectKind::Subsurface => match opcode {
+                0 => {
+                    // destroy
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.delete_client_object(obj_id);
+                        if let Some(sub) = c.subsurfaces.remove(&obj_id) {
+                            if let Some(surf) = c.surfaces.get_mut(&sub.surface_id) {
+                                surf.subsurface_id = None;
+                            }
+                            if let Some(parent) = c.surfaces.get_mut(&sub.parent_id) {
+                                parent.children.retain(|&id| id != obj_id);
+                            }
+                        }
+                    }
                 }
-            }
+                1 => {
+                    // set_position(x, y)
+                    if let (Some(x), Some(y)) = (r.i32(), r.i32())
+                        && let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(sub) = c.subsurfaces.get_mut(&obj_id)
+                    {
+                        sub.x = x;
+                        sub.y = y;
+                    }
+                }
+                2 => {
+                    // place_above(sibling)
+                    if let Some(sibling_surf_id) = r.u32()
+                        && let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(parent_id) = c.subsurfaces.get(&obj_id).map(|s| s.parent_id)
+                    {
+                        let sibling_sub_id = c
+                            .surfaces
+                            .get(&sibling_surf_id)
+                            .and_then(|s| s.subsurface_id);
+                        if let Some(parent) = c.surfaces.get_mut(&parent_id) {
+                            parent.children.retain(|&id| id != obj_id);
+                            if sibling_surf_id == parent_id {
+                                parent.children.insert(0, obj_id);
+                            } else if let Some(sib_sub) = sibling_sub_id
+                                && let Some(pos) =
+                                    parent.children.iter().position(|&id| id == sib_sub)
+                            {
+                                parent.children.insert(pos + 1, obj_id);
+                            } else {
+                                parent.children.push(obj_id);
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    // place_below(sibling)
+                    if let Some(sibling_surf_id) = r.u32()
+                        && let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(parent_id) = c.subsurfaces.get(&obj_id).map(|s| s.parent_id)
+                    {
+                        let sibling_sub_id = c
+                            .surfaces
+                            .get(&sibling_surf_id)
+                            .and_then(|s| s.subsurface_id);
+                        if let Some(parent) = c.surfaces.get_mut(&parent_id) {
+                            parent.children.retain(|&id| id != obj_id);
+                            if let Some(sib_sub) = sibling_sub_id
+                                && let Some(pos) =
+                                    parent.children.iter().position(|&id| id == sib_sub)
+                            {
+                                parent.children.insert(pos, obj_id);
+                            } else {
+                                parent.children.insert(0, obj_id);
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    // set_sync()
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(sub) = c.subsurfaces.get_mut(&obj_id)
+                    {
+                        sub.sync = true;
+                    }
+                }
+                5 => {
+                    // set_desync()
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(sub) = c.subsurfaces.get_mut(&obj_id)
+                    {
+                        sub.sync = false;
+                    }
+                }
+                _ => {}
+            },
             ObjectKind::Region => {
                 if opcode == 0
                     && let Some(c) = self.clients.get_mut(&cid)
@@ -1154,14 +1295,17 @@ impl WaylandServer {
             ObjectKind::Surface => match opcode {
                 0 => {
                     // destroy
-                    let host_wid = self
-                        .clients
-                        .get_mut(&cid)
-                        .and_then(|c| {
-                            c.objects.remove(&obj_id);
-                            c.surfaces.remove(&obj_id)
-                        })
-                        .and_then(|s| s.host_window_id);
+                    let host_wid = self.clients.get_mut(&cid).and_then(|c| {
+                        c.delete_client_object(obj_id);
+                        let removed = c.surfaces.remove(&obj_id)?;
+                        if let Some(sub_id) = removed.subsurface_id
+                            && let Some(sub) = c.subsurfaces.remove(&sub_id)
+                            && let Some(parent) = c.surfaces.get_mut(&sub.parent_id)
+                        {
+                            parent.children.retain(|&id| id != sub_id);
+                        }
+                        removed.host_window_id
+                    });
                     if let Some(wid) = host_wid {
                         self.windows.remove(&wid);
                         let payload = encode_c2h_destroy_window(wid);
@@ -1175,6 +1319,7 @@ impl WaylandServer {
                         && let Some(surf) = c.surfaces.get_mut(&obj_id)
                     {
                         surf.pending_buffer = if buf_id == 0 { None } else { Some(buf_id) };
+                        surf.pending_buffer_set = true;
                     }
                 }
                 3 => {
@@ -1189,6 +1334,16 @@ impl WaylandServer {
                 6 => {
                     // commit()
                     self.handle_surface_commit(cid, obj_id, vsock_fd)?;
+                }
+                8 => {
+                    // set_buffer_scale(scale: i32)
+                    if let Some(scale) = r.i32()
+                        && scale > 0
+                        && let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(surf) = c.surfaces.get_mut(&obj_id)
+                    {
+                        surf.buffer_scale = scale as u32;
+                    }
                 }
                 _ => {}
             },
@@ -1653,30 +1808,87 @@ impl WaylandServer {
             }
         }
 
-        // 2. Extract attached SHM buffer pixels if any.
-        let frame_data = {
+        // 2. Apply pending SHM buffer to this surface's cached pixel buffer.
+        let (pending_cb, released_buf, root_to_present) = {
             let Some(c) = self.clients.get_mut(&cid) else {
                 return Ok(());
             };
-            let Some(surf) = c.surfaces.get_mut(&surface_id) else {
-                return Ok(());
+            let (pending_buf, pending_buf_set, pending_cb) = {
+                let Some(surf) = c.surfaces.get_mut(&surface_id) else {
+                    return Ok(());
+                };
+                let buf_set = surf.pending_buffer_set;
+                surf.pending_buffer_set = false;
+                (
+                    surf.pending_buffer.take(),
+                    buf_set,
+                    surf.pending_frame_cb.take(),
+                )
             };
-            let pending_buf = surf.pending_buffer.take();
-            let pending_cb = surf.pending_frame_cb.take();
-            let pixels = pending_buf.and_then(|buf_id| {
-                let buf = c.buffers.get(&buf_id)?.clone();
-                let pool = c.pools.get(&buf.pool_id)?;
-                let bgra = copy_shm_to_bgra(pool.slice(), &buf)?;
-                Some((buf_id, buf.width, buf.height, bgra))
-            });
-            (pixels, pending_cb)
+            let mut released_buf = None;
+            if pending_buf_set {
+                if let Some(buf_id) = pending_buf {
+                    if let Some((w, h, bgra)) = c.buffers.get(&buf_id).cloned().and_then(|buf| {
+                        let pool = c.pools.get(&buf.pool_id)?;
+                        let bgra = copy_shm_to_bgra(pool.slice(), &buf)?;
+                        Some((buf.width, buf.height, bgra))
+                    }) && let Some(surf) = c.surfaces.get_mut(&surface_id)
+                    {
+                        surf.width = w;
+                        surf.height = h;
+                        surf.pixels = bgra;
+                    }
+                    released_buf = Some(buf_id);
+                } else if let Some(surf) = c.surfaces.get_mut(&surface_id) {
+                    surf.width = 0;
+                    surf.height = 0;
+                    surf.pixels.clear();
+                }
+            }
+
+            // Walk subsurface parents to find the root window surface.
+            let mut root_id = surface_id;
+            let mut is_subsurface = false;
+            let mut effectively_sync = false;
+            for _ in 0..16 {
+                let Some(sub_id) = c.surfaces.get(&root_id).and_then(|s| s.subsurface_id) else {
+                    break;
+                };
+                let Some(sub) = c.subsurfaces.get(&sub_id) else {
+                    break;
+                };
+                is_subsurface = true;
+                if sub.sync {
+                    effectively_sync = true;
+                }
+                root_id = sub.parent_id;
+            }
+
+            let present = if !is_subsurface || !effectively_sync {
+                c.surfaces.get(&root_id).and_then(|root| {
+                    let expected = (root.width as usize)
+                        .checked_mul(root.height as usize)?
+                        .checked_mul(4)?;
+                    if root.width > 0 && root.height > 0 && root.pixels.len() == expected {
+                        Some((root_id, root.width, root.height))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            (pending_cb, released_buf, present)
         };
 
-        if let (Some((buf_id, w, h, bgra)), _) = &frame_data {
-            let w = *w;
-            let h = *h;
-            let host_wid = self.ensure_host_window(cid, surface_id, w, h, vsock_fd)?;
-            if let Some(wid) = host_wid {
+        if let Some((root_id, w, h)) = root_to_present {
+            let host_wid = self.ensure_host_window(cid, root_id, w, h, vsock_fd)?;
+            if let Some(wid) = host_wid
+                && let Some(bgra) = self
+                    .clients
+                    .get(&cid)
+                    .and_then(|c| composite_surface_tree(c, root_id))
+            {
                 // Stream frame in strips <= GUI_MAX_STRIP_BYTES.
                 let row_bytes = (w as usize) * 4;
                 if let Some(rows_per_strip) = GUI_MAX_STRIP_BYTES.checked_div(row_bytes) {
@@ -1695,14 +1907,17 @@ impl WaylandServer {
                     write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &commit_payload)?;
                 }
             }
-            // Release buffer back to client immediately (we copied pixels out).
-            if let Some(c) = self.clients.get_mut(&cid) {
-                c.push_event(*buf_id, 0, &[]); // wl_buffer.release
-            }
+        }
+
+        // Release buffer back to client immediately (we copied pixels out).
+        if let Some(buf_id) = released_buf
+            && let Some(c) = self.clients.get_mut(&cid)
+        {
+            c.push_event(buf_id, 0, &[]); // wl_buffer.release
         }
 
         // 3. Fire frame callback so client animations/rendering continue smoothly.
-        if let Some(cb_id) = frame_data.1 {
+        if let Some(cb_id) = pending_cb {
             let now = self.now_ms();
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.push_event(cb_id, 0, &now.to_ne_bytes()); // wl_callback.done
@@ -2136,6 +2351,150 @@ fn copy_shm_to_bgra(pool: &[u8], buf: &BufferState) -> Option<Vec<u8>> {
     Some(out)
 }
 
+struct CompositeTarget<'a> {
+    pixels: &'a mut [u8],
+    width: u32,
+    height: u32,
+    scale: u32,
+}
+
+fn composite_surface_tree(client: &WaylandClient, root_surface_id: u32) -> Option<Cow<'_, [u8]>> {
+    let root = client.surfaces.get(&root_surface_id)?;
+    let expected = (root.width as usize)
+        .checked_mul(root.height as usize)?
+        .checked_mul(4)?;
+    if root.width == 0 || root.height == 0 || root.pixels.len() != expected {
+        return None;
+    }
+    if root.children.is_empty() {
+        return Some(Cow::Borrowed(&root.pixels));
+    }
+    let mut out = root.pixels.clone();
+    let mut target = CompositeTarget {
+        pixels: &mut out,
+        width: root.width,
+        height: root.height,
+        scale: root.buffer_scale.max(1),
+    };
+    blit_subsurfaces(client, root_surface_id, 0, 0, &mut target, 0);
+    Some(Cow::Owned(out))
+}
+
+fn blit_subsurfaces(
+    client: &WaylandClient,
+    parent_id: u32,
+    origin_x: i32,
+    origin_y: i32,
+    target: &mut CompositeTarget<'_>,
+    depth: usize,
+) {
+    if depth >= 16 {
+        return;
+    }
+    let Some(parent) = client.surfaces.get(&parent_id) else {
+        return;
+    };
+    for &sub_id in &parent.children {
+        let Some(sub) = client.subsurfaces.get(&sub_id) else {
+            continue;
+        };
+        let Some(child) = client.surfaces.get(&sub.surface_id) else {
+            continue;
+        };
+        let cx = origin_x.saturating_add(sub.x.saturating_mul(target.scale as i32));
+        let cy = origin_y.saturating_add(sub.y.saturating_mul(target.scale as i32));
+        let expected = (child.width as usize)
+            .saturating_mul(child.height as usize)
+            .saturating_mul(4);
+        if child.width > 0 && child.height > 0 && child.pixels.len() == expected {
+            blit_bgra_over(
+                target,
+                &child.pixels,
+                child.width,
+                child.height,
+                child.buffer_scale.max(1),
+                cx,
+                cy,
+            );
+        }
+        blit_subsurfaces(client, sub.surface_id, cx, cy, target, depth + 1);
+    }
+}
+
+#[inline]
+fn blend_premultiplied_bgra(src: &[u8], dst: &mut [u8]) {
+    let sa = src[3];
+    if sa == 0xff {
+        dst.copy_from_slice(src);
+    } else if sa != 0 {
+        let inv = 255u16 - u16::from(sa);
+        for i in 0..4 {
+            let blended = ((u16::from(dst[i]) * inv + 127) / 255) as u8;
+            dst[i] = src[i].saturating_add(blended);
+        }
+    }
+}
+
+fn blit_bgra_over(
+    target: &mut CompositeTarget<'_>,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_scale: u32,
+    dst_x: i32,
+    dst_y: i32,
+) {
+    let dst_w = target.width as i32;
+    let dst_h = target.height as i32;
+    let dst_stride = (target.width as usize) * 4;
+    let src_stride = (src_w as usize) * 4;
+
+    if src_scale == target.scale {
+        let x0 = dst_x.max(0);
+        let y0 = dst_y.max(0);
+        let x1 = dst_x.saturating_add(src_w as i32).min(dst_w);
+        let y1 = dst_y.saturating_add(src_h as i32).min(dst_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let sx0 = (x0 - dst_x) as usize;
+        let sy0 = (y0 - dst_y) as usize;
+        let copy_w = (x1 - x0) as usize;
+        for dy in y0..y1 {
+            let sy = sy0 + (dy - y0) as usize;
+            let s_start = sy * src_stride + sx0 * 4;
+            let d_start = (dy as usize) * dst_stride + (x0 as usize) * 4;
+            let s_row = &src[s_start..s_start + copy_w * 4];
+            let d_row = &mut target.pixels[d_start..d_start + copy_w * 4];
+            for (sp, dp) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                blend_premultiplied_bgra(sp, dp);
+            }
+        }
+        return;
+    }
+
+    let scaled_w = ((u64::from(src_w) * u64::from(target.scale)) / u64::from(src_scale)) as i32;
+    let scaled_h = ((u64::from(src_h) * u64::from(target.scale)) / u64::from(src_scale)) as i32;
+    let x0 = dst_x.max(0);
+    let y0 = dst_y.max(0);
+    let x1 = dst_x.saturating_add(scaled_w).min(dst_w);
+    let y1 = dst_y.saturating_add(scaled_h).min(dst_h);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for dy in y0..y1 {
+        let sy = (((dy - dst_y) as u64 * u64::from(src_scale)) / u64::from(target.scale))
+            .min(u64::from(src_h - 1)) as usize;
+        for dx in x0..x1 {
+            let sx = (((dx - dst_x) as u64 * u64::from(src_scale)) / u64::from(target.scale))
+                .min(u64::from(src_w - 1)) as usize;
+            let s_off = sy * src_stride + sx * 4;
+            let d_off = (dy as usize) * dst_stride + (dx as usize) * 4;
+            blend_premultiplied_bgra(&src[s_off..s_off + 4], &mut target.pixels[d_off..d_off + 4]);
+        }
+    }
+}
+
 fn create_keymap_fd() -> io::Result<OwnedFd> {
     let path = "/tmp/.cowsh-xkb-keymap";
     let mut data = Vec::with_capacity(MINIMAL_US_XKB_KEYMAP.len() + 1);
@@ -2546,5 +2905,24 @@ mod tests {
         };
         let bgra = copy_shm_to_bgra(&pool, &buf).unwrap();
         assert_eq!(bgra, vec![0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff]);
+    }
+
+    #[test]
+    fn blit_bgra_over_composites_opaque_and_transparent_pixels_with_clipping() {
+        let mut dst = vec![
+            10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+        ];
+        let mut target = CompositeTarget {
+            pixels: &mut dst,
+            width: 2,
+            height: 2,
+            scale: 1,
+        };
+        // 2x1 subsurface: first pixel transparent, second pixel opaque red (BGRA)
+        let src = [0, 0, 0, 0, 0, 0, 255, 255];
+        blit_bgra_over(&mut target, &src, 2, 1, 1, 0, 1);
+        assert_eq!(&dst[0..8], &[10, 20, 30, 255, 10, 20, 30, 255]);
+        assert_eq!(&dst[8..12], &[10, 20, 30, 255]);
+        assert_eq!(&dst[12..16], &[0, 0, 255, 255]);
     }
 }
