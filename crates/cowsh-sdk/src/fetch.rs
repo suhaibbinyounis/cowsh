@@ -11,9 +11,11 @@ use cowsh_vmm::snapshot::atomic_publish_dir;
 use crate::store::Store;
 
 pub const DEFAULT_BASE_URL: &str =
-    "https://github.com/suhaibbinyounis/cowsh/releases/download/base-0.3.0/cowsh-base-arm64.tar.gz";
+    "https://github.com/suhaibbinyounis/cowsh/releases/download/base-0.5.0/cowsh-base-arm64.tar.gz";
 pub const DEFAULT_BASE_SHA256: &str =
-    "5d0372736328720aa8ecc02ea3f0bca80a9619ddc407fb8c6dde1e3e90a32cb6";
+    "18f09b398efb274f6509e75ae98efd4f2d35344837da797512d9db403eb2656a";
+
+const BUNDLE_SHA256_MARKER: &str = "BUNDLE_SHA256";
 
 struct FetchLock {
     file: File,
@@ -51,12 +53,21 @@ impl Drop for StagingCleanup {
     }
 }
 
+fn cached_bundle_matches(dest_dir: &Path, expected_sha: &str) -> bool {
+    fs::read_to_string(dest_dir.join(BUNDLE_SHA256_MARKER))
+        .map(|s| s.trim().eq_ignore_ascii_case(expected_sha.trim()))
+        .unwrap_or(false)
+}
+
 /// Downloads and verifies the pinned ARM64 Linux kernel + BusyBox initramfs bundle
-/// into `$COWSH_HOME/kernels/linux-arm64/` atomically if not already cached.
+/// into `$COWSH_HOME/kernels/linux-arm64/` atomically if not already cached or outdated.
 pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     let kernel = store.kernel_default();
     let initrd = store.initrd_default();
-    if kernel.is_file() && initrd.is_file() {
+    let dest_dir = store.kernel_dir();
+    let expected_sha =
+        std::env::var("COWSH_BASE_SHA256").unwrap_or_else(|_| DEFAULT_BASE_SHA256.to_owned());
+    if kernel.is_file() && initrd.is_file() && cached_bundle_matches(&dest_dir, &expected_sha) {
         return Ok((kernel, initrd));
     }
 
@@ -65,13 +76,12 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(&kernels_dir)?;
     let _lock = FetchLock::acquire(&kernels_dir.join(".fetch-linux-arm64.lock"))?;
 
-    if kernel.is_file() && initrd.is_file() {
+    if kernel.is_file() && initrd.is_file() && cached_bundle_matches(&dest_dir, &expected_sha) {
         return Ok((kernel, initrd));
     }
 
+    let had_existing = kernel.is_file() && initrd.is_file();
     let url = std::env::var("COWSH_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
-    let expected_sha =
-        std::env::var("COWSH_BASE_SHA256").unwrap_or_else(|_| DEFAULT_BASE_SHA256.to_owned());
 
     let work_dir = kernels_dir.join(format!(".staging-linux-arm64-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work_dir);
@@ -79,13 +89,23 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     let _cleanup = StagingCleanup(work_dir.clone());
 
     let archive = work_dir.join("cowsh-base-arm64.tar.gz");
-    eprintln!("Downloading base ARM64 Linux kernel and initramfs from {url}...");
+    if had_existing {
+        eprintln!("Updating base ARM64 Linux kernel and initramfs from {url}...");
+    } else {
+        eprintln!("Downloading base ARM64 Linux kernel and initramfs from {url}...");
+    }
     let status = Command::new("/usr/bin/curl")
         .args(["-fL", "--retry", "2", "--connect-timeout", "15", "-o"])
         .arg(&archive)
         .arg(&url)
         .status()?;
     if !status.success() {
+        if had_existing {
+            eprintln!(
+                "cowsh: warning: failed updating base image ({status}); using existing cached bundle"
+            );
+            return Ok((kernel, initrd));
+        }
         return Err(io::Error::other(format!(
             "curl failed downloading {url} ({status})"
         )));
@@ -115,8 +135,11 @@ pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     }
 
     verify_extracted_bundle(&extract_dir)?;
+    fs::write(
+        extract_dir.join(BUNDLE_SHA256_MARKER),
+        format!("{}\n", expected_sha.trim()),
+    )?;
 
-    let dest_dir = store.kernel_dir();
     publish_bundle_dir(&extract_dir, &dest_dir, &kernels_dir)?;
     eprintln!("Base image cached at {}", dest_dir.display());
 

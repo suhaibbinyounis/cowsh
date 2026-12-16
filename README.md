@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://cowsh.suhaib.in">Documentation</a> ·
   <a href="wiki/content/sdk.md">Rust SDK</a> ·
-  <a href="docs/release-0.9.0.md">Release v0.9.0</a> ·
+  <a href="docs/release-0.9.1.md">Release v0.9.1</a> ·
   <a href="LICENSE">License</a>
 </p>
 
@@ -143,7 +143,7 @@ See the [Rust SDK guide](wiki/content/sdk.md) and full docs at [cowsh.suhaib.in]
 
 ## Workspace & Crates
 
-All five crates are published on crates.io (`0.9.0`):
+All five crates are published on crates.io (`0.9.1`):
 
 - `cowsh`: CLI binary, `Cowfile` builder, `matrix` runner, and `mcp` server
 - `cowsh-sdk`: Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `oci`, `ext4` helpers)
