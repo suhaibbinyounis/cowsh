@@ -11,9 +11,9 @@ use cowsh_vmm::snapshot::atomic_publish_dir;
 use crate::store::Store;
 
 pub const DEFAULT_BASE_URL: &str =
-    "https://github.com/suhaibbinyounis/cowsh/releases/download/base-0.6.0/cowsh-base-arm64.tar.gz";
+    "https://github.com/suhaibbinyounis/cowsh/releases/download/base-0.7.0/cowsh-base-arm64.tar.gz";
 pub const DEFAULT_BASE_SHA256: &str =
-    "43731a831cbce07d8f68a70f09c361505b2ac3c4450ac1eb3d7c976f07579e7b";
+    "da6e488d32da10b4569ab45989ba51d9c7d50ed669c75ac2dc73a11b4633485b";
 
 const BUNDLE_SHA256_MARKER: &str = "BUNDLE_SHA256";
 
