@@ -801,6 +801,18 @@ mod macos {
                                         sel(c"toggleFullScreen:"),
                                         std::ptr::null_mut(),
                                     );
+                                } else {
+                                    // Already in the requested macOS fullscreen state (for example,
+                                    // the user fullscreened the macOS window first and then clicked
+                                    // YouTube's fullscreen button). Send an explicit configure reply
+                                    // so the Wayland client completes its xdg_toplevel transition.
+                                    host.send_h2c(&GuiH2c::Configure {
+                                        id,
+                                        width: win.width,
+                                        height: win.height,
+                                        focused: win.focused,
+                                        fullscreen: is_fs,
+                                    });
                                 }
                             }
                         }
