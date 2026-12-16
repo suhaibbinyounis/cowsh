@@ -6,6 +6,7 @@
 //! with the macOS host over `virtio-vsock` (`VS_FRAME_GUI_C2H` / `VS_FRAME_GUI_H2C`).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
@@ -14,7 +15,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::protocol::{VS_FRAME_GUI_C2H, write_vsock_frame_fd};
 
@@ -25,6 +27,8 @@ pub const WAYLAND_SOCKET_PATH: &str = "/run/cowsh/wayland-0";
 const GUI_MAX_STRIP_BYTES: usize = 256 * 1024;
 const GUI_MAX_DIMENSION: u32 = 16_384;
 const GUI_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const FRAME_CALLBACK_INTERVAL: Duration = Duration::from_millis(16);
+const DIRTY_STRIP_ROWS: u32 = 32;
 
 // Guest -> Host opcodes (must match crates/cowsh-vmm/src/gui_proto.rs)
 const C2H_CREATE_WINDOW: u8 = 1;
@@ -313,14 +317,19 @@ impl Drop for ShmPool {
     }
 }
 
-#[derive(Debug, Clone)]
-struct BufferState {
-    pool_id: u32,
+#[derive(Debug, Clone, Copy)]
+struct BufferLayout {
     offset: usize,
     width: u32,
     height: u32,
     stride: usize,
     format: u32,
+}
+
+#[derive(Clone)]
+struct BufferState {
+    pool: Rc<RefCell<ShmPool>>,
+    layout: BufferLayout,
 }
 
 #[derive(Debug)]
@@ -411,7 +420,7 @@ struct WaylandClient {
     in_fds: VecDeque<OwnedFd>,
     out_queue: VecDeque<OutboundChunk>,
     objects: HashMap<u32, ObjectKind>,
-    pools: HashMap<u32, ShmPool>,
+    pools: HashMap<u32, Rc<RefCell<ShmPool>>>,
     buffers: HashMap<u32, BufferState>,
     surfaces: HashMap<u32, SurfaceState>,
     subsurfaces: HashMap<u32, SubsurfaceState>,
@@ -514,6 +523,9 @@ struct WindowOwner {
     xdg_surface_id: u32,
     toplevel_id: Option<u32>,
     popup_id: Option<u32>,
+    last_w: u32,
+    last_h: u32,
+    last_pixels: Vec<u8>,
 }
 
 struct ClipboardRead {
@@ -528,6 +540,9 @@ pub struct WaylandServer {
     next_window_id: u32,
     next_serial: u32,
     windows: HashMap<u32, WindowOwner>,
+    pending_presents: Vec<(u32, u32)>,
+    pending_frame_callbacks: Vec<(u32, u32)>,
+    last_frame_cb_at: Instant,
     display_width: u32,
     display_height: u32,
     display_scale: u32,
@@ -575,6 +590,7 @@ impl WaylandServer {
 
         let (xwayland, x11_display) = try_start_xwayland(chroot_rootfs);
 
+        let now = Instant::now();
         Ok(Self {
             listener,
             clients: HashMap::new(),
@@ -582,6 +598,9 @@ impl WaylandServer {
             next_window_id: 1,
             next_serial: 1,
             windows: HashMap::new(),
+            pending_presents: Vec::new(),
+            pending_frame_callbacks: Vec::new(),
+            last_frame_cb_at: now.checked_sub(FRAME_CALLBACK_INTERVAL).unwrap_or(now),
             display_width: 1440,
             display_height: 900,
             display_scale: 1,
@@ -589,12 +608,28 @@ impl WaylandServer {
             clipboard_reads: Vec::new(),
             xwayland,
             x11_display,
-            started_at: Instant::now(),
+            started_at: now,
         })
     }
 
     pub fn x11_display(&self) -> Option<&str> {
         self.x11_display.as_deref()
+    }
+
+    pub fn next_poll_timeout_ms(&self) -> Option<i32> {
+        if !self.pending_presents.is_empty() {
+            return Some(0);
+        }
+        if self.pending_frame_callbacks.is_empty() {
+            return None;
+        }
+        let elapsed = self.last_frame_cb_at.elapsed();
+        if elapsed >= FRAME_CALLBACK_INTERVAL {
+            Some(0)
+        } else {
+            let rem = FRAME_CALLBACK_INTERVAL - elapsed;
+            Some(rem.as_millis().clamp(1, 16) as i32)
+        }
     }
 
     /// Appends the Wayland listener, connected client sockets, and active clipboard pipes
@@ -676,6 +711,10 @@ impl WaylandServer {
         for cid in dead_clients {
             self.remove_client(cid, vsock_fd);
         }
+
+        // Present coalesced dirty frames (delta strips) and pace 60 Hz frame callbacks.
+        self.flush_pending_presents(vsock_fd)?;
+        self.flush_due_frame_callbacks();
 
         // Flush any newly queued outbound Wayland events.
         let mut flush_dead = Vec::new();
@@ -876,6 +915,8 @@ impl WaylandServer {
 
     fn remove_client(&mut self, cid: u32, vsock_fd: RawFd) {
         self.clients.remove(&cid);
+        self.pending_presents.retain(|&(c, _)| c != cid);
+        self.pending_frame_callbacks.retain(|&(c, _)| c != cid);
         let owned_wins: Vec<u32> = self
             .windows
             .iter()
@@ -1225,7 +1266,7 @@ impl WaylandServer {
                         && let Ok(pool) = ShmPool::new(fd, size as usize)
                     {
                         c.objects.insert(pool_id, ObjectKind::ShmPool);
-                        c.pools.insert(pool_id, pool);
+                        c.pools.insert(pool_id, Rc::new(RefCell::new(pool)));
                     }
                 }
             }
@@ -1248,26 +1289,29 @@ impl WaylandServer {
                         && height > 0
                         && stride >= width * 4
                         && let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(pool) = c.pools.get(&obj_id).cloned()
                     {
                         c.objects.insert(buf_id, ObjectKind::Buffer);
                         c.buffers.insert(
                             buf_id,
                             BufferState {
-                                pool_id: obj_id,
-                                offset: offset as usize,
-                                width: width as u32,
-                                height: height as u32,
-                                stride: stride as usize,
-                                format,
+                                pool,
+                                layout: BufferLayout {
+                                    offset: offset as usize,
+                                    width: width as u32,
+                                    height: height as u32,
+                                    stride: stride as usize,
+                                    format,
+                                },
                             },
                         );
                     }
                 }
                 1 => {
-                    // destroy
+                    // destroy (existing wl_buffers keep the pool alive via Rc)
                     if let Some(c) = self.clients.get_mut(&cid) {
                         c.pools.remove(&obj_id);
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 2 => {
@@ -1277,9 +1321,9 @@ impl WaylandServer {
                     };
                     if new_size > 0
                         && let Some(c) = self.clients.get_mut(&cid)
-                        && let Some(pool) = c.pools.get_mut(&obj_id)
+                        && let Some(pool) = c.pools.get(&obj_id)
                     {
-                        let _ = pool.resize(new_size as usize);
+                        let _ = pool.borrow_mut().resize(new_size as usize);
                     }
                 }
                 _ => {}
@@ -1289,7 +1333,7 @@ impl WaylandServer {
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
                     c.buffers.remove(&obj_id);
-                    c.objects.remove(&obj_id);
+                    c.delete_client_object(obj_id);
                 }
             }
             ObjectKind::Surface => match opcode {
@@ -1350,7 +1394,7 @@ impl WaylandServer {
             ObjectKind::XdgWmBase => match opcode {
                 0 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 1 => {
@@ -1388,7 +1432,7 @@ impl WaylandServer {
                 0 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
                         c.positioners.remove(&obj_id);
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 1 => {
@@ -1433,7 +1477,7 @@ impl WaylandServer {
                 0 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
                         c.xdg_surfaces.remove(&obj_id);
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 1 => {
@@ -1487,7 +1531,7 @@ impl WaylandServer {
                 0 => {
                     // destroy
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                         let tl = c.toplevels.remove(&obj_id)?;
                         c.surfaces
                             .get_mut(&tl.surface_id)
@@ -1628,7 +1672,7 @@ impl WaylandServer {
                 }
                 3 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 _ => {}
@@ -1638,7 +1682,7 @@ impl WaylandServer {
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
                     c.pointers.retain(|&id| id != obj_id);
-                    c.objects.remove(&obj_id);
+                    c.delete_client_object(obj_id);
                 }
             }
             ObjectKind::Keyboard => {
@@ -1646,14 +1690,14 @@ impl WaylandServer {
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
                     c.keyboards.retain(|&id| id != obj_id);
-                    c.objects.remove(&obj_id);
+                    c.delete_client_object(obj_id);
                 }
             }
             ObjectKind::Touch | ObjectKind::Output => {
                 if opcode == 0
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
-                    c.objects.remove(&obj_id);
+                    c.delete_client_object(obj_id);
                 }
             }
             ObjectKind::DataDeviceManager => match opcode {
@@ -1693,7 +1737,7 @@ impl WaylandServer {
                 1 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
                         c.data_sources.remove(&obj_id);
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 _ => {}
@@ -1755,7 +1799,7 @@ impl WaylandServer {
                 }
                 2 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                     }
                 }
                 _ => {}
@@ -1829,9 +1873,9 @@ impl WaylandServer {
             if pending_buf_set {
                 if let Some(buf_id) = pending_buf {
                     if let Some((w, h, bgra)) = c.buffers.get(&buf_id).cloned().and_then(|buf| {
-                        let pool = c.pools.get(&buf.pool_id)?;
-                        let bgra = copy_shm_to_bgra(pool.slice(), &buf)?;
-                        Some((buf.width, buf.height, bgra))
+                        let pool = buf.pool.borrow();
+                        let bgra = copy_shm_to_bgra(pool.slice(), &buf.layout)?;
+                        Some((buf.layout.width, buf.layout.height, bgra))
                     }) && let Some(surf) = c.surfaces.get_mut(&surface_id)
                     {
                         surf.width = w;
@@ -1870,7 +1914,7 @@ impl WaylandServer {
                         .checked_mul(root.height as usize)?
                         .checked_mul(4)?;
                     if root.width > 0 && root.height > 0 && root.pixels.len() == expected {
-                        Some((root_id, root.width, root.height))
+                        Some(root_id)
                     } else {
                         None
                     }
@@ -1881,32 +1925,11 @@ impl WaylandServer {
             (pending_cb, released_buf, present)
         };
 
-        if let Some((root_id, w, h)) = root_to_present {
-            let host_wid = self.ensure_host_window(cid, root_id, w, h, vsock_fd)?;
-            if let Some(wid) = host_wid
-                && let Some(bgra) = self
-                    .clients
-                    .get(&cid)
-                    .and_then(|c| composite_surface_tree(c, root_id))
-            {
-                // Stream frame in strips <= GUI_MAX_STRIP_BYTES.
-                let row_bytes = (w as usize) * 4;
-                if let Some(rows_per_strip) = GUI_MAX_STRIP_BYTES.checked_div(row_bytes) {
-                    let max_rows = rows_per_strip.max(1) as u32;
-                    let mut y = 0u32;
-                    while y < h {
-                        let strip_h = (h - y).min(max_rows);
-                        let start = (y as usize) * row_bytes;
-                        let end = start + (strip_h as usize) * row_bytes;
-                        let strip_payload =
-                            encode_c2h_frame_strip(wid, w, h, y, strip_h, &bgra[start..end]);
-                        write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &strip_payload)?;
-                        y += strip_h;
-                    }
-                    let commit_payload = encode_c2h_frame_commit(wid, w, h);
-                    write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &commit_payload)?;
-                }
-            }
+        let _ = vsock_fd;
+        if let Some(root_id) = root_to_present
+            && !self.pending_presents.contains(&(cid, root_id))
+        {
+            self.pending_presents.push((cid, root_id));
         }
 
         // Release buffer back to client immediately (we copied pixels out).
@@ -1916,16 +1939,92 @@ impl WaylandServer {
             c.push_event(buf_id, 0, &[]); // wl_buffer.release
         }
 
-        // 3. Fire frame callback so client animations/rendering continue smoothly.
+        // 3. Queue frame callback for 60 Hz pacing so multi-tab clients do not spin-flood vsock.
         if let Some(cb_id) = pending_cb {
-            let now = self.now_ms();
+            self.pending_frame_callbacks.push((cid, cb_id));
+        }
+
+        Ok(())
+    }
+
+    fn flush_pending_presents(&mut self, vsock_fd: RawFd) -> io::Result<()> {
+        if self.pending_presents.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.pending_presents);
+        for (cid, root_id) in batch {
+            let dims = self.clients.get(&cid).and_then(|c| {
+                let root = c.surfaces.get(&root_id)?;
+                let expected = (root.width as usize)
+                    .checked_mul(root.height as usize)?
+                    .checked_mul(4)?;
+                if root.width > 0 && root.height > 0 && root.pixels.len() == expected {
+                    Some((root.width, root.height))
+                } else {
+                    None
+                }
+            });
+            let Some((w, h)) = dims else {
+                continue;
+            };
+            let Some(wid) = self.ensure_host_window(cid, root_id, w, h, vsock_fd)? else {
+                continue;
+            };
+            let Some(bgra) = self
+                .clients
+                .get(&cid)
+                .and_then(|c| composite_surface_tree(c, root_id))
+            else {
+                continue;
+            };
+            let Some(owner) = self.windows.get_mut(&wid) else {
+                continue;
+            };
+            let dim_changed =
+                owner.last_w != w || owner.last_h != h || owner.last_pixels.len() != bgra.len();
+            let ranges = dirty_strip_ranges(&owner.last_pixels, &bgra, w, h, dim_changed);
+            if ranges.is_empty() && !dim_changed {
+                continue;
+            }
+            let row_bytes = (w as usize) * 4;
+            if dim_changed {
+                owner.last_w = w;
+                owner.last_h = h;
+                owner.last_pixels.clear();
+                owner.last_pixels.extend_from_slice(&bgra);
+            }
+            for (y, strip_h) in ranges {
+                let start = (y as usize) * row_bytes;
+                let end = start + (strip_h as usize) * row_bytes;
+                if !dim_changed {
+                    owner.last_pixels[start..end].copy_from_slice(&bgra[start..end]);
+                }
+                let strip_payload =
+                    encode_c2h_frame_strip(wid, w, h, y, strip_h, &bgra[start..end]);
+                write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &strip_payload)?;
+            }
+            let commit_payload = encode_c2h_frame_commit(wid, w, h);
+            write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &commit_payload)?;
+        }
+        Ok(())
+    }
+
+    fn flush_due_frame_callbacks(&mut self) {
+        if self.pending_frame_callbacks.is_empty() {
+            return;
+        }
+        if self.last_frame_cb_at.elapsed() < FRAME_CALLBACK_INTERVAL {
+            return;
+        }
+        self.last_frame_cb_at = Instant::now();
+        let now = self.now_ms();
+        let callbacks = std::mem::take(&mut self.pending_frame_callbacks);
+        for (cid, cb_id) in callbacks {
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.push_event(cb_id, 0, &now.to_ne_bytes()); // wl_callback.done
                 c.push_event(1, 1, &cb_id.to_ne_bytes()); // wl_display.delete_id
             }
         }
-
-        Ok(())
     }
 
     fn ensure_host_window(
@@ -2013,6 +2112,9 @@ impl WaylandServer {
                 xdg_surface_id: xdg_id,
                 toplevel_id: tl_id,
                 popup_id: pop_id,
+                last_w: 0,
+                last_h: 0,
+                last_pixels: Vec::new(),
             },
         );
         let payload = encode_c2h_create_window(
@@ -2320,7 +2422,43 @@ fn try_start_xwayland(chroot_rootfs: bool) -> (Option<Child>, Option<String>) {
     }
 }
 
-fn copy_shm_to_bgra(pool: &[u8], buf: &BufferState) -> Option<Vec<u8>> {
+fn dirty_strip_ranges(
+    prev: &[u8],
+    curr: &[u8],
+    w: u32,
+    h: u32,
+    full_redraw: bool,
+) -> Vec<(u32, u32)> {
+    let Some(row_bytes) = (w as usize).checked_mul(4) else {
+        return Vec::new();
+    };
+    let Some(max_by_bytes) = GUI_MAX_STRIP_BYTES.checked_div(row_bytes) else {
+        return Vec::new();
+    };
+    let strip_rows = if full_redraw {
+        max_by_bytes.max(1) as u32
+    } else {
+        (max_by_bytes.max(1) as u32).min(DIRTY_STRIP_ROWS)
+    };
+    let mut ranges = Vec::new();
+    let mut y = 0u32;
+    while y < h {
+        let strip_h = (h - y).min(strip_rows);
+        let start = (y as usize) * row_bytes;
+        let end = start + (strip_h as usize) * row_bytes;
+        if end > curr.len() {
+            break;
+        }
+        let dirty = full_redraw || prev.len() != curr.len() || prev[start..end] != curr[start..end];
+        if dirty {
+            ranges.push((y, strip_h));
+        }
+        y += strip_h;
+    }
+    ranges
+}
+
+fn copy_shm_to_bgra(pool: &[u8], buf: &BufferLayout) -> Option<Vec<u8>> {
     if buf.width == 0
         || buf.height == 0
         || buf.width > GUI_MAX_DIMENSION
@@ -2900,8 +3038,7 @@ mod tests {
     #[test]
     fn copy_shm_to_bgra_forces_opaque_alpha_for_xrgb8888() {
         let pool = [0x11u8, 0x22, 0x33, 0x00, 0x44, 0x55, 0x66, 0x00];
-        let buf = BufferState {
-            pool_id: 1,
+        let buf = BufferLayout {
             offset: 0,
             width: 2,
             height: 1,
@@ -2910,6 +3047,24 @@ mod tests {
         };
         let bgra = copy_shm_to_bgra(&pool, &buf).unwrap();
         assert_eq!(bgra, vec![0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff]);
+    }
+
+    #[test]
+    fn dirty_strip_ranges_skips_unchanged_strips() {
+        let w = 4u32;
+        let h = 64u32;
+        let row_bytes = (w as usize) * 4;
+        let prev = vec![0x10u8; row_bytes * (h as usize)];
+        let mut curr = prev.clone();
+        assert!(dirty_strip_ranges(&prev, &curr, w, h, false).is_empty());
+
+        // Mutate a pixel in the second 32-row strip only.
+        curr[40 * row_bytes] = 0xff;
+        assert_eq!(
+            dirty_strip_ranges(&prev, &curr, w, h, false),
+            vec![(32, 32)]
+        );
+        assert_eq!(dirty_strip_ranges(&prev, &curr, w, h, true), vec![(0, 64)]);
     }
 
     #[test]

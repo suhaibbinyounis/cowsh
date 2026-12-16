@@ -1171,11 +1171,21 @@ fn pump_vsock_child(
             },
         ];
 
-        let poll_timeout_ms = if warm_setup && child_status.is_some() {
+        let mut poll_timeout_ms = if warm_setup && child_status.is_some() {
             5
         } else {
             -1
         };
+        if let Some(wl_timeout) = wayland
+            .as_ref()
+            .and_then(wayland::WaylandServer::next_poll_timeout_ms)
+        {
+            poll_timeout_ms = if poll_timeout_ms < 0 {
+                wl_timeout
+            } else {
+                poll_timeout_ms.min(wl_timeout)
+            };
+        }
 
         let (conn_revents, sigchld_revents, wl_poll) = if let Some(ref wl) = wayland {
             gui_pfds.clear();

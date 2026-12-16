@@ -56,7 +56,7 @@ use crate::snapshot::{
 };
 
 const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
-const STDIN_CHANNEL_SLOTS: usize = 64;
+const STDIN_CHANNEL_SLOTS: usize = 256;
 
 const DEFAULT_BOOTARGS: &str =
     "console=ttyAMA0 earlycon=pl011,0x09000000 quiet loglevel=1 panic=-1 rdinit=/init";

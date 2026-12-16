@@ -442,6 +442,7 @@ mod macos {
         width: u32,
         height: u32,
         pixels: Vec<u8>,
+        pending_present: Option<(u32, u32)>,
         focused: bool,
         pointer_inside: bool,
         pressed_buttons: u8,
@@ -501,10 +502,14 @@ mod macos {
 
                 let pool = objc_autoreleasePoolPush();
 
-                // 1. Drain all guest -> host GUI commands.
-                let mut had_c2h = false;
-                while let Ok(raw) = host.c2h_rx.try_recv() {
-                    had_c2h = true;
+                // 1. Drain a bounded batch of guest -> host GUI commands so
+                // AppKit NSEvent pumping is never starved under heavy frame bursts.
+                const MAX_C2H_PER_TICK: usize = 64;
+                let mut c2h_count = 0usize;
+                while c2h_count < MAX_C2H_PER_TICK
+                    && let Ok(raw) = host.c2h_rx.try_recv()
+                {
+                    c2h_count += 1;
                     let Ok(msg) = GuiC2h::decode(&raw) else {
                         continue;
                     };
@@ -610,6 +615,7 @@ mod macos {
                                         width: init_w,
                                         height: init_h,
                                         pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+                                        pending_present: None,
                                         focused: !is_popup,
                                         pointer_inside: false,
                                         pressed_buttons: 0,
@@ -649,48 +655,11 @@ mod macos {
                             }
                         }
                         GuiC2h::FrameCommit { id, width, height } => {
-                            if let Some(win) = windows.get(&id)
-                                && !win.content_view.is_null()
+                            if let Some(win) = windows.get_mut(&id)
                                 && width > 0
                                 && height > 0
                             {
-                                let expected = (width as usize) * (height as usize) * 4;
-                                if win.pixels.len() == expected {
-                                    let cf_data = CFDataCreate(
-                                        std::ptr::null(),
-                                        win.pixels.as_ptr(),
-                                        win.pixels.len() as isize,
-                                    );
-                                    if !cf_data.is_null() {
-                                        let provider = CGDataProviderCreateWithCFData(cf_data);
-                                        if !provider.is_null() {
-                                            let img = CGImageCreate(
-                                                width as usize,
-                                                height as usize,
-                                                8,
-                                                32,
-                                                (width as usize) * 4,
-                                                color_space,
-                                                K_CG_BITMAP_BYTE_ORDER_32_LITTLE
-                                                    | K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST,
-                                                provider,
-                                                std::ptr::null(),
-                                                false,
-                                                K_CG_RENDERING_INTENT_DEFAULT,
-                                            );
-                                            if !img.is_null() {
-                                                let layer =
-                                                    msg0_id(win.content_view, sel(c"layer"));
-                                                if !layer.is_null() {
-                                                    msg1_void_id(layer, sel(c"setContents:"), img);
-                                                }
-                                                CGImageRelease(img);
-                                            }
-                                            CGDataProviderRelease(provider);
-                                        }
-                                        CFRelease(cf_data);
-                                    }
-                                }
+                                win.pending_present = Some((width, height));
                             }
                         }
                         GuiC2h::DestroyWindow { id } => {
@@ -716,6 +685,53 @@ mod macos {
                     }
                 }
 
+                // Present at most one coalesced CGImage per dirty window per tick.
+                for win in windows.values_mut() {
+                    let Some((width, height)) = win.pending_present.take() else {
+                        continue;
+                    };
+                    if win.content_view.is_null() {
+                        continue;
+                    }
+                    let expected = (width as usize) * (height as usize) * 4;
+                    if win.pixels.len() != expected {
+                        continue;
+                    }
+                    let cf_data = CFDataCreate(
+                        std::ptr::null(),
+                        win.pixels.as_ptr(),
+                        win.pixels.len() as isize,
+                    );
+                    if !cf_data.is_null() {
+                        let provider = CGDataProviderCreateWithCFData(cf_data);
+                        if !provider.is_null() {
+                            let img = CGImageCreate(
+                                width as usize,
+                                height as usize,
+                                8,
+                                32,
+                                (width as usize) * 4,
+                                color_space,
+                                K_CG_BITMAP_BYTE_ORDER_32_LITTLE
+                                    | K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST,
+                                provider,
+                                std::ptr::null(),
+                                false,
+                                K_CG_RENDERING_INTENT_DEFAULT,
+                            );
+                            if !img.is_null() {
+                                let layer = msg0_id(win.content_view, sel(c"layer"));
+                                if !layer.is_null() {
+                                    msg1_void_id(layer, sel(c"setContents:"), img);
+                                }
+                                CGImageRelease(img);
+                            }
+                            CGDataProviderRelease(provider);
+                        }
+                        CFRelease(cf_data);
+                    }
+                }
+
                 // 2. Poll macOS pasteboard every ~250ms for host -> guest clipboard sync.
                 if !pasteboard.is_null() && last_pb_poll.elapsed() >= Duration::from_millis(250) {
                     last_pb_poll = Instant::now();
@@ -731,8 +747,15 @@ mod macos {
                     }
                 }
 
-                // 3. Pump macOS NSEvents (2ms when actively rendering, 8ms when idle).
-                let wait_secs = if had_c2h { 0.002 } else { 0.008 };
+                // 3. Pump macOS NSEvents (0ms if more frames are queued, 2ms active, 8ms idle).
+                let wait_secs = if c2h_count >= MAX_C2H_PER_TICK {
+                    0.0
+                } else if c2h_count > 0 {
+                    0.002
+                } else {
+                    0.008
+                };
+                let mut pending_motion: Option<(u32, i32, i32, u32)> = None;
                 let mut first = true;
                 loop {
                     let until_date = if first {
@@ -792,19 +815,33 @@ mod macos {
                                     && x < bounds.size.width as i32
                                     && y < bounds.size.height as i32;
                                 if inside && !win.pointer_inside {
+                                    if let Some((mid, mx, my, mt)) = pending_motion.take() {
+                                        host.send_h2c(&GuiH2c::PointerMotion {
+                                            id: mid,
+                                            x: mx,
+                                            y: my,
+                                            time_ms: mt,
+                                        });
+                                    }
                                     win.pointer_inside = true;
                                     host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
                                 } else if !inside && win.pointer_inside {
+                                    pending_motion = None;
                                     win.pointer_inside = false;
                                     host.send_h2c(&GuiH2c::PointerLeave { id: wid });
                                 }
                                 if inside {
-                                    host.send_h2c(&GuiH2c::PointerMotion {
-                                        id: wid,
-                                        x,
-                                        y,
-                                        time_ms,
-                                    });
+                                    if let Some((mid, mx, my, mt)) = pending_motion
+                                        && mid != wid
+                                    {
+                                        host.send_h2c(&GuiH2c::PointerMotion {
+                                            id: mid,
+                                            x: mx,
+                                            y: my,
+                                            time_ms: mt,
+                                        });
+                                    }
+                                    pending_motion = Some((wid, x, y, time_ms));
                                 }
                             }
                             NS_EVENT_LEFT_MOUSE_DOWN
@@ -813,6 +850,7 @@ mod macos {
                             | NS_EVENT_RIGHT_MOUSE_UP
                             | NS_EVENT_OTHER_MOUSE_DOWN
                             | NS_EVENT_OTHER_MOUSE_UP => {
+                                pending_motion = None;
                                 let loc = msg0_point(event, sel(c"locationInWindow"));
                                 let bounds = msg0_rect(win.content_view, sel(c"bounds"));
                                 let x = loc.x.round() as i32;
@@ -922,6 +960,14 @@ mod macos {
                     if !swallow {
                         msg1_void_id(app, sel(c"sendEvent:"), event);
                     }
+                }
+                if let Some((mid, mx, my, mt)) = pending_motion.take() {
+                    host.send_h2c(&GuiH2c::PointerMotion {
+                        id: mid,
+                        x: mx,
+                        y: my,
+                        time_ms: mt,
+                    });
                 }
 
                 // 4. Sync window close, resize, and focus state back to guest.
