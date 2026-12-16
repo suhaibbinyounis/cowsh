@@ -439,6 +439,7 @@ struct WaylandClient {
     decorations: HashMap<u32, u32>,
     pointers: Vec<u32>,
     keyboards: Vec<u32>,
+    outputs: Vec<u32>,
     data_devices: Vec<u32>,
     data_sources: HashMap<u32, Vec<String>>,
     next_server_id: u32,
@@ -465,6 +466,7 @@ impl WaylandClient {
             decorations: HashMap::new(),
             pointers: Vec::new(),
             keyboards: Vec::new(),
+            outputs: Vec::new(),
             data_devices: Vec::new(),
             data_sources: HashMap::new(),
             next_server_id: SERVER_ID_START,
@@ -875,6 +877,22 @@ impl WaylandServer {
                 self.display_width = w.clamp(320, GUI_MAX_DIMENSION);
                 self.display_height = h.clamp(240, GUI_MAX_DIMENSION);
                 self.display_scale = scale.clamp(1, 4);
+                let disp_w = self.display_width;
+                let disp_h = self.display_height;
+                let disp_scale = self.display_scale;
+                for client in self.clients.values_mut() {
+                    let outs = client.outputs.clone();
+                    for out_id in outs {
+                        let mut mode = WlWriter::new();
+                        mode.u32(3); // current | preferred
+                        mode.i32((disp_w.saturating_mul(disp_scale)) as i32);
+                        mode.i32((disp_h.saturating_mul(disp_scale)) as i32);
+                        mode.i32(60_000);
+                        client.push_event(out_id, 1, &mode.buf);
+                        client.push_event(out_id, 3, &(disp_scale as i32).to_ne_bytes());
+                        client.push_event(out_id, 2, &[]);
+                    }
+                }
             }
             _ => {}
         }
@@ -1076,6 +1094,7 @@ impl WaylandServer {
                             }
                             GLOBAL_OUTPUT => {
                                 c.objects.insert(new_id, ObjectKind::Output);
+                                c.outputs.push(new_id);
                                 // wl_output.geometry(x, y, phys_w, phys_h, subpixel, make, model, transform)
                                 let mut geo = WlWriter::new();
                                 geo.i32(0);
@@ -1098,6 +1117,13 @@ impl WaylandServer {
                                 c.push_event(new_id, 3, &(disp_scale as i32).to_ne_bytes());
                                 // wl_output.done()
                                 c.push_event(new_id, 2, &[]);
+                                // Notify any already-created surfaces that they are on this output
+                                // so GTK/Firefox/Qt adopt the HiDPI scale factor.
+                                let existing_surfaces: Vec<u32> =
+                                    c.surfaces.keys().copied().collect();
+                                for sid in existing_surfaces {
+                                    c.push_event(sid, 0, &new_id.to_ne_bytes()); // wl_surface.enter
+                                }
                             }
                             GLOBAL_DATA_DEVICE_MANAGER => {
                                 c.objects.insert(new_id, ObjectKind::DataDeviceManager);
@@ -1120,6 +1146,10 @@ impl WaylandServer {
                     if let Some(c) = self.clients.get_mut(&cid) {
                         c.objects.insert(sid, ObjectKind::Surface);
                         c.surfaces.insert(sid, SurfaceState::default());
+                        let outs = c.outputs.clone();
+                        for out_id in outs {
+                            c.push_event(sid, 0, &out_id.to_ne_bytes()); // wl_surface.enter
+                        }
                     }
                 }
                 1 => {
@@ -1725,6 +1755,7 @@ impl WaylandServer {
                 if opcode == 0
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
+                    c.outputs.retain(|&id| id != obj_id);
                     c.delete_client_object(obj_id);
                 }
             }
