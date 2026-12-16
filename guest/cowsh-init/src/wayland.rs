@@ -2466,7 +2466,12 @@ fn blit_bgra_over(
             let d_start = (dy as usize) * dst_stride + (x0 as usize) * 4;
             let s_row = &src[s_start..s_start + copy_w * 4];
             let d_row = &mut target.pixels[d_start..d_start + copy_w * 4];
-            for (sp, dp) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+            for (sp, dp) in s_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 blend_premultiplied_bgra(sp, dp);
             }
         }
