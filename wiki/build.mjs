@@ -1330,7 +1330,7 @@ function build() {
           ? "0.9"
           : pageMeta.categoryId === "guides"
             ? "0.85"
-            : "0.8",
+            : "0.9",
     });
   }
 
