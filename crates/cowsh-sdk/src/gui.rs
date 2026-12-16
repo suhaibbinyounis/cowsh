@@ -208,6 +208,32 @@ pub fn macos_modifiers_to_xkb(flags: u64) -> (u32, u32) {
     (depressed, locked)
 }
 
+/// Maps a top-left content-view point `(view_x, view_y)` in `bounds_w x bounds_h`
+/// into the guest surface's displayed buffer dimensions `(frame_w, frame_h)`.
+/// Because `CALayer.contents` stretches the guest `CGImage` to fill `contentView.bounds`,
+/// scaling pointer coordinates by `(frame_w / bounds_w, frame_h / bounds_h)` keeps
+/// clicks aligned even if macOS clamps the window or the guest commits a different size.
+pub(crate) fn scale_pointer_to_frame(
+    view_x: f64,
+    view_y: f64,
+    bounds_w: f64,
+    bounds_h: f64,
+    frame_w: u32,
+    frame_h: u32,
+) -> (i32, i32, bool) {
+    let inside = view_x >= 0.0 && view_y >= 0.0 && view_x < bounds_w && view_y < bounds_h;
+    let (fw, fh) = if frame_w > 0 && frame_h > 0 {
+        (f64::from(frame_w), f64::from(frame_h))
+    } else {
+        (bounds_w, bounds_h)
+    };
+    let sx = if bounds_w > 0.0 { fw / bounds_w } else { 1.0 };
+    let sy = if bounds_h > 0.0 { fh / bounds_h } else { 1.0 };
+    let x = (view_x * sx).round() as i32;
+    let y = (view_y * sy).round() as i32;
+    (x, y, inside)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -410,6 +436,12 @@ mod macos {
         unsafe { f(obj, s, a1, a2) }
     }
 
+    unsafe fn msg1_rect_rect(obj: Id, s: Sel, a1: NSRect) -> NSRect {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect) -> NSRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1) }
+    }
+
     unsafe fn msg1_bool_isize(obj: Id, s: Sel, a1: NSInteger) -> bool {
         let f: unsafe extern "C" fn(Id, Sel, NSInteger) -> i8 =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
@@ -468,6 +500,8 @@ mod macos {
         is_popup: bool,
         width: u32,
         height: u32,
+        frame_width: u32,
+        frame_height: u32,
         pixels: Vec<u8>,
         pending_present: Option<(u32, u32)>,
         focused: bool,
@@ -562,18 +596,24 @@ mod macos {
                                     | NS_WINDOW_STYLE_MINIATURIZABLE
                                     | NS_WINDOW_STYLE_RESIZABLE
                             };
-                            let (origin_x, origin_y) =
-                                if is_popup && let Some(parent) = windows.get(&parent_id) {
-                                    let pf = msg0_rect(parent.ns_window, sel(c"frame"));
-                                    (
-                                        pf.origin.x + f64::from(x),
-                                        pf.origin.y + pf.size.height - f64::from(y) - f64::from(h),
-                                    )
-                                } else {
-                                    let off = next_cascade_offset;
-                                    next_cascade_offset = (next_cascade_offset + 28.0) % 224.0;
-                                    (160.0 + off, 160.0 + off)
-                                };
+                            let (origin_x, origin_y) = if is_popup
+                                && let Some(parent) = windows.get(&parent_id)
+                            {
+                                let pf = msg0_rect(parent.ns_window, sel(c"frame"));
+                                let pcr = msg1_rect_rect(
+                                    parent.ns_window,
+                                    sel(c"contentRectForFrameRect:"),
+                                    pf,
+                                );
+                                (
+                                    pcr.origin.x + f64::from(x),
+                                    pcr.origin.y + pcr.size.height - f64::from(y) - f64::from(h),
+                                )
+                            } else {
+                                let off = next_cascade_offset;
+                                next_cascade_offset = (next_cascade_offset + 28.0) % 224.0;
+                                (160.0 + off, 160.0 + off)
+                            };
                             let rect = NSRect {
                                 origin: NSPoint {
                                     x: origin_x,
@@ -648,6 +688,8 @@ mod macos {
                                         is_popup,
                                         width: init_w,
                                         height: init_h,
+                                        frame_width: w,
+                                        frame_height: h,
                                         pixels: vec![0u8; (w as usize) * (h as usize) * 4],
                                         pending_present: None,
                                         focused: !is_popup,
@@ -656,6 +698,14 @@ mod macos {
                                 );
                                 if !is_popup {
                                     host.send_h2c(&GuiH2c::Focus { id, focused: true });
+                                    if init_w != w || init_h != h {
+                                        host.send_h2c(&GuiH2c::Configure {
+                                            id,
+                                            width: init_w,
+                                            height: init_h,
+                                            focused: true,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -733,6 +783,8 @@ mod macos {
                     if win.pixels.len() != expected {
                         continue;
                     }
+                    win.frame_width = width;
+                    win.frame_height = height;
                     let cf_data = CFDataCreate(
                         std::ptr::null(),
                         win.pixels.as_ptr(),
@@ -890,13 +942,16 @@ mod macos {
                                 std::ptr::null_mut(),
                             );
                             let bounds = msg0_rect(win.content_view, sel(c"bounds"));
-                            let x = view_pt.x.round() as i32;
-                            let y = (bounds.size.height - view_pt.y).round() as i32;
-                            let inside = x >= 0
-                                && y >= 0
-                                && x < bounds.size.width as i32
-                                && y < bounds.size.height as i32;
-                            (x, y, inside)
+                            let view_x = view_pt.x - bounds.origin.x;
+                            let view_y = bounds.origin.y + bounds.size.height - view_pt.y;
+                            scale_pointer_to_frame(
+                                view_x,
+                                view_y,
+                                bounds.size.width,
+                                bounds.size.height,
+                                win.frame_width,
+                                win.frame_height,
+                            )
                         };
 
                         match ev_type {
@@ -1181,5 +1236,21 @@ mod tests {
         let mut byte = [0u8; 1];
         let rc = unsafe { libc::read(bridge.h2c_notify_fd, byte.as_mut_ptr().cast(), 1) };
         assert_eq!(rc, 1);
+    }
+
+    #[test]
+    fn pointer_scaling_maps_stretched_view_coords_to_guest_frame() {
+        // 1:1 case
+        assert_eq!(
+            scale_pointer_to_frame(400.0, 300.0, 1280.0, 800.0, 1280, 800),
+            (400, 300, true)
+        );
+        // Guest buffer (1280x1000) squashed into macOS content view (1200x800)
+        assert_eq!(
+            scale_pointer_to_frame(600.0, 400.0, 1200.0, 800.0, 1280, 1000),
+            (640, 500, true)
+        );
+        // Out of bounds stays outside
+        assert!(!scale_pointer_to_frame(-5.0, 10.0, 1200.0, 800.0, 1280, 1000).2);
     }
 }
