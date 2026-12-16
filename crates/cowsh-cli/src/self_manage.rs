@@ -881,7 +881,10 @@ fn post_update_refresh(
         .into());
     }
     let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
-    if !refresh && doctor_stdout.contains("default snapshot: outdated") {
+    if !refresh
+        && (doctor_stdout.contains("default snapshot: outdated")
+            || doctor_stdout.contains("base kernel/initramfs: outdated"))
+    {
         let default_dir = store.snapshot("default")?;
         if let Ok(bytes) = fs::read(default_dir.join("manifest.json"))
             && is_plain_default_snapshot_dir(&default_dir, &bytes)

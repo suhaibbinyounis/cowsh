@@ -59,6 +59,17 @@ fn cached_bundle_matches(dest_dir: &Path, expected_sha: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns true when the cached base kernel/initramfs bundle exists and matches
+/// the expected pinned SHA-256 digest.
+pub fn is_cached_base_up_to_date(store: &Store) -> bool {
+    let kernel = store.kernel_default();
+    let initrd = store.initrd_default();
+    let dest_dir = store.kernel_dir();
+    let expected_sha =
+        std::env::var("COWSH_BASE_SHA256").unwrap_or_else(|_| DEFAULT_BASE_SHA256.to_owned());
+    kernel.is_file() && initrd.is_file() && cached_bundle_matches(&dest_dir, &expected_sha)
+}
+
 /// Downloads and verifies the pinned ARM64 Linux kernel + BusyBox initramfs bundle
 /// into `$COWSH_HOME/kernels/linux-arm64/` atomically if not already cached or outdated.
 pub fn ensure_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {

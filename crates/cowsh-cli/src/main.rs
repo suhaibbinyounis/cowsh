@@ -562,10 +562,21 @@ fn ram_bytes_from_mb(memory_mb: usize) -> io::Result<usize> {
 fn resolve_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
     let kernel = find_kernel(store);
     let initrd = find_initrd(store);
+    let using_store_kernel =
+        std::env::var_os("COWSH_KERNEL").is_none() && kernel == store.kernel_default();
+    let using_store_initrd =
+        std::env::var_os("COWSH_INITRD").is_none() && initrd == store.initrd_default();
+    if using_store_kernel && using_store_initrd {
+        return fetch::ensure_base_images(store);
+    }
     if kernel.is_file() && initrd.is_file() {
         Ok((kernel, initrd))
     } else {
-        fetch::ensure_base_images(store)
+        let (default_k, default_i) = fetch::ensure_base_images(store)?;
+        Ok((
+            if kernel.is_file() { kernel } else { default_k },
+            if initrd.is_file() { initrd } else { default_i },
+        ))
     }
 }
 
@@ -3010,11 +3021,23 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
     let kernel = find_kernel(&store);
     let initrd = find_initrd(&store);
     if kernel.is_file() && initrd.is_file() {
-        println!(
-            "base kernel/initramfs: available ({}, {})",
-            kernel.display(),
-            initrd.display()
-        );
+        let using_store_default = std::env::var_os("COWSH_KERNEL").is_none()
+            && std::env::var_os("COWSH_INITRD").is_none()
+            && kernel == store.kernel_default()
+            && initrd == store.initrd_default();
+        if using_store_default && !fetch::is_cached_base_up_to_date(&store) {
+            println!(
+                "base kernel/initramfs: outdated ({}, {}; will auto-update on next freeze/cold boot)",
+                kernel.display(),
+                initrd.display()
+            );
+        } else {
+            println!(
+                "base kernel/initramfs: available ({}, {})",
+                kernel.display(),
+                initrd.display()
+            );
+        }
     } else {
         println!("base kernel/initramfs: not cached yet (will auto-download on first run)");
     }
