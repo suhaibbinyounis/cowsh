@@ -1267,7 +1267,7 @@ fn pump_vsock_child(
                             }
                             VS_FRAME_GUI_H2C => {
                                 if let Some(ref mut wl) = wayland {
-                                    wl.handle_h2c_frame(&frame);
+                                    wl.handle_h2c_frame(frame);
                                 }
                             }
                             _ => {}

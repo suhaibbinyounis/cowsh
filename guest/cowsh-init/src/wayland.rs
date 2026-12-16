@@ -420,7 +420,7 @@ impl WaylandClient {
 
     fn push_event_with_fds(&mut self, object_id: u32, opcode: u16, body: &[u8], fds: Vec<OwnedFd>) {
         let total = 8 + body.len();
-        debug_assert!(total % 4 == 0 && total <= 0xffff);
+        debug_assert!(total.is_multiple_of(4) && total <= 0xffff);
         let mut msg = Vec::with_capacity(total);
         msg.extend_from_slice(&object_id.to_ne_bytes());
         let size_op = ((total as u32) << 16) | u32::from(opcode);
@@ -546,6 +546,7 @@ impl WaylandServer {
 
     /// Appends the Wayland listener, connected client sockets, and active clipboard pipes
     /// to `pfds`. Returns `(listener_idx, client_entries, clip_entries)`.
+    #[allow(clippy::type_complexity)]
     pub fn register_pollfds(
         &self,
         pfds: &mut Vec<libc::pollfd>,
@@ -867,7 +868,7 @@ impl WaylandServer {
                 let size_op = u32::from_ne_bytes(client.in_buf[4..8].try_into().unwrap());
                 let opcode = (size_op & 0xffff) as u16;
                 let size = (size_op >> 16) as usize;
-                if size < 8 || size % 4 != 0 {
+                if size < 8 || !size.is_multiple_of(4) {
                     return Ok(false);
                 }
                 if client.in_buf.len() < size {
@@ -1580,8 +1581,8 @@ impl WaylandServer {
             if let Some(wid) = host_wid {
                 // Stream frame in strips <= GUI_MAX_STRIP_BYTES.
                 let row_bytes = (w as usize) * 4;
-                if row_bytes > 0 {
-                    let max_rows = (GUI_MAX_STRIP_BYTES / row_bytes).max(1) as u32;
+                if let Some(rows_per_strip) = GUI_MAX_STRIP_BYTES.checked_div(row_bytes) {
+                    let max_rows = rows_per_strip.max(1) as u32;
                     let mut y = 0u32;
                     while y < h {
                         let strip_h = (h - y).min(max_rows);
@@ -2029,7 +2030,7 @@ fn copy_shm_to_bgra(pool: &[u8], buf: &BufferState) -> Option<Vec<u8>> {
         out[dst_start..dst_start + row_bytes]
             .copy_from_slice(&pool[src_start..src_start + row_bytes]);
         if force_opaque {
-            for px in out[dst_start..dst_start + row_bytes].chunks_exact_mut(4) {
+            for px in out[dst_start..dst_start + row_bytes].as_chunks_mut::<4>().0 {
                 px[3] = 0xff;
             }
         }
