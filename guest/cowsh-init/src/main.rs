@@ -1,4 +1,5 @@
 mod protocol;
+mod wayland;
 
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -13,10 +14,10 @@ use std::sync::atomic::{AtomicI32, Ordering, fence};
 
 use protocol::{
     FREEZE_MAGIC, MAILBOX_DOORBELL, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC, MAILBOX_WAKE_OFFSET,
-    VS_FRAME_EXIT, VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDERR, VS_FRAME_STDIN,
-    VS_FRAME_STDIN_EOF, VS_FRAME_STDOUT, VS_FRAME_WAKE, VSOCK_CONTROL_PORT, VSOCK_MAGIC,
-    VsockStreamDecoder, WakePacket, encode_exit, read_vsock_frame_blocking, write_exit,
-    write_vsock_frame_fd,
+    VS_FRAME_EXIT, VS_FRAME_GUI_H2C, VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDERR,
+    VS_FRAME_STDIN, VS_FRAME_STDIN_EOF, VS_FRAME_STDOUT, VS_FRAME_WAKE, VSOCK_CONTROL_PORT,
+    VSOCK_MAGIC, VsockStreamDecoder, WakePacket, encode_exit, read_vsock_frame_blocking,
+    write_exit, write_vsock_frame_fd,
 };
 
 fn main() {
@@ -1016,6 +1017,11 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
     let interactive = is_interactive_mode(wake.mode);
     let warm_setup = is_warm_setup_mode(wake.mode);
     let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
+    let wayland = if wake.gui {
+        Some(wayland::WaylandServer::start(chroot_rootfs)?)
+    } else {
+        None
+    };
 
     let shell = shell_program_for(disk_mode, interactive);
     let mut command = Command::new(shell);
@@ -1025,6 +1031,18 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
         command.arg("-c").arg(&wake.command);
     }
     apply_command_env(&mut command, wake, disk_mode, shell);
+    if let Some(ref wl) = wayland {
+        command.env("XDG_RUNTIME_DIR", wayland::WAYLAND_RUNTIME_DIR);
+        command.env("WAYLAND_DISPLAY", wayland::WAYLAND_SOCKET_NAME);
+        command.env("QT_QPA_PLATFORM", "wayland");
+        command.env("GDK_BACKEND", "wayland");
+        command.env("SDL_VIDEODRIVER", "wayland");
+        command.env("MOZ_ENABLE_WAYLAND", "1");
+        command.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        if let Some(disp) = wl.x11_display() {
+            command.env("DISPLAY", disp);
+        }
+    }
 
     if interactive {
         let (master, slave) = open_pty_pair(wake.rows, wake.cols)?;
@@ -1051,6 +1069,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
             Some(master),
             Some(master_fd),
             warm_setup,
+            wayland,
         )
     } else {
         let (stdin_rd, stdin_wr) = make_pipe_cloexec(false, true)?;
@@ -1075,6 +1094,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
             None,
             None,
             warm_setup,
+            wayland,
         )
     }
 }
@@ -1090,6 +1110,7 @@ fn pump_vsock_child(
     mut pty_master: Option<OwnedFd>,
     pty_winsize_fd: Option<RawFd>,
     warm_setup: bool,
+    mut wayland: Option<wayland::WaylandServer>,
 ) -> io::Result<i32> {
     let child_pid = child.id() as libc::pid_t;
     let mut decoder = VsockStreamDecoder::new();
@@ -1099,6 +1120,7 @@ fn pump_vsock_child(
     let mut child_status: Option<ExitStatus> = child.try_wait()?;
 
     let mut io_buf = [0u8; 32 * 1024];
+    let mut gui_pfds: Vec<libc::pollfd> = Vec::new();
     loop {
         if child_status.is_none() {
             child_status = child.try_wait()?;
@@ -1117,7 +1139,7 @@ fn pump_vsock_child(
         let stdout_raw = stdout_rd.as_ref().map(AsRawFd::as_raw_fd);
         let stderr_raw = stderr_rd.as_ref().map(AsRawFd::as_raw_fd);
 
-        let mut pfds = [
+        let base_pfds = [
             libc::pollfd {
                 fd: if conn_eof { -1 } else { conn_fd },
                 events: libc::POLLIN,
@@ -1154,29 +1176,51 @@ fn pump_vsock_child(
         } else {
             -1
         };
-        let rc = unsafe {
-            libc::poll(
-                pfds.as_mut_ptr(),
-                pfds.len() as libc::nfds_t,
-                poll_timeout_ms,
-            )
-        };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(io::Error::last_os_error());
-        }
 
-        if pfds[1].revents != 0 {
+        let (conn_revents, sigchld_revents, wl_poll) = if let Some(ref wl) = wayland {
+            gui_pfds.clear();
+            gui_pfds.extend_from_slice(&base_pfds);
+            let wl_indices = wl.register_pollfds(&mut gui_pfds);
+            let rc = unsafe {
+                libc::poll(
+                    gui_pfds.as_mut_ptr(),
+                    gui_pfds.len() as libc::nfds_t,
+                    poll_timeout_ms,
+                )
+            };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
+            }
+            (gui_pfds[0].revents, gui_pfds[1].revents, Some(wl_indices))
+        } else {
+            let mut pfds = base_pfds;
+            let rc = unsafe {
+                libc::poll(
+                    pfds.as_mut_ptr(),
+                    pfds.len() as libc::nfds_t,
+                    poll_timeout_ms,
+                )
+            };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::last_os_error());
+            }
+            (pfds[0].revents, pfds[1].revents, None)
+        };
+
+        if sigchld_revents != 0 {
             drain_nonblock_pipe(sigchld_rd);
             if child_status.is_none() {
                 child_status = child.try_wait()?;
             }
         }
 
-        if pfds[0].fd >= 0 && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-        {
+        if !conn_eof && conn_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             loop {
                 let n = unsafe {
                     libc::recv(
@@ -1221,6 +1265,11 @@ fn pump_vsock_child(
                                     set_winsize(wfd, rows, cols);
                                 }
                             }
+                            VS_FRAME_GUI_H2C => {
+                                if let Some(ref mut wl) = wayland {
+                                    wl.handle_h2c_frame(&frame);
+                                }
+                            }
                             _ => {}
                         }
                         Ok(())
@@ -1240,6 +1289,18 @@ fn pump_vsock_child(
                     break;
                 }
             }
+        }
+
+        if let (Some(wl), Some((listener_idx, client_entries, clip_entries))) =
+            (wayland.as_mut(), wl_poll)
+        {
+            wl.service_poll_events(
+                &gui_pfds,
+                listener_idx,
+                &client_entries,
+                &clip_entries,
+                conn_fd,
+            )?;
         }
 
         if let Some(ref s_fd) = stdin_wr

@@ -76,7 +76,7 @@ fn app_add_bundle_launch_mounts_home_and_rewrites_host_paths() {
         String::from_utf8_lossy(&freeze.stderr)
     );
 
-    // 2. Register a headless `.app` bundle backed by Linux `cat` (no XQuartz required in CI).
+    // 2. Register a headless `.app` bundle backed by Linux `cat` (safe for headless CI).
     let add = Command::new(cowsh_bin())
         .env("COWSH_HOME", &cowsh_home)
         .env("HOME", &fake_home)

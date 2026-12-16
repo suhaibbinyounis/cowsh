@@ -21,6 +21,8 @@ pub const VS_FRAME_RESIZE: u8 = 5;
 pub const VS_FRAME_STDOUT: u8 = 6;
 pub const VS_FRAME_STDERR: u8 = 7;
 pub const VS_FRAME_EXIT: u8 = 8;
+pub const VS_FRAME_GUI_C2H: u8 = 9;
+pub const VS_FRAME_GUI_H2C: u8 = 10;
 
 pub fn encode_vsock_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(VS_FRAME_HDR_SIZE + payload.len());
@@ -225,6 +227,7 @@ pub struct WakePacket {
     pub unix_nsec: u32,
     pub mode: WakeMode,
     pub net: bool,
+    pub gui: bool,
     pub rows: u16,
     pub cols: u16,
     pub command: String,
@@ -232,6 +235,7 @@ pub struct WakePacket {
 }
 
 const WAKE_MODE_NET_BIT: u8 = 0x80;
+const WAKE_MODE_GUI_BIT: u8 = 0x40;
 
 impl WakePacket {
     pub fn encode(&self) -> Vec<u8> {
@@ -239,7 +243,9 @@ impl WakePacket {
         payload.extend_from_slice(&self.entropy);
         payload.extend_from_slice(&self.unix_sec.to_le_bytes());
         payload.extend_from_slice(&self.unix_nsec.to_le_bytes());
-        let mode_byte = (self.mode as u8) | if self.net { WAKE_MODE_NET_BIT } else { 0 };
+        let mode_byte = (self.mode as u8)
+            | if self.net { WAKE_MODE_NET_BIT } else { 0 }
+            | if self.gui { WAKE_MODE_GUI_BIT } else { 0 };
         payload.push(mode_byte);
         payload.extend_from_slice(&self.rows.to_le_bytes());
         payload.extend_from_slice(&self.cols.to_le_bytes());
@@ -318,7 +324,8 @@ impl WakePacket {
         let unix_nsec = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap());
         let mode_byte = read_exact(&mut cursor, 1)?[0];
         let net = (mode_byte & WAKE_MODE_NET_BIT) != 0;
-        let mode = WakeMode::from_u8(mode_byte & !WAKE_MODE_NET_BIT)?;
+        let gui = (mode_byte & WAKE_MODE_GUI_BIT) != 0;
+        let mode = WakeMode::from_u8(mode_byte & !(WAKE_MODE_NET_BIT | WAKE_MODE_GUI_BIT))?;
         let rows = u16::from_le_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
         let cols = u16::from_le_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
 
@@ -342,6 +349,7 @@ impl WakePacket {
             unix_nsec,
             mode,
             net,
+            gui,
             rows,
             cols,
             command,
@@ -460,6 +468,7 @@ mod tests {
             unix_nsec: 123_456_789,
             mode: WakeMode::Exec,
             net: true,
+            gui: true,
             rows: 40,
             cols: 120,
             command: "uname -a".into(),

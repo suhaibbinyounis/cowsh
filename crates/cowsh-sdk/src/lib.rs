@@ -1,6 +1,7 @@
 pub mod app;
 pub mod cowfile;
 pub mod fetch;
+pub mod gui;
 pub mod ide;
 pub mod matrix;
 pub mod oci;
@@ -8,8 +9,9 @@ pub mod pool;
 pub mod shim;
 pub mod store;
 
-pub use app::{AppSpec, DEFAULT_APP_GUEST_HOME, DesktopEntry, GuiBridge, X11Target};
+pub use app::{AppSpec, DEFAULT_APP_GUEST_HOME, DesktopEntry};
 pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, CowfileStage, ResolvedBase};
+pub use gui::GuiHost;
 pub use ide::{DEFAULT_IDE_GUEST_DIR, DEFAULT_IDE_GUEST_PORT, IdeSession};
 pub use matrix::{MatrixConfig, MatrixCopySpec, MatrixReport, MatrixStatus, MatrixTargetResult};
 pub use shim::{DEFAULT_SHIM_GUEST_DIR, ShimSpec};
@@ -516,6 +518,7 @@ impl Cowsh {
                     keep_disk: opts.keep_disk,
                     timeout: opts.timeout,
                     trace_startup: None,
+                    gui_bridge: None,
                 };
                 thaw_and_run_with_net_policy(&dir, wake, io_cfg, &opts.publish, net_policy)
             })?;
@@ -584,6 +587,7 @@ impl Cowsh {
                 keep_disk: false,
                 timeout: opts.timeout,
                 trace_startup: None,
+                gui_bridge: None,
             };
             cold_boot_and_run_with_net_policy(
                 &kernel_bytes,
@@ -673,6 +677,7 @@ impl Cowsh {
                         keep_disk: false,
                         timeout: opts.timeout,
                         trace_startup: None,
+                        gui_bridge: None,
                     },
                     publish: opts.publish.clone(),
                     net_policy: net_policy.clone(),
@@ -721,6 +726,7 @@ impl Cowsh {
                             keep_disk: false,
                             timeout: opts.timeout,
                             trace_startup: None,
+                            gui_bridge: None,
                         },
                         publish: opts.publish.clone(),
                         net_policy: net_policy.clone(),

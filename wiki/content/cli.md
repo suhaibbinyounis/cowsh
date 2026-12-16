@@ -41,7 +41,7 @@ related:
 | `-m, --memory <MiB>` | `128` | Guest RAM in MiB (`1` to `16384`) |
 | `--cpus <N>` | `1` | Guest vCPU count (`1` to `8`) |
 | `--net` | `false` | Enable outbound user-space NAT networking (works with warm pool too) |
-| `--gui` | `false` | Bridge host XQuartz X11 display to guest `DISPLAY=10.0.2.2:<D>` (implies `--net`) |
+| `--gui` | `false` | Open Linux Wayland (and Xwayland) GUI apps in native macOS windows over `virtio-vsock` (zero external setup) |
 | `--net-allow <rule>` | none | Restrict NAT egress to domains/wildcards/IPs/CIDRs; blocks private LAN & metadata (implies `--net`, repeatable) |
 | `-p, --publish <host:guest>` | none | Forward a macOS localhost port to a guest port (implies `--net`, repeatable) |
 | `--mount <host:guest[:ro]>` | none | Live-mount a macOS host directory over `virtio-fs` (zero-copy; works on thawed snapshots & `--cold`) |

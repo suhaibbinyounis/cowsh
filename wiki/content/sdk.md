@@ -283,11 +283,11 @@ fn main() -> std::io::Result<()> {
 - `import_oci_image_to_ext4(...)` pulls the `linux/arm64` manifest, verifies every layer digest with `verify_blob_digest`, applies OCI whiteouts safely, and writes a ready-to-boot sparse `ext4` rootfs.
 - `sdk.cache_info()` and `sdk.cache_prune()` inspect and reclaim cached OCI layer blobs (`OciCacheStats`).
 
-## Desktop Apps & X11 GUI Bridge (`cowsh_sdk::app`)
+## Desktop Apps & Native GUI Host (`cowsh_sdk::gui`, `cowsh_sdk::app`)
 
-`cowsh_sdk::app` provides the pure-Rust X11 display bridge (`GuiBridge`) and native macOS `.app` launcher generator used by `cowsh --gui` and `cowsh app`:
+`cowsh_sdk::gui` and `cowsh_sdk::app` provide the built-in macOS window host (`GuiHost`) and native macOS `.app` launcher generator used by `cowsh --gui` and `cowsh app`:
 
-- `GuiBridge::start(resolve_host_x11_target()?)` binds `127.0.0.1:(6000 + D)` (`D` in `10..=99`) and proxies guest X11 traffic (`DISPLAY=10.0.2.2:<D>`) to macOS XQuartz's Unix domain socket (or host TCP display) without requiring XQuartz TCP listening.
+- `GuiHost::new()` returns a `(GuiHost, GuiVmmBridge)` pair without touching AppKit; calling `GuiHost::run_event_loop(vmm_done)` on the macOS main thread creates native `NSWindow`s, blits guest Wayland BGRA8888 frames via CoreGraphics/CoreAnimation, forwards mouse/keyboard/scroll/resize/close events over `virtio-vsock`, and syncs UTF-8 text with `NSPasteboard`.
 - `parse_desktop_scan_output(...)` parses FreeDesktop `.desktop` entries exported from a snapshot, stripping `%f`/`%F`/`%u`/`%U` field codes and skipping `NoDisplay=true`/`Hidden=true` entries.
 - `install_app`, `remove_app`, `list_apps`, `get_app`, and `build_app_guest_command` manage Spotlight-indexable `.app` bundles under `~/Applications/cowsh Apps/` (or `COWSH_APPS_DIR`) and `$COWSH_HOME/apps/apps.json`.
 

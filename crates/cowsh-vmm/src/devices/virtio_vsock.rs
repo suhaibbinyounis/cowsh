@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::sync::mpsc;
 
 use crate::devices::MmioDevice;
 use crate::devices::virtio_queue::{Virtqueue, VirtqueueState};
 use crate::layout::{VIRTIO_VSOCK_GUEST_CID, VIRTIO_VSOCK_HOST_CID};
 use crate::memory::GuestMemory;
 use crate::protocol::{
-    VS_FRAME_EXIT, VS_FRAME_STDERR, VS_FRAME_STDOUT, VsockStreamDecoder, encode_vsock_frame,
+    VS_FRAME_EXIT, VS_FRAME_GUI_C2H, VS_FRAME_STDERR, VS_FRAME_STDOUT, VsockStreamDecoder,
+    encode_vsock_frame,
 };
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
@@ -125,6 +127,7 @@ pub struct VirtioVsock {
     guest_fwd_cnt: u32,
     stdout: Box<dyn Write + Send>,
     stderr: Box<dyn Write + Send>,
+    gui_c2h_tx: Option<mpsc::Sender<Vec<u8>>>,
     exit_code: Option<i32>,
     work_pending: bool,
     scratch_tx: Vec<u8>,
@@ -154,6 +157,7 @@ impl VirtioVsock {
             guest_fwd_cnt: 0,
             stdout,
             stderr,
+            gui_c2h_tx: None,
             exit_code: None,
             work_pending: false,
             scratch_tx: Vec::new(),
@@ -163,6 +167,10 @@ impl VirtioVsock {
     pub fn set_sinks(&mut self, stdout: Box<dyn Write + Send>, stderr: Box<dyn Write + Send>) {
         self.stdout = stdout;
         self.stderr = stderr;
+    }
+
+    pub fn set_gui_sink(&mut self, gui_c2h_tx: Option<mpsc::Sender<Vec<u8>>>) {
+        self.gui_c2h_tx = gui_c2h_tx;
     }
 
     pub fn set_stdout(&mut self, stdout: Box<dyn Write + Send>) {
@@ -498,11 +506,18 @@ impl VirtioVsock {
                     self.host_fwd_cnt = self.host_fwd_cnt.wrapping_add(payload.len() as u32);
                     let stdout = &mut self.stdout;
                     let stderr = &mut self.stderr;
+                    let gui_c2h_tx = &self.gui_c2h_tx;
                     let exit_code = &mut self.exit_code;
                     self.inbound_decoder
                         .feed(payload, |kind, frame| match kind {
                             VS_FRAME_STDOUT => stdout.write_all(&frame),
                             VS_FRAME_STDERR => stderr.write_all(&frame),
+                            VS_FRAME_GUI_C2H => {
+                                if let Some(tx) = gui_c2h_tx {
+                                    let _ = tx.send(frame);
+                                }
+                                Ok(())
+                            }
                             VS_FRAME_EXIT => {
                                 if frame.len() < 4 {
                                     return Err(io::Error::new(
@@ -764,6 +779,7 @@ mod tests {
             unix_nsec: 456,
             mode: WakeMode::Exec,
             net: false,
+            gui: false,
             rows: 24,
             cols: 80,
             command: "echo hi; echo err >&2".into(),

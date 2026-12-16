@@ -20,6 +20,11 @@ pub const VS_FRAME_RESIZE: u8 = 5;
 pub const VS_FRAME_STDOUT: u8 = 6;
 pub const VS_FRAME_STDERR: u8 = 7;
 pub const VS_FRAME_EXIT: u8 = 8;
+pub const VS_FRAME_GUI_C2H: u8 = 9;
+pub const VS_FRAME_GUI_H2C: u8 = 10;
+
+pub const WAKE_MODE_NET_BIT: u8 = 0x80;
+pub const WAKE_MODE_GUI_BIT: u8 = 0x40;
 
 #[derive(Debug)]
 pub struct WakePacket {
@@ -28,6 +33,7 @@ pub struct WakePacket {
     pub unix_nsec: u32,
     pub mode: u8,
     pub net: bool,
+    pub gui: bool,
     pub rows: u16,
     pub cols: u16,
     pub command: String,
@@ -87,8 +93,9 @@ impl WakePacket {
             return Err(invalid("wake packet nanoseconds out of range"));
         }
         let mode_byte = c.u8()?;
-        let net = (mode_byte & 0x80) != 0;
-        let mode = mode_byte & 0x7f;
+        let net = (mode_byte & WAKE_MODE_NET_BIT) != 0;
+        let gui = (mode_byte & WAKE_MODE_GUI_BIT) != 0;
+        let mode = mode_byte & 0x3f;
         if mode > 3 {
             return Err(invalid("unknown wake mode"));
         }
@@ -112,6 +119,7 @@ impl WakePacket {
             unix_nsec,
             mode,
             net,
+            gui,
             rows,
             cols,
             command,

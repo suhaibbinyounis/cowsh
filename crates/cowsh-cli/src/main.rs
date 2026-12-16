@@ -27,7 +27,7 @@ use cowsh_sdk::{
 use cowsh_vmm::{
     FreezeDisk, FreezeOptions, NetPolicy, RunIo, WarmFreezeSetup, boot_and_freeze_with_options,
     ext4::create_ext4_image,
-    freeze_from_snapshot, make_wake_packet, make_wake_packet_with_net,
+    freeze_from_snapshot, make_wake_packet, make_wake_packet_with_flags, make_wake_packet_with_net,
     protocol::WakeMode,
     snapshot::{self, IfExists, SnapshotGicCompat},
 };
@@ -696,6 +696,7 @@ fn freeze(
                 keep_disk: false,
                 timeout,
                 trace_startup: None,
+                gui_bridge: None,
             },
             publish,
             net_policy,
@@ -975,14 +976,7 @@ fn run_guest(
         WakeMode::Exec
     };
     let net_policy = NetPolicy::from_allowlist(&net_allow)?;
-    let gui_bridge = if gui {
-        let target = cowsh_sdk::app::resolve_host_x11_target()?;
-        Some(cowsh_sdk::GuiBridge::start(target)?)
-    } else {
-        None
-    };
-    let gui_display = gui_bridge.as_ref().map(|b| b.guest_display());
-    let net_active = net || gui || !publish.is_empty() || !net_allow.is_empty();
+    let net_active = net || !publish.is_empty() || !net_allow.is_empty();
     let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
     let preserve_disk = keep_disk || persist;
@@ -996,47 +990,87 @@ fn run_guest(
         } else {
             cmd_str
         };
-        let mut wake = make_wake_packet_with_net(mode, net_active, cold_cmd, rows, cols)?;
-        if let Some(ref disp) = gui_display {
-            wake.env.retain(|e| !e.starts_with("DISPLAY="));
-            wake.env.push(format!("DISPLAY={disp}"));
+        let wake = make_wake_packet_with_flags(mode, net_active, gui, cold_cmd, rows, cols)?;
+        let signal_fd = Some(term.signal_fd());
+        let resize_fd = term.resize_fd();
+        if gui {
+            let (gui_host, gui_bridge) = cowsh_sdk::GuiHost::new()?;
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let publish_bg = publish.clone();
+            let vmm_handle =
+                thread::Builder::new()
+                    .name("cowsh-gui-vmm".into())
+                    .spawn(move || {
+                        let io_cfg = RunIo {
+                            stdout: Box::new(io::stdout()),
+                            stderr: Box::new(io::stderr()),
+                            enable_stdin: true,
+                            stdin_fd: None,
+                            cancel_fds: Vec::new(),
+                            signal_fd,
+                            resize_fd,
+                            cold_disk: effective_disk,
+                            shared_dir: mount_shared_dir,
+                            disk_tmp_dir: None,
+                            keep_disk: false,
+                            timeout,
+                            trace_startup: trace_start,
+                            gui_bridge: Some(gui_bridge),
+                        };
+                        let res = cowsh_vmm::cold_boot_and_run_with_net_policy(
+                            &kernel_bytes,
+                            Some(&initrd_bytes),
+                            ram_size,
+                            cpus,
+                            wake,
+                            io_cfg,
+                            &publish_bg,
+                            net_policy,
+                        )
+                        .map(|code| (code, None));
+                        let _ = done_tx.send(());
+                        res
+                    })?;
+            let gui_res = gui_host.run_event_loop(done_rx);
+            let vmm_res = vmm_handle
+                .join()
+                .map_err(|_| io::Error::other("GUI VMM worker thread panicked"))?;
+            gui_res.and(vmm_res)
+        } else {
+            let io_cfg = RunIo {
+                stdout: Box::new(io::stdout()),
+                stderr: Box::new(io::stderr()),
+                enable_stdin: true,
+                stdin_fd: None,
+                cancel_fds: Vec::new(),
+                signal_fd,
+                resize_fd,
+                cold_disk: effective_disk,
+                shared_dir: mount_shared_dir,
+                disk_tmp_dir: None,
+                keep_disk: false,
+                timeout,
+                trace_startup: trace_start,
+                gui_bridge: None,
+            };
+            cowsh_vmm::cold_boot_and_run_with_net_policy(
+                &kernel_bytes,
+                Some(&initrd_bytes),
+                ram_size,
+                cpus,
+                wake,
+                io_cfg,
+                &publish,
+                net_policy,
+            )
+            .map(|code| (code, None))
         }
-        let io_cfg = RunIo {
-            stdout: Box::new(io::stdout()),
-            stderr: Box::new(io::stderr()),
-            enable_stdin: true,
-            stdin_fd: None,
-            cancel_fds: Vec::new(),
-            signal_fd: Some(term.signal_fd()),
-            resize_fd: term.resize_fd(),
-            cold_disk: effective_disk,
-            shared_dir: mount_shared_dir,
-            disk_tmp_dir: None,
-            keep_disk: false,
-            timeout,
-            trace_startup: trace_start,
-        };
-        cowsh_vmm::cold_boot_and_run_with_net_policy(
-            &kernel_bytes,
-            Some(&initrd_bytes),
-            ram_size,
-            cpus,
-            wake,
-            io_cfg,
-            &publish,
-            net_policy,
-        )
-        .map(|code| (code, None))
     } else {
         let dir = store.snapshot(name)?;
         let runtime = cowsh_sdk::cowfile::read_runtime_config(&dir);
         let mut env = cowsh_vmm::collect_safe_env();
         if let Some(ref rt) = runtime {
             rt.merge_env(&mut env);
-        }
-        if let Some(ref disp) = gui_display {
-            env.retain(|e| !e.starts_with("DISPLAY="));
-            env.push(format!("DISPLAY={disp}"));
         }
         let mut effective_cmd = if !interactive {
             runtime
@@ -1095,41 +1129,87 @@ fn run_guest(
             }
             Ok((outcome.exit_code, None))
         } else {
-            let mut wake = make_wake_packet_with_net(mode, net_active, effective_cmd, rows, cols)?;
+            let mut wake =
+                make_wake_packet_with_flags(mode, net_active, gui, effective_cmd, rows, cols)?;
             wake.env = env;
-            let io_cfg = RunIo {
-                stdout: Box::new(io::stdout()),
-                stderr: Box::new(io::stderr()),
-                enable_stdin: true,
-                stdin_fd: None,
-                cancel_fds: Vec::new(),
-                signal_fd: Some(term.signal_fd()),
-                resize_fd: term.resize_fd(),
-                cold_disk: None,
-                shared_dir: mount_shared_dir,
-                disk_tmp_dir: Some(store.root().join("tmp")),
-                keep_disk: preserve_disk,
-                timeout,
-                trace_startup: trace_start,
+            let signal_fd = Some(term.signal_fd());
+            let resize_fd = term.resize_fd();
+            let tmp_dir = Some(store.root().join("tmp"));
+            let run_res = if gui {
+                let (gui_host, gui_bridge) = cowsh_sdk::GuiHost::new()?;
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let publish_bg = publish.clone();
+                let dir_bg = dir.clone();
+                let vmm_handle =
+                    thread::Builder::new()
+                        .name("cowsh-gui-vmm".into())
+                        .spawn(move || {
+                            let io_cfg = RunIo {
+                                stdout: Box::new(io::stdout()),
+                                stderr: Box::new(io::stderr()),
+                                enable_stdin: true,
+                                stdin_fd: None,
+                                cancel_fds: Vec::new(),
+                                signal_fd,
+                                resize_fd,
+                                cold_disk: None,
+                                shared_dir: mount_shared_dir,
+                                disk_tmp_dir: tmp_dir,
+                                keep_disk: preserve_disk,
+                                timeout,
+                                trace_startup: trace_start,
+                                gui_bridge: Some(gui_bridge),
+                            };
+                            let res = cowsh_vmm::thaw_and_run_with_net_policy(
+                                &dir_bg,
+                                wake,
+                                io_cfg,
+                                &publish_bg,
+                                net_policy,
+                            );
+                            let _ = done_tx.send(());
+                            res
+                        })?;
+                let gui_res = gui_host.run_event_loop(done_rx);
+                let vmm_res = vmm_handle
+                    .join()
+                    .map_err(|_| io::Error::other("GUI VMM worker thread panicked"))?;
+                gui_res.and(vmm_res)
+            } else {
+                let io_cfg = RunIo {
+                    stdout: Box::new(io::stdout()),
+                    stderr: Box::new(io::stderr()),
+                    enable_stdin: true,
+                    stdin_fd: None,
+                    cancel_fds: Vec::new(),
+                    signal_fd,
+                    resize_fd,
+                    cold_disk: None,
+                    shared_dir: mount_shared_dir,
+                    disk_tmp_dir: tmp_dir,
+                    keep_disk: preserve_disk,
+                    timeout,
+                    trace_startup: trace_start,
+                    gui_bridge: None,
+                };
+                cowsh_vmm::thaw_and_run_with_net_policy(&dir, wake, io_cfg, &publish, net_policy)
             };
-            cowsh_vmm::thaw_and_run_with_net_policy(&dir, wake, io_cfg, &publish, net_policy)
-                .and_then(|(code, preserved)| {
-                    if preserve_disk && preserved.is_none() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("snapshot `{name}` does not contain a base.ext4 disk"),
-                        ));
-                    }
-                    if keep_disk && let Some(ref path) = preserved {
-                        eprintln!("Preserved CoW disk clone at {}", path.display());
-                    }
-                    Ok((code, preserved))
-                })
+            run_res.and_then(|(code, preserved)| {
+                if preserve_disk && preserved.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("snapshot `{name}` does not contain a base.ext4 disk"),
+                    ));
+                }
+                if keep_disk && let Some(ref path) = preserved {
+                    eprintln!("Preserved CoW disk clone at {}", path.display());
+                }
+                Ok((code, preserved))
+            })
         }
     };
     term.restore()?;
     drop(term);
-    drop(gui_bridge);
     let (code, preserved_disk) = result?;
     if let Some((base_img, work_img, host_dir)) = vol_sync {
         let report = diff_ext4(&base_img, &work_img, false)?;

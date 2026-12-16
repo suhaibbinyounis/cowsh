@@ -12,7 +12,7 @@ keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Co
 
 - **Hardware isolation in milliseconds:** Every shell runs inside its own ARM64 Linux VM with `MAP_PRIVATE` Copy-on-Write memory and an APFS-cloned disk. Exit discards all mutations automatically.
 - **Real Linux distros and Cowfiles:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image. Build SHA-256 cached snapshots from a `Cowfile` or `Dockerfile` with `cowsh build`.
-- **Live macOS integration (`--mount`, `shim`, `ide`, `--gui`, `app`):** Live-mount host folders over `virtio-fs`, expose Linux tools on your macOS `PATH` via `cowsh shim`, open VS Code/Cursor/Zed via `cowsh ide`, forward X11 GUI apps via `--gui`, and generate Spotlight `.app` launchers via `cowsh app`.
+- **Live macOS integration (`--mount`, `shim`, `ide`, `--gui`, `app`):** Live-mount host folders over `virtio-fs`, expose Linux tools on your macOS `PATH` via `cowsh shim`, open VS Code/Cursor/Zed via `cowsh ide`, render Linux GUI apps in native macOS windows via `--gui` (no XQuartz), and generate Spotlight `.app` launchers via `cowsh app`.
 - **Parallel cross-distro testing:** Run a single test suite across multiple Linux distros concurrently with `cowsh matrix`, with isolated project copies and machine-readable JSON output.
 - **Embeddable Rust SDK & MCP:** Embed `cowsh-sdk` directly in Rust (`2.3 ms` pooled execution) or run `cowsh mcp` to give AI coding agents hardware-isolated Linux sandboxes.
 - **Zero-daemon default, optional warm pool:** Works standalone with zero background services (`12.8 ms` thaw), or attach the built-in `CWPL v4` worker pool for `6.7 ms` CLI execution (`2.3 ms` direct).
@@ -38,8 +38,8 @@ cowsh -s alpine -c "apk --version && uname -a"
 cowsh --mount .:/work -c "ls -la /work"
 cowsh shim add gcc -d debian && eval "$(cowsh shim path)"
 
-# 5. Run Linux X11 GUI apps or generate Spotlight macOS .app launchers
-cowsh -d debian --gui -c "xclock"
+# 5. Run Linux GUI apps in native macOS windows or generate Spotlight .app launchers
+cowsh -d debian --gui -c "weston-terminal"
 cowsh app sync debian
 
 # 6. Run your test suite across Alpine, Debian, and Ubuntu in parallel

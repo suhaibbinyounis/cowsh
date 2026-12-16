@@ -64,8 +64,8 @@ eval "$(cowsh shim path)"
 cowsh ide ssh-config --install
 cowsh ide up . -d debian --open cursor
 
-# Run Linux X11 GUI apps on macOS (via XQuartz) or generate Spotlight .app launchers
-cowsh -d debian --gui -c "xclock"
+# Run Linux GUI apps natively on macOS (built-in Wayland host, zero XQuartz) or generate Spotlight .app launchers
+cowsh -d debian --gui -c "weston-terminal"
 cowsh app sync debian
 
 # Run a command across multiple distros in parallel
@@ -78,7 +78,7 @@ cowsh matrix -d alpine,debian,ubuntu --copy .:/work -w /work -- "pytest -q"
 - **Live host directory mounts (`virtio-fs`):** Attach macOS project folders zero-copy into thawed or cold-booted guests with `--mount HOST:GUEST[:ro]`, with strict host root confinement and `:ro` enforcement.
 - **Transparent macOS `PATH` shims (`cowsh shim`):** Run Linux tools like `gcc`, `pytest`, or `strace` directly from your macOS shell with automatic `$PWD` `virtio-fs` mounting and host-to-guest path rewriting.
 - **IDE Remote-SSH bridges (`cowsh ide`):** Launch a `virtio-fs`-mounted Linux snapshot with auto-generated Ed25519 keys, localhost SSH forwarding, and one-command VS Code, Cursor, or Zed attachment.
-- **Linux X11 GUI forwarding & native `.app` launchers (`--gui`, `cowsh app`):** Bridge Linux X11 apps to macOS XQuartz over an in-process pure-Rust proxy (`DISPLAY=10.0.2.2:<D>`) and generate Spotlight-indexable macOS `.app` bundles under `~/Applications/cowsh Apps/`.
+- **Built-in Linux GUI windows & native `.app` launchers (`--gui`, `cowsh app`):** Run Linux Wayland (and Xwayland) GUI apps in native macOS windows (`NSWindow`) over `virtio-vsock` with zero external host software (no XQuartz), zero overhead on non-GUI runs, and Spotlight-indexable `.app` bundles under `~/Applications/cowsh Apps/`.
 - **Real Linux distros & OCI images:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with `cowsh distro create` (with verified persistent OCI layer caching and pure-Rust `ext4` packing).
 - **Multi-stage Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a SHA-256 cached microVM snapshot with `cowsh build -t myapp .`.
 - **Parallel cross-distro matrix:** Run one test suite across multiple distros concurrently with `cowsh matrix`, isolated project copies, `--fail-fast`, and `--json`.

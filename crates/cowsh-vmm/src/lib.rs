@@ -3,6 +3,7 @@ pub mod disk;
 pub mod exit;
 pub mod ext4;
 pub mod ext4_diff;
+pub mod gui_proto;
 pub mod layout;
 pub mod loader;
 pub mod memory;
@@ -45,8 +46,8 @@ use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
 use crate::protocol::{
     ExitPacket, MAILBOX_DOORBELL, MAILBOX_MAX_WAKE_BYTES, MAILBOX_PAGE_SIZE, MAILBOX_WAKE_OFFSET,
-    VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDIN, VS_FRAME_STDIN_EOF, VS_FRAME_WAKE, WakeMode,
-    WakePacket,
+    VS_FRAME_GUI_H2C, VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDIN, VS_FRAME_STDIN_EOF,
+    VS_FRAME_WAKE, WakeMode, WakePacket,
 };
 use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::snapshot::{
@@ -91,6 +92,16 @@ pub fn ticks_to_ms(ticks: u64) -> f64 {
     (ticks as f64) * (numer as f64 / denom as f64) / 1_000_000.0
 }
 
+/// Bidirectional bridge between a host GUI frontend and a running VM's `virtio-vsock` stream.
+pub struct GuiVmmBridge {
+    /// Guest -> Host encoded `GuiC2h` frames pushed by `VirtioVsock`.
+    pub c2h_tx: mpsc::Sender<Vec<u8>>,
+    /// Host -> Guest encoded `GuiH2c` frames drained by the VMM I/O pump.
+    pub h2c_rx: Receiver<Vec<u8>>,
+    /// Non-blocking pipe read-end signaled whenever a frame is pushed into `h2c_rx`.
+    pub h2c_notify_fd: RawFd,
+}
+
 pub struct RunIo {
     pub stdout: Box<dyn Write + Send>,
     pub stderr: Box<dyn Write + Send>,
@@ -99,6 +110,7 @@ pub struct RunIo {
     pub cancel_fds: Vec<RawFd>,
     pub signal_fd: Option<RawFd>,
     pub resize_fd: Option<RawFd>,
+    pub gui_bridge: Option<GuiVmmBridge>,
     pub cold_disk: Option<PathBuf>,
     pub shared_dir: Option<SharedDir>,
     pub disk_tmp_dir: Option<PathBuf>,
@@ -117,6 +129,7 @@ impl Default for RunIo {
             cancel_fds: Vec::new(),
             signal_fd: None,
             resize_fd: None,
+            gui_bridge: None,
             cold_disk: None,
             shared_dir: None,
             disk_tmp_dir: None,
@@ -132,6 +145,7 @@ enum GuestEvent {
     StdinEof,
     Signal(i32),
     Resize { rows: u16, cols: u16 },
+    GuiH2c(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -1053,6 +1067,9 @@ impl Machine {
                         buf[2..4].copy_from_slice(&cols.to_le_bytes());
                         dev.vsock.send_frame(VS_FRAME_RESIZE, &buf);
                     }
+                    GuestEvent::GuiH2c(bytes) => {
+                        dev.vsock.send_frame(VS_FRAME_GUI_H2C, &bytes);
+                    }
                 }
             }
             dev.vsock.outbound_len() >= 256 * 1024
@@ -1064,7 +1081,7 @@ impl Machine {
                 match ev {
                     GuestEvent::Stdin(bytes) => dev.uart0.push_rx(&bytes),
                     GuestEvent::StdinEof => dev.uart0.push_rx(&[0x04, 0x04]),
-                    GuestEvent::Signal(_) | GuestEvent::Resize { .. } => {}
+                    GuestEvent::Signal(_) | GuestEvent::Resize { .. } | GuestEvent::GuiH2c(_) => {}
                 }
             }
             dev.uart0.rx_len() >= MAX_UART_RX_QUEUE_BYTES
@@ -1646,6 +1663,7 @@ fn run_warm_setup_until_freeze(
         io_cfg.cancel_fds,
         io_cfg.signal_fd,
         io_cfg.resize_fd,
+        None,
         deadline,
         None,
     );
@@ -1818,6 +1836,23 @@ pub fn cold_boot_and_run_with_net_policy(
             .net
             .enable_nat_with_policy(publish, net_policy)?;
     }
+    let gui_h2c = if let Some(bridge) = io_cfg.gui_bridge {
+        if !vsock_active {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "--gui requires virtio-vsock guest support",
+            ));
+        }
+        machine
+            .devices
+            .lock()
+            .unwrap()
+            .vsock
+            .set_gui_sink(Some(bridge.c2h_tx));
+        Some((bridge.h2c_rx, bridge.h2c_notify_fd))
+    } else {
+        None
+    };
     inject_wake_packet(&mut machine, &wake, vsock_active)?;
     {
         let mut dev = machine.devices.lock().unwrap();
@@ -1838,11 +1873,13 @@ pub fn cold_boot_and_run_with_net_policy(
         io_cfg.cancel_fds,
         io_cfg.signal_fd,
         io_cfg.resize_fd,
+        gui_h2c,
         deadline,
         None,
     )?;
     {
         let mut dev = machine.devices.lock().unwrap();
+        dev.vsock.set_gui_sink(None);
         dev.blk.detach_and_flush()?;
         dev.fs.detach();
     }
@@ -2140,6 +2177,23 @@ impl PrewarmedVm {
                 ..StartupTrace::default()
             });
         }
+        let gui_h2c = if let Some(bridge) = io_cfg.gui_bridge {
+            if !self.vsock_active {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot does not have virtio-vsock enabled; re-freeze it with `cowsh freeze --force` or pass `--cold`",
+                ));
+            }
+            self.machine
+                .devices
+                .lock()
+                .unwrap()
+                .vsock
+                .set_gui_sink(Some(bridge.c2h_tx));
+            Some((bridge.h2c_rx, bridge.h2c_notify_fd))
+        } else {
+            None
+        };
         {
             let mut dev = self.machine.devices.lock().unwrap();
             if self.vsock_active {
@@ -2197,12 +2251,14 @@ impl PrewarmedVm {
             io_cfg.cancel_fds,
             io_cfg.signal_fd,
             io_cfg.resize_fd,
+            gui_h2c,
             deadline,
             self.trace.as_mut(),
         )?;
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
         {
             let mut dev = self.machine.devices.lock().unwrap();
+            dev.vsock.set_gui_sink(None);
             if self.preserved_disk_path.is_some() {
                 let _ = dev.blk.detach_and_flush();
             }
@@ -2342,6 +2398,7 @@ fn run_machine_session(
     cancel_fds: Vec<RawFd>,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
+    gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
@@ -2356,6 +2413,7 @@ fn run_machine_session(
         cancel_fds,
         signal_fd,
         resize_fd,
+        gui_h2c,
         deadline,
         trace,
     )? {
@@ -2383,6 +2441,7 @@ fn run_machine_session_internal(
     cancel_fds: Vec<RawFd>,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
+    gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<RunExit> {
@@ -2401,13 +2460,19 @@ fn run_machine_session_internal(
     let canceled = Arc::new(AtomicBool::new(false));
     let io_pending = Arc::new(AtomicBool::new(false));
     let has_cancel_fds = !cancel_fds.is_empty();
-    let mut pump = if enable_stdin || has_cancel_fds || signal_fd.is_some() || resize_fd.is_some() {
+    let mut pump = if enable_stdin
+        || has_cancel_fds
+        || signal_fd.is_some()
+        || resize_fd.is_some()
+        || gui_h2c.is_some()
+    {
         Some(StdinPump::start(
             &machine.vcpu_handles,
             enable_stdin.then(|| stdin_fd.unwrap_or(libc::STDIN_FILENO)),
             cancel_fds,
             signal_fd,
             resize_fd,
+            gui_h2c,
             Arc::clone(&canceled),
             Arc::clone(&io_pending),
             Arc::clone(&machine.wfi_wake),
@@ -2678,6 +2743,7 @@ impl StdinPump {
         cancel_fds: Vec<RawFd>,
         signal_fd: Option<RawFd>,
         resize_fd: Option<RawFd>,
+        gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
         canceled: Arc<AtomicBool>,
         io_pending: Arc<AtomicBool>,
         wfi_wake: Arc<WfiWake>,
@@ -2693,7 +2759,10 @@ impl StdinPump {
         }
         let shutdown_rd = fds[0];
         let shutdown_wr = fds[1];
-        let (sender, receiver) = if stdin_fd.is_some() || signal_fd.is_some() || resize_fd.is_some()
+        let (sender, receiver) = if stdin_fd.is_some()
+            || signal_fd.is_some()
+            || resize_fd.is_some()
+            || gui_h2c.is_some()
         {
             let (s, r) = mpsc::sync_channel(STDIN_CHANNEL_SLOTS);
             (Some(s), Some(r))
@@ -2708,6 +2777,7 @@ impl StdinPump {
                     stdin_fd,
                     signal_fd,
                     resize_fd,
+                    gui_h2c,
                     cancel_fds,
                     canceled,
                     io_pending,
@@ -2764,6 +2834,7 @@ fn stdin_and_cancel_loop(
     stdin_fd: Option<RawFd>,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
+    gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
     cancel_fds: Vec<RawFd>,
     canceled: Arc<AtomicBool>,
     io_pending: Arc<AtomicBool>,
@@ -2778,21 +2849,25 @@ fn stdin_and_cancel_loop(
     let mut sig_acc_len = 0usize;
     let mut win_acc = [0u8; 4];
     let mut win_acc_len = 0usize;
+    let (gui_rx, gui_notify_fd) = match gui_h2c {
+        Some((rx, fd)) => (Some(rx), Some(fd)),
+        None => (None, None),
+    };
 
-    let mut pollfds = Vec::with_capacity(4 + cancel_fds.len());
+    let mut pollfds = Vec::with_capacity(5 + cancel_fds.len());
     pollfds.push(libc::pollfd {
         fd: shutdown_rd,
         events: libc::POLLIN,
         revents: 0,
     });
-    for fd_opt in [stdin_fd, signal_fd, resize_fd] {
+    for fd_opt in [stdin_fd, signal_fd, resize_fd, gui_notify_fd] {
         pollfds.push(libc::pollfd {
             fd: fd_opt.unwrap_or(-1),
             events: if fd_opt.is_some() { libc::POLLIN } else { 0 },
             revents: 0,
         });
     }
-    let cancel_start = 4;
+    let cancel_start = 5;
     for fd in cancel_fds {
         pollfds.push(libc::pollfd {
             fd,
@@ -2885,6 +2960,43 @@ fn stdin_and_cancel_loop(
                 pollfds[3].events = 0;
             }
         }
+        if pollfds[4].fd >= 0
+            && pollfds[4].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            let mut tmp = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(pollfds[4].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+            if let Some(ref rx) = gui_rx {
+                let mut forwarded = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(frame) => {
+                            if let Some(ref tx) = sender
+                                && tx.send(GuestEvent::GuiH2c(frame)).is_err()
+                            {
+                                return;
+                            }
+                            forwarded = true;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            pollfds[4].fd = -1;
+                            pollfds[4].events = 0;
+                            break;
+                        }
+                    }
+                }
+                if forwarded {
+                    io_pending.store(true, Ordering::Release);
+                    wfi_wake.notify();
+                    let _ = primary_vcpu.request_exit();
+                }
+            }
+        }
         if pollfds[1].fd >= 0 && pollfds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             let sfd = pollfds[1].fd;
             let read = unsafe { libc::read(sfd, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -2944,12 +3056,23 @@ pub fn make_wake_packet(
     rows: u16,
     cols: u16,
 ) -> io::Result<WakePacket> {
-    make_wake_packet_with_net(mode, false, command, rows, cols)
+    make_wake_packet_with_flags(mode, false, false, command, rows, cols)
 }
 
 pub fn make_wake_packet_with_net(
     mode: WakeMode,
     net: bool,
+    command: String,
+    rows: u16,
+    cols: u16,
+) -> io::Result<WakePacket> {
+    make_wake_packet_with_flags(mode, net, false, command, rows, cols)
+}
+
+pub fn make_wake_packet_with_flags(
+    mode: WakeMode,
+    net: bool,
+    gui: bool,
     command: String,
     rows: u16,
     cols: u16,
@@ -2966,6 +3089,7 @@ pub fn make_wake_packet_with_net(
         unix_nsec,
         mode,
         net,
+        gui,
         rows,
         cols,
         command,

@@ -1,22 +1,14 @@
-//! Native macOS `.app` launchers (`cowsh app`) and X11 GUI display bridging (`--gui`).
+//! Native macOS `.app` launchers (`cowsh app`).
 //!
 //! `cowsh app sync` inspects FreeDesktop `.desktop` entries inside a frozen Linux snapshot
 //! and generates Spotlight-indexable macOS `.app` bundles under `~/Applications/cowsh Apps/`.
-//! For GUI apps, `GuiBridge` binds an ephemeral local TCP port (`127.0.0.1:6000 + D`) and
-//! bidirectionally proxies guest X11 connections (`DISPLAY=10.0.2.2:<D>`) to the host
-//! macOS XQuartz Unix domain socket (or TCP display), without requiring `nolisten_tcp = 0`.
+//! GUI apps launch with `cowsh --gui`, which uses cowsh's built-in Wayland-to-macOS window host.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,209 +23,6 @@ pub const APP_LAUNCHER_MARKER: &str = "# cowsh-app v1";
 /// Sentinel emitted between `.desktop` files during guest scan.
 const DESKTOP_SCAN_BEGIN: &str = "___COWSH_DESKTOP_BEGIN___";
 const DESKTOP_SCAN_END: &str = "___COWSH_DESKTOP_END___";
-
-/// Host X11 server target on macOS.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum X11Target {
-    /// Unix domain socket (e.g. macOS launchd XQuartz socket or `/tmp/.X11-unix/X0`).
-    Unix(PathBuf),
-    /// TCP display endpoint `(host, port)`.
-    Tcp(String, u16),
-}
-
-impl X11Target {
-    /// Human-readable description of the host X11 target.
-    pub fn display_label(&self) -> String {
-        match self {
-            X11Target::Unix(path) => path.display().to_string(),
-            X11Target::Tcp(host, port) => format!("{host}:{port}"),
-        }
-    }
-}
-
-/// Parses a `DISPLAY` string into an `X11Target`.
-pub fn parse_x11_display(raw: &str) -> Option<X11Target> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // macOS launchd XQuartz socket paths start with '/' (e.g. /private/tmp/com.apple.launchd.../org.xquartz:0)
-    if trimmed.starts_with('/') {
-        return Some(X11Target::Unix(PathBuf::from(trimmed)));
-    }
-    // Standard X11 DISPLAY syntax: [host]:display[.screen]
-    let (host, rest) = trimmed.split_once(':')?;
-    let disp_str = rest.split('.').next()?;
-    let disp_num: u16 = disp_str.parse().ok()?;
-    let port = 6000u16.checked_add(disp_num)?;
-    if host.is_empty() || host == "unix" {
-        let sock = PathBuf::from(format!("/tmp/.X11-unix/X{disp_num}"));
-        if sock.exists() || host == "unix" {
-            return Some(X11Target::Unix(sock));
-        }
-        return Some(X11Target::Tcp("127.0.0.1".to_owned(), port));
-    }
-    Some(X11Target::Tcp(host.to_owned(), port))
-}
-
-/// Resolves the active macOS X11 display target from `$DISPLAY` or `/tmp/.X11-unix/X0`.
-pub fn resolve_host_x11_target() -> io::Result<X11Target> {
-    if let Ok(display) = std::env::var("DISPLAY")
-        && let Some(target) = parse_x11_display(&display)
-    {
-        return Ok(target);
-    }
-    let fallback = PathBuf::from("/tmp/.X11-unix/X0");
-    if fallback.exists() {
-        return Ok(X11Target::Unix(fallback));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no host X11 display found (DISPLAY is unset and /tmp/.X11-unix/X0 does not exist). \
-         Install XQuartz (`brew install --cask xquartz`), start it (or log out/in for launchd activation), and retry.",
-    ))
-}
-
-/// In-process TCP-to-X11 proxy allowing a Linux guest (`DISPLAY=10.0.2.2:<D>`) to render
-/// windows on macOS XQuartz over cowsh's `10.0.2.2` host gateway without opening TCP on XQuartz.
-pub struct GuiBridge {
-    display_num: u16,
-    port: u16,
-    target: X11Target,
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl GuiBridge {
-    /// Starts a new X11 TCP-to-target bridge on `127.0.0.1:(6000 + D)` (`D` in `10..=99`).
-    pub fn start(target: X11Target) -> io::Result<Self> {
-        let mut bound: Option<(u16, u16, TcpListener)> = None;
-        for d in 10u16..=99u16 {
-            let port = 6000 + d;
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-                bound = Some((d, port, listener));
-                break;
-            }
-        }
-        let (display_num, port, listener) = bound.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "could not bind any local X11 bridge port in 127.0.0.1:6010..=6099",
-            )
-        })?;
-        listener.set_nonblocking(true)?;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let target_bg = target.clone();
-        let handle = thread::Builder::new()
-            .name(format!("cowsh-x11-bridge-{display_num}"))
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((client, _)) => {
-                            let _ = client.set_nonblocking(false);
-                            let t = target_bg.clone();
-                            let _ = thread::Builder::new().name("cowsh-x11-conn".into()).spawn(
-                                move || {
-                                    let _ = proxy_x11_connection(client, &t);
-                                },
-                            );
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })?;
-
-        Ok(Self {
-            display_num,
-            port,
-            target,
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    /// Guest `DISPLAY` environment value (`10.0.2.2:<display_num>`).
-    pub fn guest_display(&self) -> String {
-        format!("10.0.2.2:{}", self.display_num)
-    }
-
-    /// Host loopback port (`6000 + display_num`).
-    pub fn host_port(&self) -> u16 {
-        self.port
-    }
-
-    /// Display number `D` where `port == 6000 + D`.
-    pub fn display_num(&self) -> u16 {
-        self.display_num
-    }
-
-    /// Underlying host X11 target.
-    pub fn target(&self) -> &X11Target {
-        &self.target
-    }
-}
-
-impl Drop for GuiBridge {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn proxy_x11_connection(client: TcpStream, target: &X11Target) -> io::Result<()> {
-    let _ = client.set_nodelay(true);
-    match target {
-        X11Target::Unix(path) => {
-            let upstream = UnixStream::connect(path)?;
-            let mut c_rd = client.try_clone()?;
-            let mut c_wr = client;
-            let mut u_rd = upstream.try_clone()?;
-            let mut u_wr = upstream;
-            let t1 = thread::spawn(move || {
-                let _ = copy_stream(&mut c_rd, &mut u_wr);
-                let _ = u_wr.shutdown(std::net::Shutdown::Write);
-            });
-            let _ = copy_stream(&mut u_rd, &mut c_wr);
-            let _ = c_wr.shutdown(std::net::Shutdown::Write);
-            let _ = t1.join();
-            Ok(())
-        }
-        X11Target::Tcp(host, port) => {
-            let upstream = TcpStream::connect((host.as_str(), *port))?;
-            let _ = upstream.set_nodelay(true);
-            let mut c_rd = client.try_clone()?;
-            let mut c_wr = client;
-            let mut u_rd = upstream.try_clone()?;
-            let mut u_wr = upstream;
-            let t1 = thread::spawn(move || {
-                let _ = copy_stream(&mut c_rd, &mut u_wr);
-                let _ = u_wr.shutdown(std::net::Shutdown::Write);
-            });
-            let _ = copy_stream(&mut u_rd, &mut c_wr);
-            let _ = c_wr.shutdown(std::net::Shutdown::Write);
-            let _ = t1.join();
-            Ok(())
-        }
-    }
-}
-
-fn copy_stream(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<()> {
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
-        writer.write_all(&buf[..n])?;
-    }
-}
 
 /// Parsed FreeDesktop `.desktop` application entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -872,7 +661,6 @@ pub fn build_app_guest_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -938,26 +726,6 @@ mod tests {
         assert!(htop.terminal);
 
         assert_eq!(clean_desktop_exec("gimp-2.10 %% %U %i"), "gimp-2.10 %");
-    }
-
-    #[test]
-    fn resolves_x11_display_formats() {
-        assert_eq!(
-            parse_x11_display("/private/tmp/com.apple.launchd.abc/org.xquartz:0"),
-            Some(X11Target::Unix(PathBuf::from(
-                "/private/tmp/com.apple.launchd.abc/org.xquartz:0"
-            )))
-        );
-        assert_eq!(
-            parse_x11_display("127.0.0.1:2.0"),
-            Some(X11Target::Tcp("127.0.0.1".to_owned(), 6002))
-        );
-        assert_eq!(
-            parse_x11_display("unix:0"),
-            Some(X11Target::Unix(PathBuf::from("/tmp/.X11-unix/X0")))
-        );
-        assert_eq!(parse_x11_display(""), None);
-        assert_eq!(parse_x11_display("bogus"), None);
     }
 
     #[test]
@@ -1050,34 +818,5 @@ mod tests {
         assert!(root.join("RealApp.app").exists());
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn gui_bridge_relays_tcp_to_unix_socket() {
-        let dir = temp_dir("x11-bridge");
-        let sock_path = dir.join("X0");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 64];
-            let n = stream.read(&mut buf).unwrap();
-            stream.write_all(&buf[..n]).unwrap();
-        });
-
-        let bridge = GuiBridge::start(X11Target::Unix(sock_path.clone())).unwrap();
-        assert!(bridge.guest_display().starts_with("10.0.2.2:"));
-        assert_eq!(bridge.host_port(), 6000 + bridge.display_num());
-
-        let mut client = TcpStream::connect(("127.0.0.1", bridge.host_port())).unwrap();
-        client.write_all(b"x11-hello").unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).unwrap();
-        assert_eq!(resp, b"x11-hello");
-
-        server.join().unwrap();
-        drop(bridge);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2152,6 +2152,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         unix_nsec,
         mode: req.mode,
         net: req.net,
+        gui: false,
         rows: req.rows,
         cols: req.cols,
         command: req.command,
@@ -2179,6 +2180,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         keep_disk: false,
         timeout: req.timeout,
         trace_startup: trace_start,
+        gui_bridge: None,
     };
 
     match vm.run_traced(wake, io_cfg, "pool-thaw") {

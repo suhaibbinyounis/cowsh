@@ -88,4 +88,4 @@ cowsh uninstall --data-only
 ```
 
 > [!NOTE]
-> `cowsh uninstall` only untaps `suhaibbinyounis/tap` when no other formulae from that tap are installed, never removes third-party apps such as XQuartz, and does not edit `~/.zshrc` or `~/.bashrc` (if you added `eval "$(cowsh shim path)"` to your shell rc file, remove that line manually).
+> `cowsh uninstall` only untaps `suhaibbinyounis/tap` when no other formulae from that tap are installed, never removes third-party apps, and does not edit `~/.zshrc` or `~/.bashrc` (if you added `eval "$(cowsh shim path)"` to your shell rc file, remove that line manually).

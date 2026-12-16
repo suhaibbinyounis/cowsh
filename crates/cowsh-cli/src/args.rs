@@ -1905,7 +1905,7 @@ OPTIONS:
     -m, --memory MB       Guest RAM size in MiB (default: 128)
     --cpus N              Number of guest vCPUs (1..=8, default: 1; with `--cold` or `freeze`)
     --net                 Enable user-space NAT networking (`eth0` at 10.0.2.15, gateway 10.0.2.2)
-    --gui                 Bridge host XQuartz X11 display to guest `DISPLAY=10.0.2.2:<D>` (implies `--net`)
+    --gui                 Open Linux GUI apps in native macOS windows via built-in Wayland compositor (zero external setup)
     --net-allow RULE      Restrict NAT egress to allowed domains/IPs/CIDRs (blocks LAN/metadata; implies `--net`)
     -p, --publish H:G     Forward host localhost port H to guest port G (implies `--net`)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
