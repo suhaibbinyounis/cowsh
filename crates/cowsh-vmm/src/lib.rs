@@ -38,9 +38,9 @@ use crate::exit::{PsciHandler, RunExit, WfiWake, handle_exit};
 use crate::ext4::{create_ext4_image, validate_disk_size};
 use crate::layout::{
     GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE, VIRTIO_BLK_SPI,
-    VIRTIO_FS_BASE, VIRTIO_FS_INTID, VIRTIO_FS_SIZE, VIRTIO_FS_SPI, VIRTIO_NET_BASE,
-    VIRTIO_NET_SIZE, VIRTIO_NET_SPI, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI,
-    VSOCK_CONTROL_PORT,
+    VIRTIO_FS_BASE, VIRTIO_FS_SIZE, VIRTIO_FS_SPI, VIRTIO_NET_BASE, VIRTIO_NET_SIZE,
+    VIRTIO_NET_SPI, VIRTIO_SND_BASE, VIRTIO_SND_INTID, VIRTIO_SND_SIZE, VIRTIO_SND_SPI,
+    VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
 };
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
@@ -802,7 +802,7 @@ impl Machine {
         }
         let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
         if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= VIRTIO_FS_INTID
+            || spi_end <= VIRTIO_SND_INTID
             || params.vtimer_intid == 0
         {
             return Err(io::Error::new(
@@ -1003,6 +1003,7 @@ impl Machine {
             state.blk.as_ref(),
             state.net.as_ref(),
             state.fs.as_ref(),
+            state.snd.as_ref(),
         );
         self.mailbox_ipa = validated_mailbox_ipa(&self.memory, state.mailbox_ipa);
         Ok(())
@@ -1396,11 +1397,16 @@ pub fn boot_and_freeze_with_options(
         params,
         staged_disk.is_some(),
         true,
+        true,
         options.stdout,
         Box::new(io::sink()),
         Box::new(io::sink()),
     )?;
-    machine.devices.lock().unwrap().fs.advertise_idle();
+    {
+        let mut dev = machine.devices.lock().unwrap();
+        dev.fs.advertise_idle();
+        dev.snd.advertise_idle();
+    }
     if let Some((ref disk_path, disk_len)) = staged_disk {
         let disk_file = OpenOptions::new().read(true).write(true).open(disk_path)?;
         machine
@@ -1549,20 +1555,23 @@ fn capture_and_commit_snapshot(
 ) -> io::Result<SnapshotManifest> {
     let vcpus = machine.capture_vcpu_snapshots()?;
     let gic_state = machine.gic.save_state().map_err(io::Error::other)?;
-    let (mailbox_ipa, uart0, uart1, vsock, blk, net, fs) = {
+    let (mailbox_ipa, uart0, uart1, vsock, blk, net, fs, snd) = {
         let mut dev = machine.devices.lock().unwrap();
         dev.uart0.set_muted(false);
         dev.blk.flush_backing()?;
         dev.net.set_notify_fd(None);
         dev.net.disable_nat();
+        dev.snd.set_notify_fd(None);
         let mailbox_ipa =
             validated_mailbox_ipa(&machine.memory, dev.uart1.mailbox_ipa()).or(machine.mailbox_ipa);
         let vsock = (dev.uart1.vsock_ready() || dev.vsock.is_ready()).then(|| dev.vsock.snapshot());
         let blk = dev.blk.is_attached().then(|| dev.blk.snapshot());
         let net = dev.net.is_ready().then(|| dev.net.snapshot());
         let fs = dev.fs.is_ready().then(|| dev.fs.snapshot());
+        let snd = dev.snd.is_ready().then(|| dev.snd.snapshot());
         dev.blk.detach_and_flush()?;
         dev.fs.detach();
+        dev.snd.detach();
         (
             mailbox_ipa,
             dev.uart0.snapshot(),
@@ -1571,6 +1580,7 @@ fn capture_and_commit_snapshot(
             blk,
             net,
             fs,
+            snd,
         )
     };
     let state = SnapshotState::capture(
@@ -1585,6 +1595,7 @@ fn capture_and_commit_snapshot(
         blk,
         net,
         fs,
+        snd,
     );
     let (disk_file, disk_sha256, disk_size) = if let Some((disk_path, disk_len)) = staged_disk {
         (
@@ -1766,6 +1777,7 @@ pub fn cold_boot_and_run_with_net_policy(
     } else {
         None
     };
+    let attach_snd = wake.gui || io_cfg.gui_bridge.is_some();
     let (mut machine, loaded) = boot_machine(
         kernel_image,
         initrd,
@@ -1773,10 +1785,14 @@ pub fn cold_boot_and_run_with_net_policy(
         vcpu_count,
         cold_disk.is_some(),
         io_cfg.shared_dir.is_some(),
+        attach_snd,
         io_cfg.stdout,
         Box::new(io::sink()),
         io_cfg.stderr,
     )?;
+    if attach_snd {
+        machine.devices.lock().unwrap().snd.advertise_idle();
+    }
     if let Some((disk_file, disk_len)) = cold_disk {
         machine
             .devices
@@ -1843,12 +1859,9 @@ pub fn cold_boot_and_run_with_net_policy(
                 "--gui requires virtio-vsock guest support",
             ));
         }
-        machine
-            .devices
-            .lock()
-            .unwrap()
-            .vsock
-            .set_gui_sink(Some(bridge.c2h_tx));
+        let mut dev = machine.devices.lock().unwrap();
+        dev.vsock.set_gui_sink(Some(bridge.c2h_tx));
+        dev.snd.enable_audio();
         Some((bridge.h2c_rx, bridge.h2c_notify_fd))
     } else {
         None
@@ -1880,6 +1893,8 @@ pub fn cold_boot_and_run_with_net_policy(
     {
         let mut dev = machine.devices.lock().unwrap();
         dev.vsock.set_gui_sink(None);
+        dev.snd.set_notify_fd(None);
+        dev.snd.detach();
         dev.blk.detach_and_flush()?;
         dev.fs.detach();
     }
@@ -1894,6 +1909,7 @@ fn boot_machine(
     vcpu_count: u32,
     attach_blk: bool,
     attach_fs: bool,
+    attach_snd: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
@@ -1907,6 +1923,7 @@ fn boot_machine(
         params,
         attach_blk,
         attach_fs,
+        attach_snd,
         uart_stdout,
         vsock_stdout,
         vsock_stderr,
@@ -1922,6 +1939,7 @@ fn boot_machine_with_params(
     params: cowsh_hv::GicParams,
     attach_blk: bool,
     attach_fs: bool,
+    attach_snd: bool,
     uart_stdout: Box<dyn Write + Send>,
     vsock_stdout: Box<dyn Write + Send>,
     vsock_stderr: Box<dyn Write + Send>,
@@ -1953,6 +1971,13 @@ fn boot_machine_with_params(
             base: VIRTIO_FS_BASE,
             size: VIRTIO_FS_SIZE,
             spi: VIRTIO_FS_SPI,
+        });
+    }
+    if attach_snd {
+        active_slots.push(VirtioMmioSlot {
+            base: VIRTIO_SND_BASE,
+            size: VIRTIO_SND_SIZE,
+            spi: VIRTIO_SND_SPI,
         });
     }
     let loaded = load_linux_and_fdt(
@@ -2184,12 +2209,9 @@ impl PrewarmedVm {
                     "snapshot does not have virtio-vsock enabled; re-freeze it with `cowsh freeze --force` or pass `--cold`",
                 ));
             }
-            self.machine
-                .devices
-                .lock()
-                .unwrap()
-                .vsock
-                .set_gui_sink(Some(bridge.c2h_tx));
+            let mut dev = self.machine.devices.lock().unwrap();
+            dev.vsock.set_gui_sink(Some(bridge.c2h_tx));
+            dev.snd.enable_audio();
             Some((bridge.h2c_rx, bridge.h2c_notify_fd))
         } else {
             None
@@ -2259,6 +2281,8 @@ impl PrewarmedVm {
         {
             let mut dev = self.machine.devices.lock().unwrap();
             dev.vsock.set_gui_sink(None);
+            dev.snd.set_notify_fd(None);
+            dev.snd.detach();
             if self.preserved_disk_path.is_some() {
                 let _ = dev.blk.detach_and_flush();
             }
@@ -2457,6 +2481,18 @@ fn run_machine_session_internal(
     } else {
         None
     };
+    let snd_active = gui_h2c.is_some();
+    let mut snd_pump = if snd_active {
+        Some(SndPump::start(
+            &machine.vcpu_handles,
+            Arc::clone(&machine.gic),
+            Arc::clone(&machine.devices),
+            Arc::clone(&machine.memory),
+            Arc::clone(&machine.wfi_wake),
+        )?)
+    } else {
+        None
+    };
     let canceled = Arc::new(AtomicBool::new(false));
     let io_pending = Arc::new(AtomicBool::new(false));
     let has_cancel_fds = !cancel_fds.is_empty();
@@ -2493,6 +2529,9 @@ fn run_machine_session_internal(
     );
     if let Some(ref mut p) = pump {
         p.stop_and_join();
+    }
+    if let Some(ref mut sp) = snd_pump {
+        sp.stop_and_join();
     }
     if let Some(ref mut np) = net_pump {
         np.stop_and_join();
@@ -2665,6 +2704,177 @@ fn net_poll_loop(
             let _ = dev.net.poll_backend(&memory);
             let _ = dev.sync_irqs(&gic);
             dev.net.irq_pending()
+        };
+        if should_wake {
+            wfi_wake.notify();
+            let _ = VcpuHandle::request_exit_many(&vcpus);
+        }
+    }
+}
+
+struct SndPump {
+    devices: Arc<Mutex<DeviceBus>>,
+    shutdown_wr: RawFd,
+    notify_wr: RawFd,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SndPump {
+    fn start(
+        vcpus: &[VcpuHandle],
+        gic: Arc<Gic>,
+        devices: Arc<Mutex<DeviceBus>>,
+        memory: Arc<GuestMemory>,
+        wfi_wake: Arc<WfiWake>,
+    ) -> io::Result<Self> {
+        let mut shutdown = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(shutdown.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut notify = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(notify.as_mut_ptr()) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(shutdown[0]);
+                libc::close(shutdown[1]);
+            }
+            return Err(err);
+        }
+        for fd in [shutdown[0], shutdown[1], notify[0], notify[1]] {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        for fd in [notify[0], notify[1]] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 {
+                unsafe {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+
+        let shutdown_rd = shutdown[0];
+        let shutdown_wr = shutdown[1];
+        let notify_rd = notify[0];
+        let notify_wr = notify[1];
+        devices.lock().unwrap().snd.set_notify_fd(Some(notify_wr));
+
+        let vcpu_handles = vcpus.to_vec();
+        let dev_ref = Arc::clone(&devices);
+        let handle = match thread::Builder::new()
+            .name("cowsh-snd-poll".to_owned())
+            .spawn(move || {
+                snd_poll_loop(
+                    shutdown_rd,
+                    notify_rd,
+                    vcpu_handles,
+                    gic,
+                    dev_ref,
+                    memory,
+                    wfi_wake,
+                );
+                unsafe {
+                    libc::close(shutdown_rd);
+                    libc::close(notify_rd);
+                }
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                devices.lock().unwrap().snd.set_notify_fd(None);
+                unsafe {
+                    libc::close(shutdown_rd);
+                    libc::close(shutdown_wr);
+                    libc::close(notify_rd);
+                    libc::close(notify_wr);
+                }
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            devices,
+            shutdown_wr,
+            notify_wr,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop_and_join(&mut self) {
+        self.devices.lock().unwrap().snd.set_notify_fd(None);
+        if self.shutdown_wr >= 0 {
+            let byte = [1u8];
+            unsafe {
+                let _ = libc::write(self.shutdown_wr, byte.as_ptr().cast(), 1);
+                libc::close(self.shutdown_wr);
+            }
+            self.shutdown_wr = -1;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if self.notify_wr >= 0 {
+            unsafe {
+                libc::close(self.notify_wr);
+            }
+            self.notify_wr = -1;
+        }
+    }
+}
+
+impl Drop for SndPump {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn snd_poll_loop(
+    shutdown_rd: RawFd,
+    notify_rd: RawFd,
+    vcpus: Vec<VcpuHandle>,
+    gic: Arc<Gic>,
+    devices: Arc<Mutex<DeviceBus>>,
+    memory: Arc<GuestMemory>,
+    wfi_wake: Arc<WfiWake>,
+) {
+    let mut pollfds = [
+        libc::pollfd {
+            fd: shutdown_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: notify_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut trash = [0u8; 64];
+    loop {
+        pollfds[0].revents = 0;
+        pollfds[1].revents = 0;
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 50) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if pollfds[0].revents != 0 {
+            break;
+        }
+        if pollfds[1].revents != 0 {
+            loop {
+                let n = unsafe { libc::read(notify_rd, trash.as_mut_ptr().cast(), trash.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+        let should_wake = {
+            let mut dev = devices.lock().unwrap();
+            let _ = dev.snd.poll_completions(&memory);
+            let _ = dev.sync_irqs(&gic);
+            dev.snd.irq_pending()
         };
         if should_wake {
             wfi_wake.notify();

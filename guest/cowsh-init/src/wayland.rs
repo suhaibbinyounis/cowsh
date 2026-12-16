@@ -37,6 +37,7 @@ const C2H_FRAME_STRIP: u8 = 3;
 const C2H_FRAME_COMMIT: u8 = 4;
 const C2H_DESTROY_WINDOW: u8 = 5;
 const C2H_CLIPBOARD_SET: u8 = 6;
+const C2H_SET_FULLSCREEN: u8 = 7;
 
 // Host -> Guest opcodes (must match crates/cowsh-vmm/src/gui_proto.rs)
 const H2C_CONFIGURE: u8 = 1;
@@ -799,7 +800,8 @@ impl WaylandServer {
                 else {
                     return;
                 };
-                self.send_toplevel_configure(id, w, h, focused != 0);
+                let fullscreen = r.u8().unwrap_or(0) != 0;
+                self.send_toplevel_configure(id, w, h, focused != 0, fullscreen);
             }
             H2C_CLOSE_WINDOW => {
                 let Some(id) = r.u32() else { return };
@@ -1085,11 +1087,11 @@ impl WaylandServer {
                                 geo.string("macOS Display");
                                 geo.i32(0); // normal transform
                                 c.push_event(new_id, 0, &geo.buf);
-                                // wl_output.mode(flags, width, height, refresh)
+                                // wl_output.mode(flags, width, height, refresh) in physical pixels
                                 let mut mode = WlWriter::new();
                                 mode.u32(3); // current | preferred
-                                mode.i32(disp_w as i32);
-                                mode.i32(disp_h as i32);
+                                mode.i32((disp_w.saturating_mul(disp_scale)) as i32);
+                                mode.i32((disp_h.saturating_mul(disp_scale)) as i32);
                                 mode.i32(60_000);
                                 c.push_event(new_id, 1, &mode.buf);
                                 // wl_output.scale(factor)
@@ -1583,6 +1585,20 @@ impl WaylandServer {
                         tl.app_id = app_id;
                     }
                 }
+                11 | 12 => {
+                    // set_fullscreen(output) / unset_fullscreen()
+                    let fullscreen = opcode == 11;
+                    let host_wid = self.clients.get(&cid).and_then(|c| {
+                        let tl = c.toplevels.get(&obj_id)?;
+                        c.surfaces
+                            .get(&tl.surface_id)
+                            .and_then(|s| s.host_window_id)
+                    });
+                    if let Some(wid) = host_wid {
+                        let payload = encode_c2h_set_fullscreen(wid, fullscreen);
+                        let _ = write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &payload);
+                    }
+                }
                 _ => {}
             },
             ObjectKind::XdgPopup => {
@@ -1972,15 +1988,18 @@ impl WaylandServer {
                     .checked_mul(root.height as usize)?
                     .checked_mul(4)?;
                 if root.width > 0 && root.height > 0 && root.pixels.len() == expected {
-                    Some((root.width, root.height))
+                    Some((root.width, root.height, root.buffer_scale.clamp(1, 4) as u8))
                 } else {
                     None
                 }
             });
-            let Some((w, h)) = dims else {
+            let Some((w, h, scale)) = dims else {
                 continue;
             };
-            let Some(wid) = self.ensure_host_window(cid, root_id, w, h, vsock_fd)? else {
+            let logical_w = (w / u32::from(scale)).max(1);
+            let logical_h = (h / u32::from(scale)).max(1);
+            let Some(wid) = self.ensure_host_window(cid, root_id, logical_w, logical_h, vsock_fd)?
+            else {
                 continue;
             };
             let Some(bgra) = self
@@ -2016,7 +2035,7 @@ impl WaylandServer {
                     encode_c2h_frame_strip(wid, w, h, y, strip_h, &bgra[start..end]);
                 write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &strip_payload)?;
             }
-            let commit_payload = encode_c2h_frame_commit(wid, w, h);
+            let commit_payload = encode_c2h_frame_commit(wid, w, h, scale);
             write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &commit_payload)?;
         }
         Ok(())
@@ -2054,12 +2073,6 @@ impl WaylandServer {
             .and_then(|c| c.surfaces.get(&surface_id))
             .and_then(|s| s.host_window_id);
         if let Some(wid) = existing {
-            if let Some(c) = self.clients.get_mut(&cid)
-                && let Some(s) = c.surfaces.get_mut(&surface_id)
-            {
-                s.width = w;
-                s.height = h;
-            }
             return Ok(Some(wid));
         }
 
@@ -2114,8 +2127,6 @@ impl WaylandServer {
             && let Some(s) = c.surfaces.get_mut(&surface_id)
         {
             s.host_window_id = Some(wid);
-            s.width = w;
-            s.height = h;
         }
         self.windows.insert(
             wid,
@@ -2145,7 +2156,14 @@ impl WaylandServer {
         Ok(Some(wid))
     }
 
-    fn send_toplevel_configure(&mut self, wid: u32, w: u32, h: u32, focused: bool) {
+    fn send_toplevel_configure(
+        &mut self,
+        wid: u32,
+        w: u32,
+        h: u32,
+        focused: bool,
+        fullscreen: bool,
+    ) {
         let Some(owner) = self.windows.get(&wid) else {
             return;
         };
@@ -2156,11 +2174,14 @@ impl WaylandServer {
                 let mut ev = WlWriter::new();
                 ev.i32(w as i32);
                 ev.i32(h as i32);
-                if focused {
-                    ev.array(&4u32.to_ne_bytes()); // XDG_TOPLEVEL_STATE_ACTIVATED
-                } else {
-                    ev.array(&[]);
+                let mut states = Vec::with_capacity(8);
+                if fullscreen {
+                    states.extend_from_slice(&2u32.to_ne_bytes()); // XDG_TOPLEVEL_STATE_FULLSCREEN
                 }
+                if focused {
+                    states.extend_from_slice(&4u32.to_ne_bytes()); // XDG_TOPLEVEL_STATE_ACTIVATED
+                }
+                ev.array(&states);
                 c.push_event(tl, 0, &ev.buf);
             }
             c.push_event(xdg_id, 0, &serial.to_ne_bytes());
@@ -3005,12 +3026,13 @@ fn encode_c2h_frame_strip(
     out
 }
 
-fn encode_c2h_frame_commit(id: u32, width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(13);
+fn encode_c2h_frame_commit(id: u32, width: u32, height: u32, scale: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14);
     out.push(C2H_FRAME_COMMIT);
     out.extend_from_slice(&id.to_le_bytes());
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
+    out.push(scale.max(1));
     out
 }
 
@@ -3025,6 +3047,14 @@ fn encode_c2h_clipboard_set(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + text.len());
     out.push(C2H_CLIPBOARD_SET);
     push_rpc_str(&mut out, text);
+    out
+}
+
+fn encode_c2h_set_fullscreen(id: u32, fullscreen: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6);
+    out.push(C2H_SET_FULLSCREEN);
+    out.extend_from_slice(&id.to_le_bytes());
+    out.push(u8::from(fullscreen));
     out
 }
 

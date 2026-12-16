@@ -5,6 +5,7 @@ pub mod virtio_blk;
 pub mod virtio_fs;
 pub mod virtio_net;
 pub mod virtio_queue;
+pub mod virtio_snd;
 pub mod virtio_vsock;
 
 use std::io;
@@ -14,8 +15,8 @@ use cowsh_hv::Gic;
 use crate::layout::{
     UART0_BASE, UART0_INTID, UART0_SIZE, UART1_BASE, UART1_INTID, UART1_SIZE, VIRTIO_BLK_BASE,
     VIRTIO_BLK_INTID, VIRTIO_BLK_SIZE, VIRTIO_FS_BASE, VIRTIO_FS_INTID, VIRTIO_FS_SIZE,
-    VIRTIO_NET_BASE, VIRTIO_NET_INTID, VIRTIO_NET_SIZE, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_INTID,
-    VIRTIO_VSOCK_SIZE,
+    VIRTIO_NET_BASE, VIRTIO_NET_INTID, VIRTIO_NET_SIZE, VIRTIO_SND_BASE, VIRTIO_SND_INTID,
+    VIRTIO_SND_SIZE, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_INTID, VIRTIO_VSOCK_SIZE,
 };
 use crate::memory::GuestMemory;
 use control::ControlUart;
@@ -23,6 +24,7 @@ use pl011::{Pl011, Pl011State};
 use virtio_blk::{VirtioBlk, VirtioBlkSnapshot};
 use virtio_fs::{VirtioFs, VirtioFsSnapshot};
 use virtio_net::{VirtioNet, VirtioNetSnapshot};
+use virtio_snd::{VirtioSnd, VirtioSndSnapshot};
 use virtio_vsock::{VirtioVsock, VirtioVsockSnapshot};
 
 pub trait MmioDevice {
@@ -37,12 +39,14 @@ pub struct DeviceBus {
     pub blk: VirtioBlk,
     pub net: VirtioNet,
     pub fs: VirtioFs,
+    pub snd: VirtioSnd,
     uart0_irq_level: bool,
     uart1_irq_level: bool,
     vsock_irq_level: bool,
     blk_irq_level: bool,
     net_irq_level: bool,
     fs_irq_level: bool,
+    snd_irq_level: bool,
 }
 
 impl DeviceBus {
@@ -58,12 +62,14 @@ impl DeviceBus {
             blk: VirtioBlk::new(),
             net: VirtioNet::new(),
             fs: VirtioFs::new(),
+            snd: VirtioSnd::new(),
             uart0_irq_level: false,
             uart1_irq_level: false,
             vsock_irq_level: false,
             blk_irq_level: false,
             net_irq_level: false,
             fs_irq_level: false,
+            snd_irq_level: false,
         }
     }
 
@@ -83,6 +89,8 @@ impl DeviceBus {
             Some(self.net.read(ipa - VIRTIO_NET_BASE, size))
         } else if ipa >= VIRTIO_FS_BASE && end < VIRTIO_FS_BASE + VIRTIO_FS_SIZE {
             Some(self.fs.read(ipa - VIRTIO_FS_BASE, size))
+        } else if ipa >= VIRTIO_SND_BASE && end < VIRTIO_SND_BASE + VIRTIO_SND_SIZE {
+            Some(self.snd.read(ipa - VIRTIO_SND_BASE, size))
         } else {
             None
         }
@@ -110,6 +118,9 @@ impl DeviceBus {
         } else if ipa >= VIRTIO_FS_BASE && end < VIRTIO_FS_BASE + VIRTIO_FS_SIZE {
             self.fs.write(ipa - VIRTIO_FS_BASE, size, value);
             true
+        } else if ipa >= VIRTIO_SND_BASE && end < VIRTIO_SND_BASE + VIRTIO_SND_SIZE {
+            self.snd.write(ipa - VIRTIO_SND_BASE, size, value);
+            true
         } else {
             false
         }
@@ -135,6 +146,9 @@ impl DeviceBus {
         }
         if self.fs.has_pending_work() {
             self.fs.process(mem)?;
+        }
+        if self.snd.has_pending_work() {
+            self.snd.process(mem)?;
         }
         Ok(())
     }
@@ -170,6 +184,11 @@ impl DeviceBus {
             gic.set_spi(VIRTIO_FS_INTID, lvl_fs)?;
             self.fs_irq_level = lvl_fs;
         }
+        let lvl_snd = self.snd.irq_pending();
+        if lvl_snd != self.snd_irq_level {
+            gic.set_spi(VIRTIO_SND_INTID, lvl_snd)?;
+            self.snd_irq_level = lvl_snd;
+        }
         Ok(())
     }
 
@@ -186,6 +205,8 @@ impl DeviceBus {
         gic.set_spi(VIRTIO_NET_INTID, self.net_irq_level)?;
         self.fs_irq_level = self.fs.irq_pending();
         gic.set_spi(VIRTIO_FS_INTID, self.fs_irq_level)?;
+        self.snd_irq_level = self.snd.irq_pending();
+        gic.set_spi(VIRTIO_SND_INTID, self.snd_irq_level)?;
         Ok(())
     }
 
@@ -196,8 +217,10 @@ impl DeviceBus {
             || self.blk.irq_pending()
             || self.net.irq_pending()
             || self.fs.irq_pending()
+            || self.snd.irq_pending()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_state(
         &mut self,
         uart0: Pl011State,
@@ -206,6 +229,7 @@ impl DeviceBus {
         blk: Option<&VirtioBlkSnapshot>,
         net: Option<&VirtioNetSnapshot>,
         fs: Option<&VirtioFsSnapshot>,
+        snd: Option<&VirtioSndSnapshot>,
     ) {
         self.uart0.restore(uart0);
         self.uart1.uart.restore(uart1);
@@ -228,6 +252,11 @@ impl DeviceBus {
             self.fs.restore(f);
         } else {
             self.fs.disable();
+        }
+        if let Some(s) = snd {
+            self.snd.restore(s);
+        } else {
+            self.snd.disable();
         }
     }
 }

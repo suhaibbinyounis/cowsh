@@ -52,6 +52,12 @@ pub const VIRTIO_FS_SIZE: u64 = VIRTIO_MMIO_SLOT_SIZE;
 pub const VIRTIO_FS_SPI: u32 = VIRTIO_MMIO_SPI_BASE + 3;
 pub const VIRTIO_FS_INTID: u32 = 32 + VIRTIO_FS_SPI; // 51
 
+/// VirtIO-snd device in MMIO slot 4 (SPI 20, INTID 52).
+pub const VIRTIO_SND_BASE: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_SLOT_SIZE;
+pub const VIRTIO_SND_SIZE: u64 = VIRTIO_MMIO_SLOT_SIZE;
+pub const VIRTIO_SND_SPI: u32 = VIRTIO_MMIO_SPI_BASE + 4;
+pub const VIRTIO_SND_INTID: u32 = 32 + VIRTIO_SND_SPI; // 52
+
 /// Guest RAM base IPA and default size (128 MB).
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const DEFAULT_RAM_SIZE: usize = 128 * 1024 * 1024;

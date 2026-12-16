@@ -281,6 +281,9 @@ mod macos {
     #[link(name = "Foundation", kind = "framework")]
     unsafe extern "C" {}
 
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {}
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
@@ -331,6 +334,7 @@ mod macos {
     const NS_WINDOW_STYLE_CLOSABLE: NSUInteger = 1 << 1;
     const NS_WINDOW_STYLE_MINIATURIZABLE: NSUInteger = 1 << 2;
     const NS_WINDOW_STYLE_RESIZABLE: NSUInteger = 1 << 3;
+    const NS_WINDOW_STYLE_FULL_SCREEN: NSUInteger = 1 << 14;
 
     // NSWindowCollectionBehavior constants
     const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: NSUInteger = 1 << 7;
@@ -414,6 +418,12 @@ mod macos {
 
     unsafe fn msg1_void_usize(obj: Id, s: Sel, a1: NSUInteger) {
         let f: unsafe extern "C" fn(Id, Sel, NSUInteger) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1) };
+    }
+
+    unsafe fn msg1_void_f64(obj: Id, s: Sel, a1: CGFloat) {
+        let f: unsafe extern "C" fn(Id, Sel, CGFloat) =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, a1) };
     }
@@ -502,9 +512,11 @@ mod macos {
         height: u32,
         frame_width: u32,
         frame_height: u32,
+        frame_scale: u8,
         pixels: Vec<u8>,
-        pending_present: Option<(u32, u32)>,
+        pending_present: Option<(u32, u32, u8)>,
         focused: bool,
+        fullscreen: bool,
         pressed_buttons: u8,
     }
 
@@ -530,12 +542,12 @@ mod macos {
             let main_screen = msg0_id(cls(c"NSScreen"), sel(c"mainScreen"));
             if !main_screen.is_null() {
                 let frame = msg0_rect(main_screen, sel(c"frame"));
-                // Advertise 1x logical scale so software-rendered guest apps draw 1:1
-                // with macOS points (4x fewer pixels over vsock and exact pointer coords).
+                let backing_scale = msg0_f64(main_screen, sel(c"backingScaleFactor"));
+                let scale = (backing_scale.round() as u32).clamp(1, 2);
                 host.send_h2c(&GuiH2c::DisplayInfo {
                     width: (frame.size.width as u32).max(640),
                     height: (frame.size.height as u32).max(480),
-                    scale: 1,
+                    scale,
                 });
             }
 
@@ -565,7 +577,7 @@ mod macos {
 
                 // 1. Drain a bounded batch of guest -> host GUI commands so
                 // AppKit NSEvent pumping is never starved under heavy frame bursts.
-                const MAX_C2H_PER_TICK: usize = 64;
+                const MAX_C2H_PER_TICK: usize = 256;
                 let mut c2h_count = 0usize;
                 while c2h_count < MAX_C2H_PER_TICK
                     && let Ok(raw) = host.c2h_rx.try_recv()
@@ -690,9 +702,11 @@ mod macos {
                                         height: init_h,
                                         frame_width: w,
                                         frame_height: h,
+                                        frame_scale: 1,
                                         pixels: vec![0u8; (w as usize) * (h as usize) * 4],
                                         pending_present: None,
                                         focused: !is_popup,
+                                        fullscreen: false,
                                         pressed_buttons: 0,
                                     },
                                 );
@@ -704,6 +718,7 @@ mod macos {
                                             width: init_w,
                                             height: init_h,
                                             focused: true,
+                                            fullscreen: false,
                                         });
                                     }
                                 }
@@ -737,12 +752,17 @@ mod macos {
                                 }
                             }
                         }
-                        GuiC2h::FrameCommit { id, width, height } => {
+                        GuiC2h::FrameCommit {
+                            id,
+                            width,
+                            height,
+                            scale,
+                        } => {
                             if let Some(win) = windows.get_mut(&id)
                                 && width > 0
                                 && height > 0
                             {
-                                win.pending_present = Some((width, height));
+                                win.pending_present = Some((width, height, scale.max(1)));
                             }
                         }
                         GuiC2h::DestroyWindow { id } => {
@@ -768,12 +788,28 @@ mod macos {
                                 last_pb_count = msg0_isize(pasteboard, sel(c"changeCount"));
                             }
                         }
+                        GuiC2h::SetFullscreen { id, fullscreen } => {
+                            if let Some(win) = windows.get(&id)
+                                && !win.is_popup
+                            {
+                                let is_fs = (msg0_usize(win.ns_window, sel(c"styleMask"))
+                                    & NS_WINDOW_STYLE_FULL_SCREEN)
+                                    != 0;
+                                if is_fs != fullscreen {
+                                    msg1_void_id(
+                                        win.ns_window,
+                                        sel(c"toggleFullScreen:"),
+                                        std::ptr::null_mut(),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
 
                 // Present at most one coalesced CGImage per dirty window per tick.
                 for win in windows.values_mut() {
-                    let Some((width, height)) = win.pending_present.take() else {
+                    let Some((width, height, scale)) = win.pending_present.take() else {
                         continue;
                     };
                     if win.content_view.is_null() {
@@ -785,6 +821,7 @@ mod macos {
                     }
                     win.frame_width = width;
                     win.frame_height = height;
+                    win.frame_scale = scale;
                     let cf_data = CFDataCreate(
                         std::ptr::null(),
                         win.pixels.as_ptr(),
@@ -804,13 +841,26 @@ mod macos {
                                     | K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST,
                                 provider,
                                 std::ptr::null(),
-                                false,
+                                true,
                                 K_CG_RENDERING_INTENT_DEFAULT,
                             );
                             if !img.is_null() {
                                 let layer = msg0_id(win.content_view, sel(c"layer"));
                                 if !layer.is_null() {
+                                    let cat = cls(c"CATransaction");
+                                    if !cat.is_null() {
+                                        msg0_void(cat, sel(c"begin"));
+                                        msg1_void_bool(cat, sel(c"setDisableActions:"), true);
+                                    }
+                                    msg1_void_f64(
+                                        layer,
+                                        sel(c"setContentsScale:"),
+                                        f64::from(scale),
+                                    );
                                     msg1_void_id(layer, sel(c"setContents:"), img);
+                                    if !cat.is_null() {
+                                        msg0_void(cat, sel(c"commit"));
+                                    }
                                 }
                                 CGImageRelease(img);
                             }
@@ -944,13 +994,14 @@ mod macos {
                             let bounds = msg0_rect(win.content_view, sel(c"bounds"));
                             let view_x = view_pt.x - bounds.origin.x;
                             let view_y = bounds.origin.y + bounds.size.height - view_pt.y;
+                            let scale = u32::from(win.frame_scale.max(1));
                             scale_pointer_to_frame(
                                 view_x,
                                 view_y,
                                 bounds.size.width,
                                 bounds.size.height,
-                                win.frame_width,
-                                win.frame_height,
+                                (win.frame_width / scale).max(1),
+                                (win.frame_height / scale).max(1),
                             )
                         };
 
@@ -1160,14 +1211,20 @@ mod macos {
                             let bounds = msg0_rect(win.content_view, sel(c"bounds"));
                             let cur_w = (bounds.size.width.round() as u32).max(1);
                             let cur_h = (bounds.size.height.round() as u32).max(1);
-                            if cur_w != win.width || cur_h != win.height {
+                            let is_fs = (msg0_usize(win.ns_window, sel(c"styleMask"))
+                                & NS_WINDOW_STYLE_FULL_SCREEN)
+                                != 0;
+                            if cur_w != win.width || cur_h != win.height || is_fs != win.fullscreen
+                            {
                                 win.width = cur_w;
                                 win.height = cur_h;
+                                win.fullscreen = is_fs;
                                 host.send_h2c(&GuiH2c::Configure {
                                     id: wid,
                                     width: cur_w,
                                     height: cur_h,
                                     focused: win.focused,
+                                    fullscreen: is_fs,
                                 });
                             }
                         }

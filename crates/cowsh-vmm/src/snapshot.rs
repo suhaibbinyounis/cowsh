@@ -15,6 +15,7 @@ use crate::devices::virtio_blk::VirtioBlkSnapshot;
 use crate::devices::virtio_fs::VirtioFsSnapshot;
 use crate::devices::virtio_net::VirtioNetSnapshot;
 use crate::devices::virtio_queue::VirtqueueState;
+use crate::devices::virtio_snd::VirtioSndSnapshot;
 use crate::devices::virtio_vsock::VirtioVsockSnapshot;
 use crate::ext4::validate_disk_size;
 use crate::layout::{HOST_PAGE_SIZE, RAM_BASE};
@@ -235,6 +236,7 @@ pub struct SnapshotState {
     pub blk: Option<VirtioBlkSnapshot>,
     pub net: Option<VirtioNetSnapshot>,
     pub fs: Option<VirtioFsSnapshot>,
+    pub snd: Option<VirtioSndSnapshot>,
 }
 
 impl SnapshotState {
@@ -251,6 +253,7 @@ impl SnapshotState {
         blk: Option<VirtioBlkSnapshot>,
         net: Option<VirtioNetSnapshot>,
         fs: Option<VirtioFsSnapshot>,
+        snd: Option<VirtioSndSnapshot>,
     ) -> Self {
         Self {
             ram_size: ram_size as u64,
@@ -264,6 +267,7 @@ impl SnapshotState {
             blk,
             net,
             fs,
+            snd,
         }
     }
 
@@ -317,9 +321,17 @@ impl SnapshotState {
         } else {
             out.push(0);
         }
-        if let Some(ref fs) = self.fs {
-            out.push(1);
-            encode_fs(&mut out, fs);
+        if self.fs.is_some() || self.snd.is_some() {
+            if let Some(ref fs) = self.fs {
+                out.push(1);
+                encode_fs(&mut out, fs);
+            } else {
+                out.push(0);
+            }
+            if let Some(ref snd) = self.snd {
+                out.push(1);
+                encode_snd(&mut out, snd);
+            }
         }
         let checksum = crc32(&out);
         put_u32(&mut out, checksum);
@@ -414,6 +426,15 @@ impl SnapshotState {
                 _ => return Err(invalid("invalid snapshot fs presence byte")),
             }
         };
+        let snd = if c.is_empty() {
+            None
+        } else {
+            match c.u8()? {
+                0 => None,
+                1 => Some(decode_snd(&mut c)?),
+                _ => return Err(invalid("invalid snapshot snd presence byte")),
+            }
+        };
         if !c.is_empty() {
             return Err(invalid("unexpected trailing snapshot state bytes"));
         }
@@ -432,6 +453,7 @@ impl SnapshotState {
             blk,
             net,
             fs,
+            snd,
         })
     }
 }
@@ -1407,6 +1429,18 @@ fn encode_fs(out: &mut Vec<u8>, fs: &VirtioFsSnapshot) {
     }
 }
 
+fn encode_snd(out: &mut Vec<u8>, snd: &VirtioSndSnapshot) {
+    put_u32(out, snd.device_features_sel);
+    put_u64(out, snd.driver_features);
+    put_u32(out, snd.driver_features_sel);
+    put_u32(out, snd.queue_sel);
+    put_u32(out, snd.interrupt_status);
+    put_u32(out, snd.status);
+    for &q in &snd.queues {
+        encode_virtqueue(out, q);
+    }
+}
+
 fn decode_vsock(c: &mut Cursor<'_>) -> io::Result<VirtioVsockSnapshot> {
     let device_features_sel = c.u32()?;
     let driver_features = c.u64()?;
@@ -1484,6 +1518,28 @@ fn decode_fs(c: &mut Cursor<'_>) -> io::Result<VirtioFsSnapshot> {
         *q = decode_virtqueue(c)?;
     }
     Ok(VirtioFsSnapshot {
+        device_features_sel,
+        driver_features,
+        driver_features_sel,
+        queue_sel,
+        interrupt_status,
+        status,
+        queues,
+    })
+}
+
+fn decode_snd(c: &mut Cursor<'_>) -> io::Result<VirtioSndSnapshot> {
+    let device_features_sel = c.u32()?;
+    let driver_features = c.u64()?;
+    let driver_features_sel = c.u32()?;
+    let queue_sel = c.u32()?;
+    let interrupt_status = c.u32()?;
+    let status = c.u32()?;
+    let mut queues = [VirtqueueState::default(); 4];
+    for q in &mut queues {
+        *q = decode_virtqueue(c)?;
+    }
+    Ok(VirtioSndSnapshot {
         device_features_sel,
         driver_features,
         driver_features_sel,
@@ -1616,6 +1672,7 @@ mod tests {
                     used_idx: 1,
                 }; 3],
             }),
+            None,
             None,
             None,
             None,

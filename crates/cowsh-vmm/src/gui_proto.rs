@@ -42,12 +42,17 @@ pub enum GuiC2h {
         id: u32,
         width: u32,
         height: u32,
+        scale: u8,
     },
     DestroyWindow {
         id: u32,
     },
     ClipboardSet {
         text: String,
+    },
+    SetFullscreen {
+        id: u32,
+        fullscreen: bool,
     },
 }
 
@@ -59,6 +64,7 @@ pub enum GuiH2c {
         width: u32,
         height: u32,
         focused: bool,
+        fullscreen: bool,
     },
     CloseWindow {
         id: u32,
@@ -232,11 +238,17 @@ impl GuiC2h {
                 push_u32(&mut out, bgra.len() as u32);
                 out.extend_from_slice(bgra);
             }
-            Self::FrameCommit { id, width, height } => {
+            Self::FrameCommit {
+                id,
+                width,
+                height,
+                scale,
+            } => {
                 out.push(4);
                 push_u32(&mut out, *id);
                 push_u32(&mut out, *width);
                 push_u32(&mut out, *height);
+                out.push((*scale).max(1));
             }
             Self::DestroyWindow { id } => {
                 out.push(5);
@@ -245,6 +257,11 @@ impl GuiC2h {
             Self::ClipboardSet { text } => {
                 out.push(6);
                 push_str(&mut out, text);
+            }
+            Self::SetFullscreen { id, fullscreen } => {
+                out.push(7);
+                push_u32(&mut out, *id);
+                out.push(u8::from(*fullscreen));
             }
         }
         out
@@ -321,11 +338,25 @@ impl GuiC2h {
                         "gui commit dimensions exceed limit",
                     ));
                 }
-                Ok(Self::FrameCommit { id, width, height })
+                let scale = if r.pos < r.buf.len() {
+                    r.read_u8()?.max(1)
+                } else {
+                    1
+                };
+                Ok(Self::FrameCommit {
+                    id,
+                    width,
+                    height,
+                    scale,
+                })
             }
             5 => Ok(Self::DestroyWindow { id: r.read_u32()? }),
             6 => Ok(Self::ClipboardSet {
                 text: r.read_str(GUI_MAX_CLIPBOARD_BYTES)?,
+            }),
+            7 => Ok(Self::SetFullscreen {
+                id: r.read_u32()?,
+                fullscreen: r.read_u8()? != 0,
             }),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -344,12 +375,14 @@ impl GuiH2c {
                 width,
                 height,
                 focused,
+                fullscreen,
             } => {
                 out.push(1);
                 push_u32(&mut out, *id);
                 push_u32(&mut out, *width);
                 push_u32(&mut out, *height);
                 out.push(u8::from(*focused));
+                out.push(u8::from(*fullscreen));
             }
             Self::CloseWindow { id } => {
                 out.push(2);
@@ -448,12 +481,24 @@ impl GuiH2c {
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut r = Reader::new(bytes);
         match r.read_u8()? {
-            1 => Ok(Self::Configure {
-                id: r.read_u32()?,
-                width: r.read_u32()?,
-                height: r.read_u32()?,
-                focused: r.read_u8()? != 0,
-            }),
+            1 => {
+                let id = r.read_u32()?;
+                let width = r.read_u32()?;
+                let height = r.read_u32()?;
+                let focused = r.read_u8()? != 0;
+                let fullscreen = if r.pos < r.buf.len() {
+                    r.read_u8()? != 0
+                } else {
+                    false
+                };
+                Ok(Self::Configure {
+                    id,
+                    width,
+                    height,
+                    focused,
+                    fullscreen,
+                })
+            }
             2 => Ok(Self::CloseWindow { id: r.read_u32()? }),
             3 => Ok(Self::PointerMotion {
                 id: r.read_u32()?,
@@ -546,10 +591,15 @@ mod tests {
                 id: 7,
                 width: 800,
                 height: 600,
+                scale: 2,
             },
             GuiC2h::DestroyWindow { id: 7 },
             GuiC2h::ClipboardSet {
                 text: "hello from linux".into(),
+            },
+            GuiC2h::SetFullscreen {
+                id: 7,
+                fullscreen: true,
             },
         ];
         for msg in cases {
@@ -567,6 +617,7 @@ mod tests {
                 width: 1024,
                 height: 768,
                 focused: true,
+                fullscreen: true,
             },
             GuiH2c::CloseWindow { id: 1 },
             GuiH2c::PointerMotion {
