@@ -1998,7 +1998,8 @@ impl WaylandServer {
             };
             let logical_w = (w / u32::from(scale)).max(1);
             let logical_h = (h / u32::from(scale)).max(1);
-            let Some(wid) = self.ensure_host_window(cid, root_id, logical_w, logical_h, vsock_fd)?
+            let Some(wid) =
+                self.ensure_host_window(cid, root_id, logical_w, logical_h, vsock_fd)?
             else {
                 continue;
             };
