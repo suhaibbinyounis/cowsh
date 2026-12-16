@@ -438,11 +438,13 @@ mod macos {
     struct NativeWindow {
         ns_window: Id,
         content_view: Id,
+        is_popup: bool,
         width: u32,
         height: u32,
         pixels: Vec<u8>,
         focused: bool,
         pointer_inside: bool,
+        pressed_buttons: u8,
     }
 
     pub fn run_loop(host: GuiHost, vmm_done: mpsc::Receiver<()>) -> io::Result<()> {
@@ -467,13 +469,12 @@ mod macos {
             let main_screen = msg0_id(cls(c"NSScreen"), sel(c"mainScreen"));
             if !main_screen.is_null() {
                 let frame = msg0_rect(main_screen, sel(c"frame"));
-                let scale = msg0_f64(main_screen, sel(c"backingScaleFactor"))
-                    .round()
-                    .clamp(1.0, 4.0) as u32;
+                // Advertise 1x logical scale so software-rendered guest apps draw 1:1
+                // with macOS points (4x fewer pixels over vsock and exact pointer coords).
                 host.send_h2c(&GuiH2c::DisplayInfo {
                     width: (frame.size.width as u32).max(640),
                     height: (frame.size.height as u32).max(480),
-                    scale,
+                    scale: 1,
                 });
             }
 
@@ -501,7 +502,9 @@ mod macos {
                 let pool = objc_autoreleasePoolPush();
 
                 // 1. Drain all guest -> host GUI commands.
+                let mut had_c2h = false;
                 while let Ok(raw) = host.c2h_rx.try_recv() {
+                    had_c2h = true;
                     let Ok(msg) = GuiC2h::decode(&raw) else {
                         continue;
                     };
@@ -577,12 +580,25 @@ mod macos {
                                 if !content_view.is_null() {
                                     msg1_void_bool(content_view, sel(c"setWantsLayer:"), true);
                                 }
-                                msg1_void_id(
-                                    ns_win,
-                                    sel(c"makeKeyAndOrderFront:"),
-                                    std::ptr::null_mut(),
-                                );
-                                msg1_void_bool(app, sel(c"activateIgnoringOtherApps:"), true);
+                                if is_popup {
+                                    msg1_void_id(ns_win, sel(c"orderFront:"), std::ptr::null_mut());
+                                } else {
+                                    msg1_void_id(
+                                        ns_win,
+                                        sel(c"makeKeyAndOrderFront:"),
+                                        std::ptr::null_mut(),
+                                    );
+                                    msg1_void_bool(app, sel(c"activateIgnoringOtherApps:"), true);
+                                }
+                                let (init_w, init_h) = if !content_view.is_null() {
+                                    let bounds = msg0_rect(content_view, sel(c"bounds"));
+                                    (
+                                        (bounds.size.width.round() as u32).max(1),
+                                        (bounds.size.height.round() as u32).max(1),
+                                    )
+                                } else {
+                                    (w, h)
+                                };
 
                                 ptr_to_wid.insert(ns_win as usize, id);
                                 windows.insert(
@@ -590,14 +606,18 @@ mod macos {
                                     NativeWindow {
                                         ns_window: ns_win,
                                         content_view,
-                                        width: w,
-                                        height: h,
+                                        is_popup,
+                                        width: init_w,
+                                        height: init_h,
                                         pixels: vec![0u8; (w as usize) * (h as usize) * 4],
-                                        focused: true,
+                                        focused: !is_popup,
                                         pointer_inside: false,
+                                        pressed_buttons: 0,
                                     },
                                 );
-                                host.send_h2c(&GuiH2c::Focus { id, focused: true });
+                                if !is_popup {
+                                    host.send_h2c(&GuiH2c::Focus { id, focused: true });
+                                }
                             }
                         }
                         GuiC2h::SetTitle { id, title } => {
@@ -618,8 +638,6 @@ mod macos {
                                 let expected = (width as usize) * (height as usize) * 4;
                                 if win.pixels.len() != expected {
                                     win.pixels.resize(expected, 0);
-                                    win.width = width;
-                                    win.height = height;
                                 }
                                 let row_bytes = (width as usize) * 4;
                                 let dst_start = (y as usize) * row_bytes;
@@ -713,12 +731,17 @@ mod macos {
                     }
                 }
 
-                // 3. Pump macOS NSEvents (wait up to 8ms for first event, then drain).
+                // 3. Pump macOS NSEvents (2ms when actively rendering, 8ms when idle).
+                let wait_secs = if had_c2h { 0.002 } else { 0.008 };
                 let mut first = true;
                 loop {
                     let until_date = if first {
                         first = false;
-                        msg1_id_f64(cls(c"NSDate"), sel(c"dateWithTimeIntervalSinceNow:"), 0.008)
+                        msg1_id_f64(
+                            cls(c"NSDate"),
+                            sel(c"dateWithTimeIntervalSinceNow:"),
+                            wait_secs,
+                        )
                     } else {
                         msg0_id(cls(c"NSDate"), sel(c"distantPast"))
                     };
@@ -736,7 +759,20 @@ mod macos {
                     let ev_type = msg0_usize(event, sel(c"type"));
                     let ev_win = msg0_id(event, sel(c"window"));
                     let time_ms = started_at.elapsed().as_millis() as u32;
-                    let wid_opt = ptr_to_wid.get(&(ev_win as usize)).copied();
+                    let is_key_event = matches!(
+                        ev_type,
+                        NS_EVENT_KEY_DOWN | NS_EVENT_KEY_UP | NS_EVENT_FLAGS_CHANGED
+                    );
+                    let mut wid_opt = ptr_to_wid.get(&(ev_win as usize)).copied();
+                    if is_key_event && wid_opt.is_none() {
+                        let key_win = msg0_id(app, sel(c"keyWindow"));
+                        wid_opt = ptr_to_wid.get(&(key_win as usize)).copied().or_else(|| {
+                            windows
+                                .iter()
+                                .find(|(_, w)| !w.is_popup && w.focused)
+                                .map(|(&id, _)| id)
+                        });
+                    }
 
                     let mut swallow = false;
                     if let Some(wid) = wid_opt
@@ -785,25 +821,40 @@ mod macos {
                                     && y >= 0
                                     && x < bounds.size.width as i32
                                     && y < bounds.size.height as i32;
-                                if inside {
-                                    if !win.pointer_inside {
-                                        win.pointer_inside = true;
-                                        host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
+                                let (button, pressed, btn_bit) = match ev_type {
+                                    NS_EVENT_LEFT_MOUSE_DOWN => (BTN_LEFT, true, 1u8 << 0),
+                                    NS_EVENT_LEFT_MOUSE_UP => (BTN_LEFT, false, 1u8 << 0),
+                                    NS_EVENT_RIGHT_MOUSE_DOWN => (BTN_RIGHT, true, 1u8 << 1),
+                                    NS_EVENT_RIGHT_MOUSE_UP => (BTN_RIGHT, false, 1u8 << 1),
+                                    NS_EVENT_OTHER_MOUSE_DOWN => (BTN_MIDDLE, true, 1u8 << 2),
+                                    _ => (BTN_MIDDLE, false, 1u8 << 2),
+                                };
+                                let should_send = if pressed {
+                                    if inside {
+                                        win.pressed_buttons |= btn_bit;
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    host.send_h2c(&GuiH2c::PointerMotion {
-                                        id: wid,
-                                        x,
-                                        y,
-                                        time_ms,
-                                    });
-                                    let (button, pressed) = match ev_type {
-                                        NS_EVENT_LEFT_MOUSE_DOWN => (BTN_LEFT, true),
-                                        NS_EVENT_LEFT_MOUSE_UP => (BTN_LEFT, false),
-                                        NS_EVENT_RIGHT_MOUSE_DOWN => (BTN_RIGHT, true),
-                                        NS_EVENT_RIGHT_MOUSE_UP => (BTN_RIGHT, false),
-                                        NS_EVENT_OTHER_MOUSE_DOWN => (BTN_MIDDLE, true),
-                                        _ => (BTN_MIDDLE, false),
-                                    };
+                                } else if (win.pressed_buttons & btn_bit) != 0 {
+                                    win.pressed_buttons &= !btn_bit;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if should_send {
+                                    if inside {
+                                        if !win.pointer_inside {
+                                            win.pointer_inside = true;
+                                            host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
+                                        }
+                                        host.send_h2c(&GuiH2c::PointerMotion {
+                                            id: wid,
+                                            x,
+                                            y,
+                                            time_ms,
+                                        });
+                                    }
                                     host.send_h2c(&GuiH2c::PointerButton {
                                         id: wid,
                                         button,
@@ -881,27 +932,29 @@ mod macos {
                         closed_wids.push(wid);
                         continue;
                     }
-                    let is_key = msg0_bool(win.ns_window, sel(c"isKeyWindow"));
-                    if is_key != win.focused {
-                        win.focused = is_key;
-                        host.send_h2c(&GuiH2c::Focus {
-                            id: wid,
-                            focused: is_key,
-                        });
-                    }
-                    if !win.content_view.is_null() {
-                        let bounds = msg0_rect(win.content_view, sel(c"bounds"));
-                        let cur_w = (bounds.size.width.round() as u32).max(1);
-                        let cur_h = (bounds.size.height.round() as u32).max(1);
-                        if cur_w != win.width || cur_h != win.height {
-                            win.width = cur_w;
-                            win.height = cur_h;
-                            host.send_h2c(&GuiH2c::Configure {
+                    if !win.is_popup {
+                        let is_key = msg0_bool(win.ns_window, sel(c"isKeyWindow"));
+                        if is_key != win.focused {
+                            win.focused = is_key;
+                            host.send_h2c(&GuiH2c::Focus {
                                 id: wid,
-                                width: cur_w,
-                                height: cur_h,
-                                focused: win.focused,
+                                focused: is_key,
                             });
+                        }
+                        if !win.content_view.is_null() {
+                            let bounds = msg0_rect(win.content_view, sel(c"bounds"));
+                            let cur_w = (bounds.size.width.round() as u32).max(1);
+                            let cur_h = (bounds.size.height.round() as u32).max(1);
+                            if cur_w != win.width || cur_h != win.height {
+                                win.width = cur_w;
+                                win.height = cur_h;
+                                host.send_h2c(&GuiH2c::Configure {
+                                    id: wid,
+                                    width: cur_w,
+                                    height: cur_h,
+                                    focused: win.focused,
+                                });
+                            }
                         }
                     }
                 }
