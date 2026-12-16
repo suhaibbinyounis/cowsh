@@ -54,6 +54,11 @@ const GLOBAL_XDG_WM_BASE: u32 = 3;
 const GLOBAL_SEAT: u32 = 4;
 const GLOBAL_OUTPUT: u32 = 5;
 const GLOBAL_DATA_DEVICE_MANAGER: u32 = 6;
+const GLOBAL_SUBCOMPOSITOR: u32 = 7;
+const GLOBAL_XDG_DECORATION_MANAGER: u32 = 8;
+
+// zxdg_toplevel_decoration_v1 mode
+const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 // Wayland SHM formats
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
@@ -214,6 +219,8 @@ enum ObjectKind {
     Display,
     Registry,
     Compositor,
+    Subcompositor,
+    Subsurface,
     Region,
     Shm,
     ShmPool,
@@ -224,6 +231,8 @@ enum ObjectKind {
     XdgSurface,
     XdgToplevel,
     XdgPopup,
+    XdgDecorationManager,
+    XdgToplevelDecoration,
     Seat,
     Pointer,
     Keyboard,
@@ -376,6 +385,7 @@ struct WaylandClient {
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, XdgToplevelState>,
     popups: HashMap<u32, XdgPopupState>,
+    decorations: HashMap<u32, u32>,
     pointers: Vec<u32>,
     keyboards: Vec<u32>,
     data_devices: Vec<u32>,
@@ -400,11 +410,19 @@ impl WaylandClient {
             xdg_surfaces: HashMap::new(),
             toplevels: HashMap::new(),
             popups: HashMap::new(),
+            decorations: HashMap::new(),
             pointers: Vec::new(),
             keyboards: Vec::new(),
             data_devices: Vec::new(),
             data_sources: HashMap::new(),
             next_server_id: SERVER_ID_START,
+        }
+    }
+
+    fn delete_client_object(&mut self, obj_id: u32) {
+        self.objects.remove(&obj_id);
+        if obj_id < SERVER_ID_START {
+            self.push_event(1, 1, &obj_id.to_ne_bytes()); // wl_display.delete_id
         }
     }
 
@@ -914,8 +932,14 @@ impl WaylandServer {
                         c.objects.insert(reg_id, ObjectKind::Registry);
                         for &(name, iface, ver) in &[
                             (GLOBAL_COMPOSITOR, "wl_compositor", 4u32),
+                            (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1u32),
                             (GLOBAL_SHM, "wl_shm", 1u32),
                             (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32),
+                            (
+                                GLOBAL_XDG_DECORATION_MANAGER,
+                                "zxdg_decoration_manager_v1",
+                                1u32,
+                            ),
                             (GLOBAL_SEAT, "wl_seat", 5u32),
                             (GLOBAL_OUTPUT, "wl_output", 3u32),
                             (GLOBAL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3u32),
@@ -990,6 +1014,12 @@ impl WaylandServer {
                             GLOBAL_DATA_DEVICE_MANAGER => {
                                 c.objects.insert(new_id, ObjectKind::DataDeviceManager);
                             }
+                            GLOBAL_SUBCOMPOSITOR => {
+                                c.objects.insert(new_id, ObjectKind::Subcompositor);
+                            }
+                            GLOBAL_XDG_DECORATION_MANAGER => {
+                                c.objects.insert(new_id, ObjectKind::XdgDecorationManager);
+                            }
                             _ => {}
                         }
                     }
@@ -1013,11 +1043,33 @@ impl WaylandServer {
                 }
                 _ => {}
             },
+            ObjectKind::Subcompositor => match opcode {
+                0 => {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.delete_client_object(obj_id);
+                    }
+                }
+                1 => {
+                    // get_subsurface(id, surface, parent)
+                    let Some(sub_id) = r.u32() else { return Ok(()) };
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.objects.insert(sub_id, ObjectKind::Subsurface);
+                    }
+                }
+                _ => {}
+            },
+            ObjectKind::Subsurface => {
+                if opcode == 0
+                    && let Some(c) = self.clients.get_mut(&cid)
+                {
+                    c.delete_client_object(obj_id);
+                }
+            }
             ObjectKind::Region => {
                 if opcode == 0
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
-                    c.objects.remove(&obj_id);
+                    c.delete_client_object(obj_id);
                 }
             }
             ObjectKind::Shm => {
@@ -1325,7 +1377,7 @@ impl WaylandServer {
             ObjectKind::XdgPopup => {
                 if opcode == 0 {
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
-                        c.objects.remove(&obj_id);
+                        c.delete_client_object(obj_id);
                         let pop = c.popups.remove(&obj_id)?;
                         c.surfaces
                             .get_mut(&pop.surface_id)
@@ -1338,6 +1390,52 @@ impl WaylandServer {
                     }
                 }
             }
+            ObjectKind::XdgDecorationManager => match opcode {
+                0 => {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.delete_client_object(obj_id);
+                    }
+                }
+                1 => {
+                    // get_toplevel_decoration(id, toplevel)
+                    let (Some(dec_id), Some(tl_id)) = (r.u32(), r.u32()) else {
+                        return Ok(());
+                    };
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.objects.insert(dec_id, ObjectKind::XdgToplevelDecoration);
+                        c.decorations.insert(dec_id, tl_id);
+                        // Tell the client that macOS draws server-side window decorations.
+                        c.push_event(dec_id, 0, &ZXDG_DECORATION_MODE_SERVER_SIDE.to_ne_bytes());
+                    }
+                }
+                _ => {}
+            },
+            ObjectKind::XdgToplevelDecoration => match opcode {
+                0 => {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.decorations.remove(&obj_id);
+                        c.delete_client_object(obj_id);
+                    }
+                }
+                1 | 2 => {
+                    // set_mode(mode) / unset_mode() -> always configure server-side decorations.
+                    let xdg_to_configure = self.clients.get(&cid).and_then(|c| {
+                        let &tl_id = c.decorations.get(&obj_id)?;
+                        let tl = c.toplevels.get(&tl_id)?;
+                        let xdg_id = c.surfaces.get(&tl.surface_id)?.xdg_surface_id?;
+                        let xs = c.xdg_surfaces.get(&xdg_id)?;
+                        xs.initial_configure_sent.then_some(xdg_id)
+                    });
+                    let serial = xdg_to_configure.map(|_| self.next_serial());
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.push_event(obj_id, 0, &ZXDG_DECORATION_MODE_SERVER_SIDE.to_ne_bytes());
+                        if let (Some(xdg_id), Some(s)) = (xdg_to_configure, serial) {
+                            c.push_event(xdg_id, 0, &s.to_ne_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            },
             ObjectKind::Seat => match opcode {
                 0 => {
                     // get_pointer(id)
