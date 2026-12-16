@@ -40,10 +40,14 @@ fn self_update_and_uninstall_work_end_to_end() {
 
     let work = temp_test_dir("e2e");
     let install_dir = work.join("bin");
+    let fake_home = work.join("fake_home");
+    let fake_cargo = work.join("fake_cargo");
     let home_dir = work.join("cowsh_home");
     let release_dir = work.join("release");
     let stage_dir = work.join("stage");
     fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&fake_cargo).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&release_dir).unwrap();
     fs::create_dir_all(&stage_dir).unwrap();
@@ -100,6 +104,9 @@ fn self_update_and_uninstall_work_end_to_end() {
     // Refuse non-interactive uninstall without --yes.
     fs::create_dir_all(home_dir.join("snapshots/demo")).unwrap();
     let refuse_out = Command::new(&installed_bin)
+        .env("HOME", &fake_home)
+        .env("CARGO_HOME", &fake_cargo)
+        .env("PATH", "/usr/bin:/bin")
         .env("COWSH_HOME", &home_dir)
         .args(["--uninstall"])
         .output()
@@ -110,6 +117,9 @@ fn self_update_and_uninstall_work_end_to_end() {
 
     // `--data-only --yes` removes COWSH_HOME while keeping the binary.
     let data_only_out = Command::new(&installed_bin)
+        .env("HOME", &fake_home)
+        .env("CARGO_HOME", &fake_cargo)
+        .env("PATH", "/usr/bin:/bin")
         .env("COWSH_HOME", &home_dir)
         .args(["uninstall", "--yes", "--data-only"])
         .output()
@@ -123,6 +133,9 @@ fn self_update_and_uninstall_work_end_to_end() {
     let keep_bin = install_dir.join("cowsh-keep");
     fs::copy(&installed_bin, &keep_bin).unwrap();
     let keep_out = Command::new(&keep_bin)
+        .env("HOME", &fake_home)
+        .env("CARGO_HOME", &fake_cargo)
+        .env("PATH", "/usr/bin:/bin")
         .env("COWSH_HOME", &home_dir)
         .args(["--uninstall", "--yes", "--keep-data"])
         .output()
@@ -133,6 +146,9 @@ fn self_update_and_uninstall_work_end_to_end() {
 
     // Full `--uninstall --yes` removes both the binary and COWSH_HOME.
     let full_out = Command::new(&installed_bin)
+        .env("HOME", &fake_home)
+        .env("CARGO_HOME", &fake_cargo)
+        .env("PATH", "/usr/bin:/bin")
         .env("COWSH_HOME", &home_dir)
         .args(["--uninstall", "--yes"])
         .output()
@@ -145,6 +161,104 @@ fn self_update_and_uninstall_work_end_to_end() {
     );
     assert!(!installed_bin.exists());
     assert!(!home_dir.exists());
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn uninstall_removes_apps_ssh_include_and_extra_binaries() {
+    let bin_src = PathBuf::from(env!("CARGO_BIN_EXE_cowsh"));
+    let work = temp_test_dir("full-cleanup");
+    let fake_home = work.join("home");
+    let fake_cargo = work.join("cargo");
+    let extra_path_dir = work.join("extra_bin");
+    let primary_dir = work.join("primary_bin");
+    let cowsh_home = fake_home.join(".cowsh");
+
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(fake_cargo.join("bin")).unwrap();
+    fs::create_dir_all(fake_home.join(".local/bin")).unwrap();
+    fs::create_dir_all(&extra_path_dir).unwrap();
+    fs::create_dir_all(&primary_dir).unwrap();
+    fs::create_dir_all(cowsh_home.join("snapshots/default")).unwrap();
+
+    // Populate a registered macOS .app launcher under ~/Applications/cowsh Apps.
+    let apps_dir = fake_home.join("Applications/cowsh Apps");
+    let app_bundle = apps_dir.join("Linux XClock.app");
+    fs::create_dir_all(app_bundle.join("Contents/MacOS")).unwrap();
+    fs::write(
+        app_bundle.join("Contents/MacOS/launcher"),
+        "#!/bin/sh\n# cowsh-app v1\nexec cowsh app launch 'xclock' -- \"$@\"\n",
+    )
+    .unwrap();
+    fs::write(apps_dir.join(".DS_Store"), b"finder").unwrap();
+    fs::create_dir_all(cowsh_home.join("apps")).unwrap();
+    fs::write(
+        cowsh_home.join("apps/apps.json"),
+        serde_json::json!({
+            "xclock": {
+                "slug": "xclock",
+                "name": "Linux XClock",
+                "snapshot": "debian",
+                "exec": "xclock",
+                "bundle_path": app_bundle
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Populate ~/.ssh/config with cowsh Include + existing host block.
+    let ssh_dir = fake_home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    let ssh_inc = cowsh_home.join("ide/ssh_config");
+    fs::write(
+        ssh_dir.join("config"),
+        format!(
+            "Include \"{}\"\n\nHost prod\n    HostName 10.0.0.5\n",
+            ssh_inc.display()
+        ),
+    )
+    .unwrap();
+
+    // Populate primary binary + Cargo, ~/.local/bin, and PATH copies.
+    let primary_bin = primary_dir.join("cowsh");
+    let cargo_bin = fake_cargo.join("bin/cowsh");
+    let local_bin = fake_home.join(".local/bin/cowsh");
+    let path_bin = extra_path_dir.join("cowsh");
+    fs::copy(&bin_src, &primary_bin).unwrap();
+    fs::copy(&bin_src, &cargo_bin).unwrap();
+    fs::copy(&bin_src, &local_bin).unwrap();
+    fs::copy(&bin_src, &path_bin).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", extra_path_dir.display());
+    let out = Command::new(&primary_bin)
+        .env("HOME", &fake_home)
+        .env("CARGO_HOME", &fake_cargo)
+        .env("PATH", &path_env)
+        .env_remove("COWSH_HOME")
+        .env_remove("COWSH_APPS_DIR")
+        .args(["uninstall", "--yes"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "uninstall failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(!cowsh_home.exists());
+    assert!(!app_bundle.exists());
+    assert!(!apps_dir.exists());
+    assert!(!primary_bin.exists());
+    assert!(!cargo_bin.exists());
+    assert!(!local_bin.exists());
+    assert!(!path_bin.exists());
+    assert_eq!(
+        fs::read_to_string(ssh_dir.join("config")).unwrap(),
+        "Host prod\n    HostName 10.0.0.5\n"
+    );
 
     let _ = fs::remove_dir_all(&work);
 }

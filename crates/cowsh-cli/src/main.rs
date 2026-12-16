@@ -3229,7 +3229,7 @@ fn ide_up(
     }
 
     if let Some(existing) = cowsh_sdk::ide::load_session(&store, &session_name)?
-        && cowsh_sdk::ide::is_pid_alive(existing.pid)
+        && cowsh_sdk::ide::is_session_running(existing.pid)
     {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -3366,7 +3366,7 @@ fn ide_list() -> io::Result<()> {
         "NAME", "STATUS", "SSH HOST", "PORT", "SNAPSHOT"
     );
     for s in sessions {
-        let status = if cowsh_sdk::ide::is_pid_alive(s.pid) {
+        let status = if cowsh_sdk::ide::is_session_running(s.pid) {
             "running"
         } else {
             "stopped"
@@ -3385,25 +3385,6 @@ fn ide_list() -> io::Result<()> {
     Ok(())
 }
 
-fn terminate_pid(pid: u32) {
-    if pid == 0 || !cowsh_sdk::ide::is_pid_alive(pid) {
-        return;
-    }
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if !cowsh_sdk::ide::is_pid_alive(pid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
 fn ide_down(name: Option<&str>, all: bool) -> io::Result<()> {
     let store = Store::open()?;
     if all {
@@ -3413,7 +3394,9 @@ fn ide_down(name: Option<&str>, all: bool) -> io::Result<()> {
             return Ok(());
         }
         for s in sessions {
-            terminate_pid(s.pid);
+            if cowsh_sdk::ide::is_session_running(s.pid) {
+                cowsh_sdk::ide::terminate_pid(s.pid);
+            }
             let _ = cowsh_sdk::ide::remove_session(&store, &s.name);
             println!("Stopped IDE session `{}`", s.name);
         }
@@ -3426,7 +3409,9 @@ fn ide_down(name: Option<&str>, all: bool) -> io::Result<()> {
             format!("IDE session `{target}` not found"),
         ));
     };
-    terminate_pid(s.pid);
+    if cowsh_sdk::ide::is_session_running(s.pid) {
+        cowsh_sdk::ide::terminate_pid(s.pid);
+    }
     cowsh_sdk::ide::remove_session(&store, target)?;
     println!("Stopped IDE session `{target}`");
     Ok(())

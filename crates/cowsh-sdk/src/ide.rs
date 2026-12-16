@@ -4,6 +4,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::shell_single_quote;
@@ -187,6 +189,60 @@ pub fn remove_session(store: &Store, name: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Terminates a host process by PID (`SIGTERM`, waiting up to 2s, then `SIGKILL`).
+pub fn terminate_pid(pid: u32) {
+    if pid == 0 || !is_pid_alive(pid) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !is_pid_alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+/// Returns `true` if `pid` is alive and its command line belongs to a `cowsh` process.
+/// Guards against killing an unrelated process if a stale session PID was recycled.
+pub fn is_session_running(pid: u32) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("cowsh")
+}
+
+/// Stops all running `cowsh ide` background sessions recorded in `$COWSH_HOME/ide`
+/// and removes their session directories. Returns names of live sessions that were stopped.
+pub fn stop_all_sessions(store: &Store) -> io::Result<Vec<String>> {
+    let sessions = list_sessions(store)?;
+    let mut stopped = Vec::new();
+    for s in sessions {
+        if is_session_running(s.pid) {
+            terminate_pid(s.pid);
+            stopped.push(s.name.clone());
+        }
+        let _ = remove_session(store, &s.name);
+    }
+    Ok(stopped)
+}
+
 /// Checks whether a host PID is currently alive.
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -265,6 +321,91 @@ pub fn install_ssh_config_include(user_ssh_config: &Path, include_path: &Path) -
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(user_ssh_config, fs::Permissions::from_mode(0o600));
     }
+    Ok(true)
+}
+
+fn line_matches_ssh_include(line: &str, include_paths: &[&Path]) -> bool {
+    let trimmed = line.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let Some(keyword) = parts.next() else {
+        return false;
+    };
+    if !keyword.eq_ignore_ascii_case("Include") {
+        return false;
+    }
+    let Some(rest) = parts.next() else {
+        return false;
+    };
+    let arg = rest.trim();
+    let unquoted = arg
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(arg);
+    include_paths
+        .iter()
+        .any(|p| p.to_string_lossy() == unquoted)
+}
+
+/// Returns `true` if `user_ssh_config` contains an `Include` directive referencing any path in `include_paths`.
+pub fn has_ssh_config_include(user_ssh_config: &Path, include_paths: &[&Path]) -> bool {
+    let Ok(existing) = fs::read_to_string(user_ssh_config) else {
+        return false;
+    };
+    existing
+        .lines()
+        .any(|line| line_matches_ssh_include(line, include_paths))
+}
+
+/// Removes `Include "<include_path>"` entries matching any path in `include_paths` from
+/// `user_ssh_config`, preserving all other host entries and deleting the file if empty.
+/// Returns `Ok(true)` if `user_ssh_config` was modified or removed.
+pub fn uninstall_ssh_config_include(
+    user_ssh_config: &Path,
+    include_paths: &[&Path],
+) -> io::Result<bool> {
+    let existing = match fs::read_to_string(user_ssh_config) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+
+    let mut kept = Vec::new();
+    let mut removed = false;
+    let mut skip_next_blank = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if line_matches_ssh_include(line, include_paths) {
+            removed = true;
+            skip_next_blank = true;
+            continue;
+        }
+        if skip_next_blank && trimmed.is_empty() {
+            skip_next_blank = false;
+            continue;
+        }
+        skip_next_blank = false;
+        kept.push(line);
+    }
+
+    if !removed {
+        return Ok(false);
+    }
+    if kept.iter().all(|l| l.trim().is_empty()) {
+        fs::remove_file(user_ssh_config)?;
+        return Ok(true);
+    }
+
+    let mut updated = kept.join("\n");
+    updated.push('\n');
+    let parent = user_ssh_config.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".cowsh-ssh-config.{}.tmp", std::process::id()));
+    fs::write(&tmp, updated)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, user_ssh_config)?;
     Ok(true)
 }
 
@@ -368,6 +509,37 @@ mod tests {
         let body = fs::read_to_string(&user_cfg).unwrap();
         assert!(body.starts_with(&format!("Include \"{}\"", inc_path.display())));
         assert!(body.contains("Host github.com"));
+
+        // Removing the Include restores the original config verbatim and is idempotent.
+        assert!(has_ssh_config_include(&user_cfg, &[&inc_path]));
+        assert!(uninstall_ssh_config_include(&user_cfg, &[&inc_path]).unwrap());
+        assert!(!has_ssh_config_include(&user_cfg, &[&inc_path]));
+        assert!(!uninstall_ssh_config_include(&user_cfg, &[&inc_path]).unwrap());
+        assert_eq!(
+            fs::read_to_string(&user_cfg).unwrap(),
+            "Host github.com\n    User git\n"
+        );
+
+        // Case-insensitive directive, extra whitespace, and tilde paths are also matched.
+        let tilde_path = Path::new("~/.cowsh/ide/ssh_config");
+        fs::write(
+            &user_cfg,
+            "include   ~/.cowsh/ide/ssh_config\n\nHost github.com\n    User git\n",
+        )
+        .unwrap();
+        assert!(has_ssh_config_include(&user_cfg, &[tilde_path]));
+        assert!(uninstall_ssh_config_include(&user_cfg, &[tilde_path]).unwrap());
+        assert_eq!(
+            fs::read_to_string(&user_cfg).unwrap(),
+            "Host github.com\n    User git\n"
+        );
+
+        // When cowsh was the only entry in ~/.ssh/config, uninstall removes the empty file.
+        let solo_cfg = root.join("dot-ssh/solo_config");
+        assert!(install_ssh_config_include(&solo_cfg, &inc_path).unwrap());
+        assert!(solo_cfg.is_file());
+        assert!(uninstall_ssh_config_include(&solo_cfg, &[&inc_path]).unwrap());
+        assert!(!solo_cfg.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

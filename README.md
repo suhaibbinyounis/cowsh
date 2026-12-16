@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/
 
 On first launch, `cowsh` applies its macOS `com.apple.security.hypervisor` ad-hoc signature automatically and downloads the signed ARM64 Linux `6.12.11` kernel and initramfs bundle.
 
-Verify your setup:
+Verify your setup (or remove everything cleanly later with `cowsh uninstall`):
 
 ```bash
 cowsh doctor

@@ -2,12 +2,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use cowsh_sdk::fetch::{StagingCleanup, inspect_tar_archive, verify_sha256_file};
 use cowsh_sdk::is_plain_default_snapshot_dir;
-use cowsh_sdk::pool;
 use cowsh_sdk::store::Store;
+use cowsh_sdk::{app, ide, pool};
 
 const RELEASE_REPO_URL: &str = "https://github.com/suhaibbinyounis/cowsh/releases";
 pub(crate) const ENTITLEMENTS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -134,7 +134,215 @@ const RUNTIME_TEMP_PREFIXES: &[&str] = &[
     "cowsh-update-",
     "cowsh-resize-stage-",
     "cowsh-disk-",
+    "cowsh-cowfile-copy-",
+    "cowsh-entitlements-",
 ];
+
+const HOMEBREW_TAP: &str = "suhaibbinyounis/tap";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinaryOrigin {
+    HomebrewCellar,
+    CargoBin,
+    Standalone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryTarget {
+    path: PathBuf,
+    canon: PathBuf,
+    aliases: Vec<PathBuf>,
+    origin: BinaryOrigin,
+}
+
+fn include_default_apps_dir(store: &Store) -> bool {
+    if std::env::var_os("COWSH_APPS_DIR").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let default_root = PathBuf::from(home).join(".cowsh");
+    if store.root() == default_root {
+        return true;
+    }
+    matches!(
+        (fs::canonicalize(store.root()), fs::canonicalize(&default_root)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+fn user_ssh_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join(".ssh/config"))
+}
+
+fn is_default_cowsh_home(store: &Store) -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let default_root = PathBuf::from(home).join(".cowsh");
+    if store.root() == default_root {
+        return true;
+    }
+    matches!(
+        (fs::canonicalize(store.root()), fs::canonicalize(&default_root)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+fn ssh_include_targets(store: &Store) -> Vec<PathBuf> {
+    let raw = ide::ssh_config_path(store);
+    let mut targets = vec![raw.clone()];
+    if let Ok(canon) = fs::canonicalize(&raw)
+        && !targets.contains(&canon)
+    {
+        targets.push(canon);
+    } else if let Ok(canon_root) = fs::canonicalize(store.root()) {
+        let alt = canon_root.join("ide/ssh_config");
+        if !targets.contains(&alt) {
+            targets.push(alt);
+        }
+    }
+    if is_default_cowsh_home(store) {
+        let tilde = PathBuf::from("~/.cowsh/ide/ssh_config");
+        if !targets.contains(&tilde) {
+            targets.push(tilde);
+        }
+    }
+    targets
+}
+
+fn path_contains_shims_dir(shims_dir: &Path) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let shims_canon = fs::canonicalize(shims_dir).ok();
+    std::env::split_paths(&path_var).any(|p| {
+        if p == shims_dir {
+            return true;
+        }
+        if let Some(ref sc) = shims_canon
+            && let Ok(pc) = fs::canonicalize(&p)
+        {
+            return pc == *sc;
+        }
+        false
+    })
+}
+
+fn runtime_temp_roots() -> Vec<PathBuf> {
+    let primary = std::env::temp_dir();
+    let mut roots = vec![primary.clone()];
+    let primary_canon = fs::canonicalize(&primary).unwrap_or(primary);
+    let slash_tmp = PathBuf::from("/tmp");
+    if slash_tmp.is_dir() {
+        let slash_canon = fs::canonicalize(&slash_tmp).unwrap_or_else(|_| slash_tmp.clone());
+        if slash_canon != primary_canon {
+            roots.push(slash_tmp);
+        }
+    }
+    roots
+}
+
+fn cargo_bin_dir() -> Option<PathBuf> {
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(cargo_home).join("bin"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".cargo/bin"))
+}
+
+fn local_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/bin"))
+}
+
+fn classify_binary_origin(path: &Path, canon: &Path, cargo_bin: Option<&Path>) -> BinaryOrigin {
+    if canon.to_string_lossy().contains("/Cellar/cowsh/")
+        || path.to_string_lossy().contains("/Cellar/cowsh/")
+    {
+        return BinaryOrigin::HomebrewCellar;
+    }
+    if let Some(cb) = cargo_bin {
+        let cb_canon = fs::canonicalize(cb).unwrap_or_else(|_| cb.to_path_buf());
+        if path.parent() == Some(cb)
+            || canon.parent() == Some(cb)
+            || path.parent() == Some(cb_canon.as_path())
+            || canon.parent() == Some(cb_canon.as_path())
+        {
+            return BinaryOrigin::CargoBin;
+        }
+    }
+    BinaryOrigin::Standalone
+}
+
+fn is_executable_or_symlink(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => path.is_file() || fs::metadata(path).is_err(),
+        Ok(meta) => meta.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn discover_cowsh_binaries(exe_path: &Path) -> Vec<BinaryTarget> {
+    let cargo_bin = cargo_bin_dir();
+    let mut candidates = Vec::new();
+    let mut push_candidate = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+
+    push_candidate(exe_path.to_path_buf());
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("cowsh");
+            if is_executable_or_symlink(&cand) {
+                push_candidate(cand);
+            }
+        }
+    }
+    if let Some(ref cb) = cargo_bin {
+        let cand = cb.join("cowsh");
+        if is_executable_or_symlink(&cand) {
+            push_candidate(cand);
+        }
+    }
+    if let Some(lb) = local_bin_dir() {
+        let cand = lb.join("cowsh");
+        if is_executable_or_symlink(&cand) {
+            push_candidate(cand);
+        }
+    }
+
+    let mut targets: Vec<BinaryTarget> = Vec::new();
+    for path in candidates {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let origin = classify_binary_origin(&path, &canon, cargo_bin.as_deref());
+        if let Some(existing) = targets.iter_mut().find(|t| t.canon == canon) {
+            if existing.origin != BinaryOrigin::HomebrewCellar
+                && origin == BinaryOrigin::HomebrewCellar
+            {
+                existing.origin = BinaryOrigin::HomebrewCellar;
+            }
+            if path != existing.path && !existing.aliases.contains(&path) {
+                existing.aliases.push(path);
+            }
+            continue;
+        }
+        targets.push(BinaryTarget {
+            path,
+            canon,
+            aliases: Vec::new(),
+            origin,
+        });
+    }
+    targets
+}
 
 pub fn uninstall(
     store: &Store,
@@ -150,11 +358,43 @@ pub fn uninstall(
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    let temp_root = std::env::temp_dir();
-    let temp_leftovers = if keep_data {
+    let include_apps_dir = include_default_apps_dir(store);
+    let app_bundles = if keep_data {
         Vec::new()
     } else {
-        find_runtime_temp_entries(&temp_root)
+        app::collect_uninstall_app_bundles(store, include_apps_dir)
+    };
+    let active_ide_sessions: Vec<String> = if keep_data {
+        Vec::new()
+    } else {
+        ide::list_sessions(store)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| ide::is_session_running(s.pid))
+            .map(|s| s.name)
+            .collect()
+    };
+    let ssh_cfg = user_ssh_config_path();
+    let ssh_targets = ssh_include_targets(store);
+    let ssh_ref_targets: Vec<&Path> = ssh_targets.iter().map(PathBuf::as_path).collect();
+    let has_ssh_include = !keep_data
+        && ssh_cfg
+            .as_ref()
+            .is_some_and(|cfg| ide::has_ssh_config_include(cfg, &ssh_ref_targets));
+    let shims_on_path = !keep_data && path_contains_shims_dir(&store.shims_dir());
+    let temp_roots = runtime_temp_roots();
+    let temp_leftovers: Vec<PathBuf> = if keep_data {
+        Vec::new()
+    } else {
+        temp_roots
+            .iter()
+            .flat_map(|r| find_runtime_temp_entries(r))
+            .collect()
+    };
+    let binary_targets = if data_only {
+        Vec::new()
+    } else {
+        discover_cowsh_binaries(&exe_path)
     };
 
     if !yes {
@@ -167,20 +407,30 @@ pub fn uninstall(
         }
         eprintln!("This will perform a complete cleanup:");
         eprintln!("  - Stop all running cowsh worker pools");
-        if !data_only {
+        if !active_ide_sessions.is_empty() {
             eprintln!(
-                "  - Delete binary and staging files: {}",
-                exe_path.display()
+                "  - Stop active IDE session(s): {}",
+                active_ide_sessions.join(", ")
             );
+        }
+        if !data_only {
+            for target in &binary_targets {
+                let tag = match target.origin {
+                    BinaryOrigin::HomebrewCellar => " (via Homebrew)",
+                    BinaryOrigin::CargoBin => " (via Cargo)",
+                    BinaryOrigin::Standalone => "",
+                };
+                eprintln!("  - Delete binary{tag}: {}", target.path.display());
+            }
         }
         if !keep_data {
             let detail = if !data_exists {
                 " (not present)".to_owned()
             } else if installed_snapshots.is_empty() {
-                " (cached kernels, pool state, and temp disks)".to_owned()
+                " (cached kernels, pool state, shims, IDE keys, and temp disks)".to_owned()
             } else {
                 format!(
-                    " (all {} snapshot(s)/distro(s): {}; cached kernels, pool state, and temp disks)",
+                    " (all {} snapshot(s)/distro(s): {}; cached kernels, pool state, shims, IDE keys, and temp disks)",
                     installed_snapshots.len(),
                     installed_snapshots.join(", ")
                 )
@@ -189,11 +439,24 @@ pub fn uninstall(
                 "  - Delete cowsh home directory: {}{detail}",
                 store.root().display()
             );
+            if !app_bundles.is_empty() {
+                eprintln!(
+                    "  - Delete {} macOS .app launcher bundle(s): {}",
+                    app_bundles.len(),
+                    app_bundles
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if has_ssh_include && let Some(ref cfg) = ssh_cfg {
+                eprintln!("  - Remove cowsh SSH Include hook from {}", cfg.display());
+            }
             if !temp_leftovers.is_empty() {
                 eprintln!(
-                    "  - Delete {} leftover runtime temp item(s) in {}",
-                    temp_leftovers.len(),
-                    temp_root.display()
+                    "  - Delete {} leftover runtime temp item(s)",
+                    temp_leftovers.len()
                 );
             }
         }
@@ -207,26 +470,50 @@ pub fn uninstall(
         }
     }
 
-    let stopped = pool::stop_all_running(store)?;
-    if !stopped.is_empty() {
-        println!("Stopped worker pool(s): {}", stopped.join(", "));
+    let stopped_pools = pool::stop_all_running(store)?;
+    if !stopped_pools.is_empty() {
+        println!("Stopped worker pool(s): {}", stopped_pools.join(", "));
     }
 
     if !keep_data {
         let mut removed_any_data = false;
+
+        let stopped_ide = ide::stop_all_sessions(store)?;
+        if !stopped_ide.is_empty() {
+            println!("Stopped IDE session(s): {}", stopped_ide.join(", "));
+            removed_any_data = true;
+        }
+
+        let removed_apps = app::remove_all_apps(store, include_apps_dir)?;
+        for bundle in &removed_apps {
+            println!("Removed app bundle {}", bundle.display());
+            removed_any_data = true;
+        }
+
+        if let Some(ref cfg) = ssh_cfg
+            && ide::uninstall_ssh_config_include(cfg, &ssh_ref_targets)?
+        {
+            println!("Removed cowsh SSH config Include from {}", cfg.display());
+            removed_any_data = true;
+        }
+
         if data_exists {
             remove_dir_all_force(store.root())?;
             println!("Removed {}", store.root().display());
             removed_any_data = true;
         }
-        let removed_temps = cleanup_runtime_temp_entries_in(&temp_root);
-        if removed_temps > 0 {
-            println!(
-                "Removed {removed_temps} leftover runtime temp item(s) from {}",
-                temp_root.display()
-            );
-            removed_any_data = true;
+
+        for temp_root in &temp_roots {
+            let removed_temps = cleanup_runtime_temp_entries_in(temp_root);
+            if removed_temps > 0 {
+                println!(
+                    "Removed {removed_temps} leftover runtime temp item(s) from {}",
+                    temp_root.display()
+                );
+                removed_any_data = true;
+            }
         }
+
         if data_only && !removed_any_data {
             println!(
                 "{} does not exist; nothing to remove.",
@@ -236,28 +523,14 @@ pub fn uninstall(
     }
 
     if !data_only {
-        let removed_canon = exe_path.canonicalize().unwrap_or_else(|_| exe_path.clone());
-        if let Some(parent) = exe_path.parent() {
-            let _ = cleanup_binary_staging_files(parent);
-        }
-        remove_binary(&exe_path)?;
-        println!("Removed {}", exe_path.display());
-        if removed_canon.to_string_lossy().contains("/Cellar/cowsh/") {
-            eprintln!(
-                "Note: this binary was inside Homebrew's Cellar; run `brew uninstall cowsh` to also clear Homebrew metadata."
-            );
-        }
-        let others = find_other_cowsh_in_path(&removed_canon);
-        if !others.is_empty() {
-            eprintln!(
-                "Note: additional `cowsh` executable(s) remain on PATH: {}",
-                others
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+        remove_installed_binaries(&binary_targets)?;
+    }
+
+    if shims_on_path {
+        eprintln!(
+            "Note: {} is still on PATH; remove `eval \"$(cowsh shim path)\"` from your shell rc file (e.g. ~/.zshrc).",
+            store.shims_dir().display()
+        );
     }
 
     Ok(())
@@ -638,6 +911,179 @@ fn post_update_refresh(
     Ok(())
 }
 
+fn find_executable_in_candidates(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for fb in fallbacks {
+        let p = Path::new(fb);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn try_uninstall_homebrew() -> bool {
+    let Some(brew) =
+        find_executable_in_candidates("brew", &["/opt/homebrew/bin/brew", "/usr/local/bin/brew"])
+    else {
+        return false;
+    };
+    let Ok(out) = Command::new(&brew)
+        .args(["uninstall", "--formula", "cowsh"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    println!("Uninstalled Homebrew formula `cowsh`");
+
+    // Clean up suhaibbinyounis/tap only when no other formulae from it remain installed.
+    let taps_out = Command::new(&brew).arg("tap").stdin(Stdio::null()).output();
+    let has_tap = matches!(
+        taps_out,
+        Ok(ref o) if o.status.success()
+            && String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == HOMEBREW_TAP)
+    );
+    if has_tap {
+        let list_out = Command::new(&brew)
+            .args(["list", "--full-name"])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(o) = list_out
+            && o.status.success()
+        {
+            let prefix = format!("{HOMEBREW_TAP}/");
+            let remaining: Vec<String> = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with(&prefix))
+                .map(str::to_owned)
+                .collect();
+            if remaining.is_empty() {
+                if let Ok(untap) = Command::new(&brew)
+                    .args(["untap", HOMEBREW_TAP])
+                    .stdin(Stdio::null())
+                    .output()
+                    && untap.status.success()
+                {
+                    println!("Untapped Homebrew tap `{HOMEBREW_TAP}`");
+                }
+            } else {
+                eprintln!(
+                    "Note: kept Homebrew tap `{HOMEBREW_TAP}` (still used by: {})",
+                    remaining.join(", ")
+                );
+            }
+        }
+    }
+    true
+}
+
+fn try_uninstall_cargo(target_path: &Path) -> bool {
+    let Some(cargo_root) = target_path.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let cargo_bin = cargo_root.join("bin/cargo");
+    let cargo = if cargo_bin.is_file() {
+        Some(cargo_bin)
+    } else {
+        find_executable_in_candidates("cargo", &[])
+    };
+    let Some(cargo) = cargo else {
+        return false;
+    };
+    let Ok(out) = Command::new(&cargo)
+        .arg("uninstall")
+        .arg("--root")
+        .arg(cargo_root)
+        .arg("cowsh")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if out.status.success() {
+        println!("Uninstalled Cargo binary {}", target_path.display());
+        true
+    } else {
+        false
+    }
+}
+
+fn remove_installed_binaries(targets: &[BinaryTarget]) -> io::Result<()> {
+    let mut brew_handled = false;
+    let mut cargo_handled = false;
+
+    for target in targets {
+        if let Some(parent) = target.path.parent() {
+            let _ = cleanup_binary_staging_files(parent);
+        }
+        if target.canon != target.path
+            && let Some(parent) = target.canon.parent()
+        {
+            let _ = cleanup_binary_staging_files(parent);
+        }
+
+        let mut handled_by_pkg_mgr = false;
+        match target.origin {
+            BinaryOrigin::HomebrewCellar => {
+                if !brew_handled {
+                    brew_handled = true;
+                    if try_uninstall_homebrew() {
+                        handled_by_pkg_mgr = true;
+                    } else {
+                        eprintln!(
+                            "Note: could not run `brew uninstall --formula cowsh`; removing binary directly."
+                        );
+                    }
+                }
+            }
+            BinaryOrigin::CargoBin => {
+                if !cargo_handled {
+                    cargo_handled = true;
+                    if try_uninstall_cargo(&target.path) && !is_executable_or_symlink(&target.path)
+                    {
+                        handled_by_pkg_mgr = true;
+                    }
+                }
+            }
+            BinaryOrigin::Standalone => {}
+        }
+
+        if !handled_by_pkg_mgr && is_executable_or_symlink(&target.path) {
+            remove_binary(&target.path)?;
+            println!("Removed {}", target.path.display());
+        }
+        for alias in &target.aliases {
+            if is_executable_or_symlink(alias) {
+                remove_binary(alias)?;
+                println!("Removed {}", alias.display());
+            }
+        }
+        if !handled_by_pkg_mgr
+            && target.canon != target.path
+            && is_executable_or_symlink(&target.canon)
+        {
+            remove_binary(&target.canon)?;
+            println!("Removed {}", target.canon.display());
+        }
+    }
+
+    Ok(())
+}
+
 fn remove_binary(exe_path: &Path) -> io::Result<()> {
     match fs::remove_file(exe_path) {
         Ok(()) => Ok(()),
@@ -745,25 +1191,6 @@ fn cleanup_binary_staging_files(dir: &Path) -> usize {
     removed
 }
 
-fn find_other_cowsh_in_path(removed_canon: &Path) -> Vec<PathBuf> {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("cowsh");
-        if candidate.is_file() {
-            let cand_canon = candidate
-                .canonicalize()
-                .unwrap_or_else(|_| candidate.clone());
-            if cand_canon != removed_canon && !found.contains(&candidate) {
-                found.push(candidate);
-            }
-        }
-    }
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,9 +1214,38 @@ mod tests {
         fs::create_dir_all(tmp_sim.join("cowsh-update-456")).unwrap();
         fs::create_dir_all(tmp_sim.join("cowsh-resize-stage-789")).unwrap();
         fs::write(tmp_sim.join("cowsh-disk-1.ext4"), b"x").unwrap();
+        fs::create_dir_all(tmp_sim.join("cowsh-cowfile-copy-321")).unwrap();
+        fs::write(tmp_sim.join("cowsh-entitlements-654.plist"), b"plist").unwrap();
         fs::create_dir_all(tmp_sim.join("unrelated-dir")).unwrap();
-        assert_eq!(cleanup_runtime_temp_entries_in(&tmp_sim), 4);
+        assert_eq!(cleanup_runtime_temp_entries_in(&tmp_sim), 6);
         assert!(tmp_sim.join("unrelated-dir").exists());
+
+        // Binary classification distinguishes Homebrew Cellar, Cargo bin, and standalone paths.
+        let cargo_bin = root.join("cargo/bin");
+        assert_eq!(
+            classify_binary_origin(
+                Path::new("/opt/homebrew/bin/cowsh"),
+                Path::new("/opt/homebrew/Cellar/cowsh/0.5.0/bin/cowsh"),
+                Some(&cargo_bin)
+            ),
+            BinaryOrigin::HomebrewCellar
+        );
+        assert_eq!(
+            classify_binary_origin(
+                &cargo_bin.join("cowsh"),
+                &cargo_bin.join("cowsh"),
+                Some(&cargo_bin)
+            ),
+            BinaryOrigin::CargoBin
+        );
+        assert_eq!(
+            classify_binary_origin(
+                Path::new("/usr/local/bin/cowsh"),
+                Path::new("/usr/local/bin/cowsh"),
+                Some(&cargo_bin)
+            ),
+            BinaryOrigin::Standalone
+        );
 
         // Binary staging cleanup removes .cowsh.update.* and .cowsh.tmp.* only.
         let bin_sim = root.join("bin");

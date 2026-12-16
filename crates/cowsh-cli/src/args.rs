@@ -1921,8 +1921,8 @@ OPTIONS:
     --raw-csv PATH        Write interleaved cold/thaw samples to a CSV file
     --refresh             With `update`: clear cached base kernel/initramfs and rebuild `default`
     -y, --yes             With `uninstall`: skip confirmation prompt
-    --keep-data           With `uninstall`: remove binary only and preserve $COWSH_HOME
-    --data-only           With `uninstall`: remove $COWSH_HOME only and keep the binary
+    --keep-data           With `uninstall`: remove binaries only and preserve $COWSH_HOME, app launchers, and SSH hooks
+    --data-only           With `uninstall`: remove $COWSH_HOME, app launchers, SSH hooks, and temp files while keeping binaries
     -h, --help            Show this help
 
 Snapshots live under $COWSH_HOME or ~/.cowsh."#

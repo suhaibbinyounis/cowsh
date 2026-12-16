@@ -74,11 +74,18 @@ Update to the latest release in place:
 cowsh update
 ```
 
-Remove the `cowsh` binary cleanly (keeps `~/.cowsh` snapshots unless `--purge` is passed):
+Remove `cowsh` and everything it created (stops running pools and `cowsh ide` sessions, uninstalls binaries across `PATH`/Homebrew/Cargo, deletes `~/.cowsh`, removes `cowsh`-generated `.app` bundles under `~/Applications/cowsh Apps`, cleans the `Include` hook from `~/.ssh/config`, and sweeps leftover temp files):
 
 ```bash
+# Full interactive removal (pass --yes to skip confirmation)
 cowsh uninstall
 
-# Remove binary AND all snapshots, disks, and cached base images
-cowsh uninstall --purge
+# Remove binaries only and keep ~/.cowsh, app launchers, and SSH hooks
+cowsh uninstall --keep-data
+
+# Remove ~/.cowsh, app launchers, SSH hooks, and temp files while keeping binaries
+cowsh uninstall --data-only
 ```
+
+> [!NOTE]
+> `cowsh uninstall` only untaps `suhaibbinyounis/tap` when no other formulae from that tap are installed, never removes third-party apps such as XQuartz, and does not edit `~/.zshrc` or `~/.bashrc` (if you added `eval "$(cowsh shim path)"` to your shell rc file, remove that line manually).

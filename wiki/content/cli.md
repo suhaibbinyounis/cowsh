@@ -29,7 +29,7 @@ related:
 | `cowsh mcp` | Start the stdio MCP server for AI coding agents (stateless + stateful sessions) |
 | `cowsh doctor` | Verify Apple Silicon hypervisor, entitlements, kernel bundle, and pool |
 | `cowsh update` | Update `cowsh` to the latest release |
-| `cowsh uninstall` | Remove `cowsh` (add `--purge` to delete `~/.cowsh`) |
+| `cowsh uninstall` | Stop pools/IDE sessions and remove `cowsh` binaries, `~/.cowsh`, `.app` launchers, `~/.ssh/config` hooks, and temp files (`--keep-data` / `--data-only`) |
 
 ## Execution Flags
 
