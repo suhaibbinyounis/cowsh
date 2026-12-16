@@ -306,6 +306,9 @@ mod macos {
     const NS_WINDOW_STYLE_MINIATURIZABLE: NSUInteger = 1 << 2;
     const NS_WINDOW_STYLE_RESIZABLE: NSUInteger = 1 << 3;
 
+    // NSWindowCollectionBehavior constants
+    const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: NSUInteger = 1 << 7;
+
     const NS_BACKING_STORE_BUFFERED: NSUInteger = 2;
     const NS_EVENT_MASK_ANY: u64 = u64::MAX;
 
@@ -383,6 +386,30 @@ mod macos {
         unsafe { f(obj, s, i8::from(a1)) };
     }
 
+    unsafe fn msg1_void_usize(obj: Id, s: Sel, a1: NSUInteger) {
+        let f: unsafe extern "C" fn(Id, Sel, NSUInteger) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1) };
+    }
+
+    unsafe fn msg1_point_point(obj: Id, s: Sel, a1: NSPoint) -> NSPoint {
+        let f: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1) }
+    }
+
+    unsafe fn msg2_point_point_id(obj: Id, s: Sel, a1: NSPoint, a2: Id) -> NSPoint {
+        let f: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1, a2) }
+    }
+
+    unsafe fn msg2_isize_point_isize(obj: Id, s: Sel, a1: NSPoint, a2: NSInteger) -> NSInteger {
+        let f: unsafe extern "C" fn(Id, Sel, NSPoint, NSInteger) -> NSInteger =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1, a2) }
+    }
+
     unsafe fn msg1_bool_isize(obj: Id, s: Sel, a1: NSInteger) -> bool {
         let f: unsafe extern "C" fn(Id, Sel, NSInteger) -> i8 =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
@@ -444,7 +471,6 @@ mod macos {
         pixels: Vec<u8>,
         pending_present: Option<(u32, u32)>,
         focused: bool,
-        pointer_inside: bool,
         pressed_buttons: u8,
     }
 
@@ -489,6 +515,7 @@ mod macos {
 
             let mut windows: HashMap<u32, NativeWindow> = HashMap::new();
             let mut ptr_to_wid: HashMap<usize, u32> = HashMap::new();
+            let mut entered_wid: Option<u32> = None;
             let mut next_cascade_offset = 0.0f64;
 
             let sel_next_event = sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
@@ -578,6 +605,13 @@ mod macos {
                             if !ns_win.is_null() {
                                 msg1_void_bool(ns_win, sel(c"setReleasedWhenClosed:"), false);
                                 msg1_void_bool(ns_win, sel(c"setAcceptsMouseMovedEvents:"), true);
+                                if !is_popup {
+                                    msg1_void_usize(
+                                        ns_win,
+                                        sel(c"setCollectionBehavior:"),
+                                        NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY,
+                                    );
+                                }
                                 let ns_title =
                                     ns_string(if title.is_empty() { "cowsh" } else { &title });
                                 msg1_void_id(ns_win, sel(c"setTitle:"), ns_title);
@@ -617,7 +651,6 @@ mod macos {
                                         pixels: vec![0u8; (w as usize) * (h as usize) * 4],
                                         pending_present: None,
                                         focused: !is_popup,
-                                        pointer_inside: false,
                                         pressed_buttons: 0,
                                     },
                                 );
@@ -663,6 +696,9 @@ mod macos {
                             }
                         }
                         GuiC2h::DestroyWindow { id } => {
+                            if entered_wid == Some(id) {
+                                entered_wid = None;
+                            }
                             if let Some(win) = windows.remove(&id) {
                                 ptr_to_wid.remove(&(win.ns_window as usize));
                                 msg0_void(win.ns_window, sel(c"close"));
@@ -786,7 +822,22 @@ mod macos {
                         ev_type,
                         NS_EVENT_KEY_DOWN | NS_EVENT_KEY_UP | NS_EVENT_FLAGS_CHANGED
                     );
+                    let is_pointer_event = matches!(
+                        ev_type,
+                        NS_EVENT_MOUSE_MOVED
+                            | NS_EVENT_LEFT_MOUSE_DRAGGED
+                            | NS_EVENT_RIGHT_MOUSE_DRAGGED
+                            | NS_EVENT_OTHER_MOUSE_DRAGGED
+                            | NS_EVENT_LEFT_MOUSE_DOWN
+                            | NS_EVENT_LEFT_MOUSE_UP
+                            | NS_EVENT_RIGHT_MOUSE_DOWN
+                            | NS_EVENT_RIGHT_MOUSE_UP
+                            | NS_EVENT_OTHER_MOUSE_DOWN
+                            | NS_EVENT_OTHER_MOUSE_UP
+                            | NS_EVENT_SCROLL_WHEEL
+                    );
                     let mut wid_opt = ptr_to_wid.get(&(ev_win as usize)).copied();
+                    let mut used_screen_hit_test = false;
                     if is_key_event && wid_opt.is_none() {
                         let key_win = msg0_id(app, sel(c"keyWindow"));
                         wid_opt = ptr_to_wid.get(&(key_win as usize)).copied().or_else(|| {
@@ -795,26 +846,67 @@ mod macos {
                                 .find(|(_, w)| !w.is_popup && w.focused)
                                 .map(|(&id, _)| id)
                         });
+                    } else if is_pointer_event
+                        && (wid_opt.is_none()
+                            || matches!(ev_type, NS_EVENT_MOUSE_MOVED | NS_EVENT_SCROLL_WHEEL))
+                    {
+                        let screen_pt = msg0_point(cls(c"NSEvent"), sel(c"mouseLocation"));
+                        let win_num = msg2_isize_point_isize(
+                            cls(c"NSWindow"),
+                            sel(c"windowNumberAtPoint:belowWindowWithWindowNumber:"),
+                            screen_pt,
+                            0,
+                        );
+                        if win_num > 0
+                            && let Some((&hit_wid, _)) = windows.iter().find(|(_, w)| {
+                                msg0_isize(w.ns_window, sel(c"windowNumber")) == win_num
+                            })
+                            && wid_opt != Some(hit_wid)
+                        {
+                            wid_opt = Some(hit_wid);
+                            used_screen_hit_test = true;
+                        }
                     }
 
                     let mut swallow = false;
                     if let Some(wid) = wid_opt
                         && let Some(win) = windows.get_mut(&wid)
                     {
+                        let pointer_coords = |event: Id, win: &NativeWindow, from_screen: bool| {
+                            let win_pt = if from_screen || ev_win != win.ns_window {
+                                let screen_pt = msg0_point(cls(c"NSEvent"), sel(c"mouseLocation"));
+                                msg1_point_point(
+                                    win.ns_window,
+                                    sel(c"convertPointFromScreen:"),
+                                    screen_pt,
+                                )
+                            } else {
+                                msg0_point(event, sel(c"locationInWindow"))
+                            };
+                            let view_pt = msg2_point_point_id(
+                                win.content_view,
+                                sel(c"convertPoint:fromView:"),
+                                win_pt,
+                                std::ptr::null_mut(),
+                            );
+                            let bounds = msg0_rect(win.content_view, sel(c"bounds"));
+                            let x = view_pt.x.round() as i32;
+                            let y = (bounds.size.height - view_pt.y).round() as i32;
+                            let inside = x >= 0
+                                && y >= 0
+                                && x < bounds.size.width as i32
+                                && y < bounds.size.height as i32;
+                            (x, y, inside)
+                        };
+
                         match ev_type {
                             NS_EVENT_MOUSE_MOVED
                             | NS_EVENT_LEFT_MOUSE_DRAGGED
                             | NS_EVENT_RIGHT_MOUSE_DRAGGED
                             | NS_EVENT_OTHER_MOUSE_DRAGGED => {
-                                let loc = msg0_point(event, sel(c"locationInWindow"));
-                                let bounds = msg0_rect(win.content_view, sel(c"bounds"));
-                                let x = loc.x.round() as i32;
-                                let y = (bounds.size.height - loc.y).round() as i32;
-                                let inside = x >= 0
-                                    && y >= 0
-                                    && x < bounds.size.width as i32
-                                    && y < bounds.size.height as i32;
-                                if inside && !win.pointer_inside {
+                                let (x, y, inside) =
+                                    pointer_coords(event, win, used_screen_hit_test);
+                                if inside && entered_wid != Some(wid) {
                                     if let Some((mid, mx, my, mt)) = pending_motion.take() {
                                         host.send_h2c(&GuiH2c::PointerMotion {
                                             id: mid,
@@ -823,11 +915,14 @@ mod macos {
                                             time_ms: mt,
                                         });
                                     }
-                                    win.pointer_inside = true;
+                                    if let Some(old_wid) = entered_wid {
+                                        host.send_h2c(&GuiH2c::PointerLeave { id: old_wid });
+                                    }
+                                    entered_wid = Some(wid);
                                     host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
-                                } else if !inside && win.pointer_inside {
+                                } else if !inside && entered_wid == Some(wid) {
                                     pending_motion = None;
-                                    win.pointer_inside = false;
+                                    entered_wid = None;
                                     host.send_h2c(&GuiH2c::PointerLeave { id: wid });
                                 }
                                 if inside {
@@ -851,14 +946,8 @@ mod macos {
                             | NS_EVENT_OTHER_MOUSE_DOWN
                             | NS_EVENT_OTHER_MOUSE_UP => {
                                 pending_motion = None;
-                                let loc = msg0_point(event, sel(c"locationInWindow"));
-                                let bounds = msg0_rect(win.content_view, sel(c"bounds"));
-                                let x = loc.x.round() as i32;
-                                let y = (bounds.size.height - loc.y).round() as i32;
-                                let inside = x >= 0
-                                    && y >= 0
-                                    && x < bounds.size.width as i32
-                                    && y < bounds.size.height as i32;
+                                let (x, y, inside) =
+                                    pointer_coords(event, win, used_screen_hit_test);
                                 let (button, pressed, btn_bit) = match ev_type {
                                     NS_EVENT_LEFT_MOUSE_DOWN => (BTN_LEFT, true, 1u8 << 0),
                                     NS_EVENT_LEFT_MOUSE_UP => (BTN_LEFT, false, 1u8 << 0),
@@ -882,8 +971,13 @@ mod macos {
                                 };
                                 if should_send {
                                     if inside {
-                                        if !win.pointer_inside {
-                                            win.pointer_inside = true;
+                                        if entered_wid != Some(wid) {
+                                            if let Some(old_wid) = entered_wid {
+                                                host.send_h2c(&GuiH2c::PointerLeave {
+                                                    id: old_wid,
+                                                });
+                                            }
+                                            entered_wid = Some(wid);
                                             host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
                                         }
                                         host.send_h2c(&GuiH2c::PointerMotion {
@@ -902,6 +996,15 @@ mod macos {
                                 }
                             }
                             NS_EVENT_SCROLL_WHEEL => {
+                                let (x, y, inside) =
+                                    pointer_coords(event, win, used_screen_hit_test);
+                                if inside && entered_wid != Some(wid) {
+                                    if let Some(old_wid) = entered_wid {
+                                        host.send_h2c(&GuiH2c::PointerLeave { id: old_wid });
+                                    }
+                                    entered_wid = Some(wid);
+                                    host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
+                                }
                                 let dx = msg0_f64(event, sel(c"scrollingDeltaX"));
                                 let dy = msg0_f64(event, sel(c"scrollingDeltaY"));
                                 let dx_tenths = (-dx * 10.0).round() as i32;
@@ -919,10 +1022,21 @@ mod macos {
                                 let pressed = ev_type == NS_EVENT_KEY_DOWN;
                                 let mac_kc = msg0_u16(event, sel(c"keyCode"));
                                 let flags = msg0_usize(event, sel(c"modifierFlags")) as u64;
+                                let has_cmd = (flags & (1 << 20)) != 0;
+                                let has_ctrl = (flags & (1 << 18)) != 0;
                                 // Cmd+Q asks all guest windows to close cleanly.
-                                if pressed && (flags & (1 << 20)) != 0 && mac_kc == 0x0C {
+                                if pressed && has_cmd && mac_kc == 0x0C {
                                     for &all_wid in windows.keys() {
                                         host.send_h2c(&GuiH2c::CloseWindow { id: all_wid });
+                                    }
+                                } else if pressed && has_cmd && has_ctrl && mac_kc == 0x03 {
+                                    // Ctrl+Cmd+F toggles native macOS Full Screen.
+                                    if !win.is_popup {
+                                        msg1_void_id(
+                                            win.ns_window,
+                                            sel(c"toggleFullScreen:"),
+                                            std::ptr::null_mut(),
+                                        );
                                     }
                                 } else if let Some(evdev_kc) = macos_keycode_to_evdev(mac_kc) {
                                     let (depressed, locked) = macos_modifiers_to_xkb(flags);
@@ -1005,6 +1119,9 @@ mod macos {
                     }
                 }
                 for wid in closed_wids {
+                    if entered_wid == Some(wid) {
+                        entered_wid = None;
+                    }
                     if let Some(win) = windows.remove(&wid) {
                         ptr_to_wid.remove(&(win.ns_window as usize));
                         msg0_void(win.ns_window, sel(c"release"));
