@@ -62,6 +62,7 @@ const GLOBAL_OUTPUT: u32 = 5;
 const GLOBAL_DATA_DEVICE_MANAGER: u32 = 6;
 const GLOBAL_SUBCOMPOSITOR: u32 = 7;
 const GLOBAL_XDG_DECORATION_MANAGER: u32 = 8;
+const GLOBAL_VIEWPORTER: u32 = 9;
 
 // zxdg_toplevel_decoration_v1 mode
 const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
@@ -248,6 +249,8 @@ enum ObjectKind {
     DataDevice,
     DataSource,
     DataOffer,
+    Viewporter,
+    Viewport,
 }
 
 struct ShmPool {
@@ -350,6 +353,8 @@ struct SurfaceState {
     subsurface_id: Option<u32>,
     children: Vec<u32>,
     buffer_scale: u32,
+    dst_size: Option<(u32, u32)>,
+    pending_dst_size: Option<Option<(u32, u32)>>,
     width: u32,
     height: u32,
     pixels: Vec<u8>,
@@ -366,6 +371,8 @@ impl Default for SurfaceState {
             subsurface_id: None,
             children: Vec::new(),
             buffer_scale: 1,
+            dst_size: None,
+            pending_dst_size: None,
             width: 0,
             height: 0,
             pixels: Vec::new(),
@@ -442,6 +449,7 @@ struct WaylandClient {
     outputs: Vec<u32>,
     data_devices: Vec<u32>,
     data_sources: HashMap<u32, Vec<String>>,
+    viewports: HashMap<u32, u32>,
     next_server_id: u32,
 }
 
@@ -469,6 +477,7 @@ impl WaylandClient {
             outputs: Vec::new(),
             data_devices: Vec::new(),
             data_sources: HashMap::new(),
+            viewports: HashMap::new(),
             next_server_id: SERVER_ID_START,
         }
     }
@@ -1049,6 +1058,7 @@ impl WaylandServer {
                             (GLOBAL_SEAT, "wl_seat", 5u32),
                             (GLOBAL_OUTPUT, "wl_output", 3u32),
                             (GLOBAL_DATA_DEVICE_MANAGER, "wl_data_device_manager", 3u32),
+                            (GLOBAL_VIEWPORTER, "wp_viewporter", 1u32),
                         ] {
                             let mut ev = WlWriter::new();
                             ev.u32(name);
@@ -1133,6 +1143,9 @@ impl WaylandServer {
                             }
                             GLOBAL_XDG_DECORATION_MANAGER => {
                                 c.objects.insert(new_id, ObjectKind::XdgDecorationManager);
+                            }
+                            GLOBAL_VIEWPORTER => {
+                                c.objects.insert(new_id, ObjectKind::Viewporter);
                             }
                             _ => {}
                         }
@@ -1647,6 +1660,52 @@ impl WaylandServer {
                     }
                 }
             }
+            ObjectKind::Viewporter => match opcode {
+                0 => {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.delete_client_object(obj_id);
+                    }
+                }
+                1 => {
+                    // get_viewport(id: new_id, surface: object)
+                    let (Some(vp_id), Some(surf_id)) = (r.u32(), r.u32()) else {
+                        return Ok(());
+                    };
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.objects.insert(vp_id, ObjectKind::Viewport);
+                        c.viewports.insert(vp_id, surf_id);
+                    }
+                }
+                _ => {}
+            },
+            ObjectKind::Viewport => match opcode {
+                0 => {
+                    // destroy
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        if let Some(surf_id) = c.viewports.remove(&obj_id)
+                            && let Some(surf) = c.surfaces.get_mut(&surf_id)
+                        {
+                            surf.pending_dst_size = Some(None);
+                        }
+                        c.delete_client_object(obj_id);
+                    }
+                }
+                2 => {
+                    // set_destination(width: i32, height: i32)
+                    if let (Some(w), Some(h)) = (r.i32(), r.i32())
+                        && let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(&surf_id) = c.viewports.get(&obj_id)
+                        && let Some(surf) = c.surfaces.get_mut(&surf_id)
+                    {
+                        if w > 0 && h > 0 {
+                            surf.pending_dst_size = Some(Some((w as u32, h as u32)));
+                        } else if w == -1 && h == -1 {
+                            surf.pending_dst_size = Some(None);
+                        }
+                    }
+                }
+                _ => {}
+            },
             ObjectKind::XdgDecorationManager => match opcode {
                 0 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
@@ -1921,6 +1980,9 @@ impl WaylandServer {
                 let Some(surf) = c.surfaces.get_mut(&surface_id) else {
                     return Ok(());
                 };
+                if let Some(dst_size) = surf.pending_dst_size.take() {
+                    surf.dst_size = dst_size;
+                }
                 let buf_set = surf.pending_buffer_set;
                 surf.pending_buffer_set = false;
                 (
@@ -2019,16 +2081,23 @@ impl WaylandServer {
                     .checked_mul(root.height as usize)?
                     .checked_mul(4)?;
                 if root.width > 0 && root.height > 0 && root.pixels.len() == expected {
-                    Some((root.width, root.height, root.buffer_scale.clamp(1, 4) as u8))
+                    Some((
+                        root.width,
+                        root.height,
+                        root.buffer_scale.clamp(1, 4) as u8,
+                        root.dst_size,
+                    ))
                 } else {
                     None
                 }
             });
-            let Some((w, h, scale)) = dims else {
+            let Some((w, h, scale, dst_size)) = dims else {
                 continue;
             };
-            let logical_w = (w / u32::from(scale)).max(1);
-            let logical_h = (h / u32::from(scale)).max(1);
+            let (logical_w, logical_h) = match dst_size {
+                Some((dw, dh)) => (dw.max(1), dh.max(1)),
+                None => ((w / u32::from(scale)).max(1), (h / u32::from(scale)).max(1)),
+            };
             let Some(wid) =
                 self.ensure_host_window(cid, root_id, logical_w, logical_h, vsock_fd)?
             else {
@@ -2617,6 +2686,7 @@ fn blit_subsurfaces(
                 child.width,
                 child.height,
                 child.buffer_scale.max(1),
+                child.dst_size,
                 cx,
                 cy,
             );
@@ -2639,12 +2709,14 @@ fn blend_premultiplied_bgra(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_bgra_over(
     target: &mut CompositeTarget<'_>,
     src: &[u8],
     src_w: u32,
     src_h: u32,
     src_scale: u32,
+    dst_size: Option<(u32, u32)>,
     dst_x: i32,
     dst_y: i32,
 ) {
@@ -2653,7 +2725,36 @@ fn blit_bgra_over(
     let dst_stride = (target.width as usize) * 4;
     let src_stride = (src_w as usize) * 4;
 
-    if src_scale == target.scale {
+    let (scaled_w, scaled_h) = if let Some((dw, dh)) = dst_size {
+        (
+            u64::from(dw).saturating_mul(u64::from(target.scale)),
+            u64::from(dh).saturating_mul(u64::from(target.scale)),
+        )
+    } else {
+        let raw_w = (u64::from(src_w) * u64::from(target.scale)) / u64::from(src_scale);
+        let raw_h = (u64::from(src_h) * u64::from(target.scale)) / u64::from(src_scale);
+        // Fallback for clients (e.g. Firefox moz_container_wayland) that attach a HiDPI
+        // physical-pixel subsurface without calling wl_surface.set_buffer_scale(target.scale):
+        // if upscaling overflows the root surface while 1:1 physical pixels fit inside it,
+        // treat the subsurface buffer as already rendered at target.scale.
+        if src_scale == 1
+            && target.scale > 1
+            && (i64::from(dst_x) + raw_w as i64 > i64::from(target.width)
+                || i64::from(dst_y) + raw_h as i64 > i64::from(target.height))
+            && i64::from(dst_x) + i64::from(src_w) <= i64::from(target.width)
+            && i64::from(dst_y) + i64::from(src_h) <= i64::from(target.height)
+        {
+            (u64::from(src_w), u64::from(src_h))
+        } else {
+            (raw_w, raw_h)
+        }
+    };
+
+    if scaled_w == 0 || scaled_h == 0 {
+        return;
+    }
+
+    if scaled_w == u64::from(src_w) && scaled_h == u64::from(src_h) {
         let x0 = dst_x.max(0);
         let y0 = dst_y.max(0);
         let x1 = dst_x.saturating_add(src_w as i32).min(dst_w);
@@ -2682,21 +2783,21 @@ fn blit_bgra_over(
         return;
     }
 
-    let scaled_w = ((u64::from(src_w) * u64::from(target.scale)) / u64::from(src_scale)) as i32;
-    let scaled_h = ((u64::from(src_h) * u64::from(target.scale)) / u64::from(src_scale)) as i32;
+    let scaled_w_i = scaled_w.min(i32::MAX as u64) as i32;
+    let scaled_h_i = scaled_h.min(i32::MAX as u64) as i32;
     let x0 = dst_x.max(0);
     let y0 = dst_y.max(0);
-    let x1 = dst_x.saturating_add(scaled_w).min(dst_w);
-    let y1 = dst_y.saturating_add(scaled_h).min(dst_h);
+    let x1 = dst_x.saturating_add(scaled_w_i).min(dst_w);
+    let y1 = dst_y.saturating_add(scaled_h_i).min(dst_h);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
     for dy in y0..y1 {
-        let sy = (((dy - dst_y) as u64 * u64::from(src_scale)) / u64::from(target.scale))
-            .min(u64::from(src_h - 1)) as usize;
+        let sy = (((dy - dst_y) as u64 * u64::from(src_h)) / scaled_h).min(u64::from(src_h - 1))
+            as usize;
         for dx in x0..x1 {
-            let sx = (((dx - dst_x) as u64 * u64::from(src_scale)) / u64::from(target.scale))
-                .min(u64::from(src_w - 1)) as usize;
+            let sx = (((dx - dst_x) as u64 * u64::from(src_w)) / scaled_w).min(u64::from(src_w - 1))
+                as usize;
             let s_off = sy * src_stride + sx * 4;
             let d_off = (dy as usize) * dst_stride + (dx as usize) * 4;
             blend_premultiplied_bgra(&src[s_off..s_off + 4], &mut target.pixels[d_off..d_off + 4]);
@@ -3155,9 +3256,71 @@ mod tests {
         };
         // 2x1 subsurface: first pixel transparent, second pixel opaque red (BGRA)
         let src = [0, 0, 0, 0, 0, 0, 255, 255];
-        blit_bgra_over(&mut target, &src, 2, 1, 1, 0, 1);
+        blit_bgra_over(&mut target, &src, 2, 1, 1, None, 0, 1);
         assert_eq!(&dst[0..8], &[10, 20, 30, 255, 10, 20, 30, 255]);
         assert_eq!(&dst[8..12], &[10, 20, 30, 255]);
         assert_eq!(&dst[12..16], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn blit_bgra_over_honors_viewporter_dst_size_at_2x_retina() {
+        // 4x4 physical target at scale=2 (2x2 logical). Subsurface is 4x2 physical with
+        // wp_viewport.set_destination(2, 1) -> 4x2 physical -> 1:1 blit without upscaling.
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        let mut target = CompositeTarget {
+            pixels: &mut dst,
+            width: 4,
+            height: 4,
+            scale: 2,
+        };
+        let mut src = vec![0u8; 4 * 2 * 4];
+        // Mark the right-most pixel of row 0 as opaque green.
+        src[3 * 4..4 * 4].copy_from_slice(&[0, 255, 0, 255]);
+        blit_bgra_over(&mut target, &src, 4, 2, 1, Some((2, 1)), 0, 0);
+        assert_eq!(&dst[3 * 4..4 * 4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn blit_bgra_over_uses_1to1_fallback_for_unscaled_hidpi_subsurface() {
+        // 6x6 physical target at scale=2. Subsurface at physical (1, 1) is 4x4 with src_scale=1.
+        // Scaling 2x would produce 8x8 (overflowing 6x6), while 1:1 fits inside (1+4<=6).
+        let mut dst = vec![0u8; 6 * 6 * 4];
+        let mut target = CompositeTarget {
+            pixels: &mut dst,
+            width: 6,
+            height: 6,
+            scale: 2,
+        };
+        let mut src = vec![0u8; 4 * 4 * 4];
+        // Mark bottom-right pixel (3, 3) as opaque blue.
+        let br = (3 * 4 + 3) * 4;
+        src[br..br + 4].copy_from_slice(&[255, 0, 0, 255]);
+        blit_bgra_over(&mut target, &src, 4, 4, 1, None, 1, 1);
+        // Should land at physical (4, 4) in target, NOT be clipped off.
+        let dst_br = (4 * 6 + 4) * 4;
+        assert_eq!(&dst[dst_br..dst_br + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blit_bgra_over_still_upscales_small_1x_subsurface_on_2x_root() {
+        // 6x6 physical target at scale=2. Small 1x1 subsurface at (0, 0) with src_scale=1
+        // fits easily when scaled 2x to 2x2, so it must upscale 2x.
+        let mut dst = vec![0u8; 6 * 6 * 4];
+        let mut target = CompositeTarget {
+            pixels: &mut dst,
+            width: 6,
+            height: 6,
+            scale: 2,
+        };
+        let src = [0, 0, 255, 255];
+        blit_bgra_over(&mut target, &src, 1, 1, 1, None, 0, 0);
+        for y in 0..2 {
+            for x in 0..2 {
+                let off = (y * 6 + x) * 4;
+                assert_eq!(&dst[off..off + 4], &[0, 0, 255, 255]);
+            }
+        }
+        // Pixel (2, 0) remains untouched.
+        assert_eq!(&dst[2 * 4..3 * 4], &[0, 0, 0, 0]);
     }
 }
