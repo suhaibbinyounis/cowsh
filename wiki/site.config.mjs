@@ -17,7 +17,7 @@ function readWorkspaceVersion() {
 export const SITE = {
   name: "cowsh Docs",
   shortName: "cowsh",
-  tagline: "Millisecond Copy-on-Write Linux microVMs for Apple Silicon",
+  tagline: "Millisecond Copy-on-Write Linux microVMs & Native Linux GUI Apps for Apple Silicon",
   version: readWorkspaceVersion(),
   kernelVersion: "6.12.11",
   snapshotFormat: "COWSHST7",
@@ -44,7 +44,7 @@ export const CATEGORIES = [
         title: "cowsh",
         navLabel: "Overview",
         summary:
-          "Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon with APFS-cloned disks, Cowfile builds, parallel matrix runs, Rust SDK, and native MCP.",
+          "Millisecond Copy-on-Write ARM64 Linux microVMs and one-command native macOS Linux GUI apps on Apple Silicon, with live virtio-fs mounts, shims, IDE bridges, Cowfile builds, parallel matrix testing, Rust SDK, and MCP.",
       },
       {
         slug: "install",
@@ -59,6 +59,20 @@ export const CATEGORIES = [
     id: "guides",
     label: "Guides",
     pages: [
+      {
+        slug: "linux-apps",
+        title: "Linux Apps & Native GUI",
+        navLabel: "Linux Apps & GUI",
+        summary:
+          "Install Linux desktop apps into macOS /Applications with cowsh apt, apk, dnf, or flatpak, complete with Retina 2x HiDPI windows, native fullscreen, virtio-snd audio, and persistent or ephemeral state.",
+      },
+      {
+        slug: "macos-integration",
+        title: "Live Mounts, Shims & IDE",
+        navLabel: "Mounts, Shims & IDE",
+        summary:
+          "Live-mount macOS project folders over virtio-fs, expose Linux binaries on your macOS PATH with cowsh shim, and connect VS Code, Cursor, or Zed via cowsh ide.",
+      },
       {
         slug: "distros-and-cowfile",
         title: "Distros & Cowfile",
@@ -78,7 +92,7 @@ export const CATEGORIES = [
         title: "Disks, Diffs & Networking",
         navLabel: "Disks, Diffs & Networking",
         summary:
-          "APFS Copy-on-Write ext4 disks, pure-Rust filesystem diffs and cache-coherent commits, warm runtime branching, user-space NAT, and host port forwarding.",
+          "APFS Copy-on-Write ext4 disks, pure-Rust filesystem diffs and cache-coherent commits, warm runtime branching, user-space NAT, egress allowlists, and host port forwarding.",
       },
     ],
   },
@@ -115,10 +129,10 @@ export const CATEGORIES = [
     pages: [
       {
         slug: "architecture",
-        title: "Architecture & Internals",
-        navLabel: "Architecture & Internals",
+        title: "Architecture & Stack",
+        navLabel: "Architecture & Stack",
         summary:
-          "Apple Silicon Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, and the 5-crate Rust workspace.",
+          "Full transparency into what cowsh builds from scratch in Rust vs. what it builds on: Apple Silicon Hypervisor.framework VMM, IPA memory map, COWSHST7 snapshots, VirtIO-MMIO v2 devices, Wayland GUI pipeline, and the 5-crate workspace.",
       },
     ],
   },

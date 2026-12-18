@@ -59,6 +59,18 @@ function renderStatsHero() {
 function renderFeatureGrid(rootPrefix) {
   const features = [
     {
+      title: "Linux Apps in /Applications",
+      desc: "Install Linux desktop apps with cowsh apt, apk, dnf, or flatpak. Real .icns icons, Retina 2x HiDPI windows, fullscreen, and virtio-snd audio with zero XQuartz.",
+      href: `${rootPrefix}linux-apps/`,
+      tag: "apt / apk / dnf / flatpak",
+    },
+    {
+      title: "Live Mounts, Shims & IDE",
+      desc: "Mount macOS folders live over virtio-fs, expose Linux binaries on your macOS PATH with cowsh shim, and attach VS Code, Cursor, or Zed via cowsh ide.",
+      href: `${rootPrefix}macos-integration/`,
+      tag: "--mount / shim / ide",
+    },
+    {
       title: "Instant Snapshots",
       desc: "Freeze a live ARM64 Linux VM once and restore clean isolated copies in milliseconds with mmap Copy-on-Write memory.",
       href: `${rootPrefix}worker-pool/`,
@@ -66,7 +78,7 @@ function renderFeatureGrid(rootPrefix) {
     },
     {
       title: "Distros & Cowfile",
-      desc: "Spin up Alpine, Debian, Ubuntu, Fedora, Arch, or any OCI image. Build cached snapshots from Cowfile or Dockerfile.",
+      desc: "Pull Alpine, Debian, Ubuntu, Fedora, Rocky, openSUSE, or any ARM64 OCI image. Build SHA-256 cached snapshots from Cowfile or Dockerfile.",
       href: `${rootPrefix}distros-and-cowfile/`,
       tag: "cowsh build",
     },
@@ -78,21 +90,21 @@ function renderFeatureGrid(rootPrefix) {
     },
     {
       title: "APFS CoW Disks & Diffs",
-      desc: "Attach ext4 disks cloned via fclonefileat(2) in microseconds. Inspect exact file changes with cowsh diff or commit them.",
+      desc: "Attach ext4 disks cloned via fclonefileat(2) in microseconds. Inspect exact file changes with cowsh diff or commit them atomically.",
       href: `${rootPrefix}storage-and-networking/`,
       tag: "Zero-copy APFS",
     },
     {
-      title: "User-Space NAT & Ports",
-      desc: "Opt into outbound TCP/UDP/DNS networking with --net and forward guest services to macOS localhost with -p. No root required.",
+      title: "User-Space NAT & Allowlists",
+      desc: "Air-gapped by default. Opt into outbound networking with --net, enforce domain/IP/CIDR egress allowlists with --net-allow, and forward ports with -p.",
       href: `${rootPrefix}storage-and-networking/#networking-and-port-forwarding`,
-      tag: "--net & -p",
+      tag: "--net-allow & -p",
     },
     {
-      title: "Native MCP & Rust SDK",
-      desc: "Expose isolated Linux execution and matrix testing directly to AI coding agents over stdio, or embed cowsh-sdk in Rust.",
+      title: "Native MCP & Multi-Lang SDKs",
+      desc: "Give AI coding agents hardware-isolated Linux sandboxes via cowsh mcp, or embed cowsh-sdk in Rust, Python, and TypeScript.",
       href: `${rootPrefix}matrix-and-mcp/#mcp-server-for-ai-agents`,
-      tag: "cowsh mcp",
+      tag: "cowsh mcp / SDK",
     },
   ];
 
@@ -129,7 +141,7 @@ function renderLifecycleDiagram() {
       <div class="flow-step">
         <span class="flow-num">03</span>
         <p class="flow-title">Run &amp; Discard</p>
-        <p class="flow-desc">Stream TTY or command I/O over <code>virtio-vsock</code>. Exit cleanly, or inspect and commit disk changes with <code>cowsh diff</code>.</p>
+        <p class="flow-desc">Stream TTY, command I/O, or native Wayland GUI frames over <code>virtio-vsock</code>. Exit cleanly, or inspect and commit disk changes with <code>cowsh diff</code>.</p>
       </div>
     </div>
     <figcaption>Every shell runs in its own hardware-isolated Apple Silicon VM with zero shared mutable state.</figcaption>
@@ -146,6 +158,7 @@ function renderMemoryMapDiagram() {
     { addr: "0x0A00_1000", size: "4 KiB", name: "VirtIO-MMIO Slot 1 (virtio-blk, IRQ 49)", kind: "virtio" },
     { addr: "0x0A00_2000", size: "4 KiB", name: "VirtIO-MMIO Slot 2 (virtio-net, IRQ 50)", kind: "virtio" },
     { addr: "0x0A00_3000", size: "4 KiB", name: "VirtIO-MMIO Slot 3 (virtio-fs, IRQ 51)", kind: "virtio" },
+    { addr: "0x0A00_4000", size: "4 KiB", name: "VirtIO-MMIO Slot 4 (virtio-snd, IRQ 52)", kind: "virtio" },
     { addr: "0x4000_0000", size: "64 MiB to 16 GiB", name: "Guest RAM (Kernel Image, Initramfs, DTB, Page Heap)", kind: "ram" },
   ];
 

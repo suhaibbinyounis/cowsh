@@ -74,7 +74,7 @@ Update to the latest release in place:
 cowsh update
 ```
 
-Remove `cowsh` and everything it created (stops running pools and `cowsh ide` sessions, uninstalls binaries across `PATH`/Homebrew/Cargo, deletes `~/.cowsh`, removes `cowsh`-generated `.app` bundles under `~/Applications/cowsh Apps`, cleans the `Include` hook from `~/.ssh/config`, and sweeps leftover temp files):
+Remove `cowsh` and everything it created (stops running pools and `cowsh ide` sessions, uninstalls binaries across `PATH`/Homebrew/Cargo, deletes `~/.cowsh`, removes `cowsh`-generated `.app` bundles under `/Applications` or `~/Applications/cowsh Apps`, cleans the `Include` hook from `~/.ssh/config`, and sweeps leftover temp files):
 
 ```bash
 # Full interactive removal (pass --yes to skip confirmation)
