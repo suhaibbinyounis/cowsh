@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 
 use crate::devices::MmioDevice;
 use crate::devices::virtio_queue::{VirtqChain, Virtqueue, VirtqueueState};
@@ -51,6 +52,7 @@ const PCM_INFO_BYTES: usize = 32;
 const CHMAP_INFO_BYTES: usize = 24;
 const MAX_CTL_REQ_BYTES: usize = 4096;
 const MAX_TX_PCM_BYTES: usize = 1024 * 1024;
+const STREAM_GEN_MASK: u64 = 0x0000_ffff_ffff_ffff;
 
 #[derive(Debug, Clone)]
 pub struct VirtioSndSnapshot {
@@ -79,17 +81,58 @@ impl Default for StreamParams {
 }
 
 struct AudioCallbackState {
-    completions: Mutex<VecDeque<u16>>,
+    completions: Mutex<VecDeque<(u64, u16)>>,
     notify_fd: Arc<AtomicI32>,
+}
+
+impl AudioCallbackState {
+    fn push_completion(&self, generation: u64, head_index: u16) {
+        if let Ok(mut q) = self.completions.lock() {
+            q.push_back((generation, head_index));
+        }
+        let fd = self.notify_fd.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte = [1u8];
+            unsafe {
+                let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+            }
+        }
+    }
+}
+
+enum AudioCmd {
+    Prepare {
+        generation: u64,
+        sample_rate: u32,
+        channels: u8,
+    },
+    Enqueue {
+        generation: u64,
+        head_index: u16,
+        sample_rate: u32,
+        channels: u8,
+        pcm: Vec<u8>,
+    },
+    Start {
+        generation: u64,
+        sample_rate: u32,
+        channels: u8,
+    },
+    Stop,
+    Shutdown,
+}
+
+struct AudioWorker {
+    tx: mpsc::Sender<AudioCmd>,
+    handle: Option<JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
 mod macos_audio {
-    use super::AudioCallbackState;
+    use super::{AudioCallbackState, STREAM_GEN_MASK};
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, OnceLock};
 
     type OSStatus = i32;
     type AudioQueueRef = *mut c_void;
@@ -153,6 +196,23 @@ mod macos_audio {
         fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
     }
 
+    fn carbon_core_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            // Preflight CarbonCore before touching AudioQueueNewOutput. On some macOS
+            // versions AudioToolboxCore's CAAppWorkArounds::CSCheckFix jumps through a
+            // -1 sentinel function pointer (SIGBUS) if dlopen(CarbonCore) returns NULL.
+            let handle = unsafe {
+                libc::dlopen(
+                    c"/System/Library/Frameworks/CoreServices.framework/Frameworks/CarbonCore.framework/CarbonCore"
+                        .as_ptr(),
+                    libc::RTLD_LAZY,
+                )
+            };
+            !handle.is_null()
+        })
+    }
+
     unsafe extern "C" fn output_callback(
         in_user_data: *mut c_void,
         in_aq: AudioQueueRef,
@@ -161,21 +221,14 @@ mod macos_audio {
         if in_user_data.is_null() || in_buf.is_null() {
             return;
         }
-        let head_index = unsafe { (*in_buf).m_user_data as usize as u16 };
+        let packed = unsafe { (*in_buf).m_user_data as usize as u64 };
+        let generation = packed >> 16;
+        let head_index = (packed & 0xffff) as u16;
         unsafe {
             let _ = AudioQueueFreeBuffer(in_aq, in_buf);
         }
         let state = unsafe { &*(in_user_data as *const AudioCallbackState) };
-        if let Ok(mut q) = state.completions.lock() {
-            q.push_back(head_index);
-        }
-        let fd = state.notify_fd.load(Ordering::Acquire);
-        if fd >= 0 {
-            let byte = [1u8];
-            unsafe {
-                let _ = libc::write(fd, byte.as_ptr().cast(), 1);
-            }
-        }
+        state.push_completion(generation, head_index);
     }
 
     pub struct AudioBackend {
@@ -184,11 +237,11 @@ mod macos_audio {
         started: bool,
     }
 
-    // AudioQueueRef is thread-safe for enqueue/start/stop/dispose when serialized by DeviceBus mutex.
-    unsafe impl Send for AudioBackend {}
-
     impl AudioBackend {
         pub fn new(sample_rate: u32, channels: u8, state: Arc<AudioCallbackState>) -> Option<Self> {
+            if !carbon_core_available() {
+                return None;
+            }
             let ch = u32::from(channels.clamp(1, 2));
             let bytes_per_frame = ch * 2;
             let asbd = AudioStreamBasicDescription {
@@ -229,7 +282,7 @@ mod macos_audio {
             })
         }
 
-        pub fn enqueue(&mut self, head_index: u16, pcm: &[u8]) -> bool {
+        pub fn enqueue(&mut self, generation: u64, head_index: u16, pcm: &[u8]) -> bool {
             if pcm.is_empty() || self.queue.is_null() {
                 return false;
             }
@@ -241,10 +294,11 @@ mod macos_audio {
             if rc != 0 || buf.is_null() {
                 return false;
             }
+            let packed = ((generation & STREAM_GEN_MASK) << 16) | u64::from(head_index);
             unsafe {
                 ptr::copy_nonoverlapping(pcm.as_ptr(), (*buf).m_audio_data.cast::<u8>(), pcm.len());
                 (*buf).m_audio_data_byte_size = byte_len;
-                (*buf).m_user_data = usize::from(head_index) as *mut c_void;
+                (*buf).m_user_data = (packed as usize) as *mut c_void;
             }
             let rc = unsafe { AudioQueueEnqueueBuffer(self.queue, buf, 0, ptr::null()) };
             if rc != 0 {
@@ -306,7 +360,7 @@ mod macos_audio {
             None
         }
 
-        pub fn enqueue(&mut self, _head_index: u16, _pcm: &[u8]) -> bool {
+        pub fn enqueue(&mut self, _generation: u64, _head_index: u16, _pcm: &[u8]) -> bool {
             false
         }
 
@@ -318,10 +372,85 @@ mod macos_audio {
 
 use macos_audio::AudioBackend;
 
+fn run_audio_worker(rx: mpsc::Receiver<AudioCmd>, state: Arc<AudioCallbackState>) {
+    let mut backend: Option<AudioBackend> = None;
+    let mut active_gen: u64 = 0;
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            AudioCmd::Prepare {
+                generation,
+                sample_rate,
+                channels,
+            } => {
+                if let Some(mut be) = backend.take() {
+                    be.stop_and_dispose();
+                }
+                active_gen = generation;
+                backend = AudioBackend::new(sample_rate, channels, Arc::clone(&state));
+            }
+            AudioCmd::Start {
+                generation,
+                sample_rate,
+                channels,
+            } => {
+                if backend.is_none() || active_gen != generation {
+                    if let Some(mut be) = backend.take() {
+                        be.stop_and_dispose();
+                    }
+                    active_gen = generation;
+                    backend = AudioBackend::new(sample_rate, channels, Arc::clone(&state));
+                }
+                if let Some(ref mut be) = backend {
+                    be.start();
+                }
+            }
+            AudioCmd::Enqueue {
+                generation,
+                head_index,
+                sample_rate,
+                channels,
+                pcm,
+            } => {
+                if backend.is_none() {
+                    active_gen = generation;
+                    backend = AudioBackend::new(sample_rate, channels, Arc::clone(&state));
+                }
+                let enqueued = if generation == active_gen {
+                    backend
+                        .as_mut()
+                        .is_some_and(|be| be.enqueue(generation, head_index, &pcm))
+                } else {
+                    false
+                };
+                if !enqueued {
+                    state.push_completion(generation, head_index);
+                }
+            }
+            AudioCmd::Stop => {
+                if let Some(mut be) = backend.take() {
+                    be.stop_and_dispose();
+                }
+            }
+            AudioCmd::Shutdown => {
+                if let Some(mut be) = backend.take() {
+                    be.stop_and_dispose();
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(mut be) = backend.take() {
+        be.stop_and_dispose();
+    }
+}
+
 /// VirtIO-MMIO v2 Sound device (device ID 25) exposing one stereo S16LE playback stream.
 ///
-/// AudioToolbox is initialized lazily only when `audio_enabled` is true (`--gui`), so non-GUI
-/// runs never load or touch macOS audio services.
+/// AudioToolbox is initialized lazily on a dedicated `cowsh-audio` thread only when
+/// `audio_enabled` is true (`--gui`), so non-GUI runs never spawn audio threads or touch
+/// macOS audio services, and vCPU threads never block on AudioQueue XPC.
 pub struct VirtioSnd {
     device_features_sel: u32,
     driver_features: u64,
@@ -335,14 +464,21 @@ pub struct VirtioSnd {
     present: bool,
     audio_enabled: bool,
     params: StreamParams,
+    stream_gen: u64,
     callback_state: Arc<AudioCallbackState>,
-    backend: Option<AudioBackend>,
+    worker: Option<AudioWorker>,
     in_flight_tx: HashMap<u16, VirtqChain>,
 }
 
 impl Default for VirtioSnd {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for VirtioSnd {
+    fn drop(&mut self) {
+        self.stop_worker();
     }
 }
 
@@ -370,11 +506,12 @@ impl VirtioSnd {
             present: false,
             audio_enabled: false,
             params: StreamParams::default(),
+            stream_gen: 0,
             callback_state: Arc::new(AudioCallbackState {
                 completions: Mutex::new(VecDeque::new()),
                 notify_fd: Arc::new(AtomicI32::new(-1)),
             }),
-            backend: None,
+            worker: None,
             in_flight_tx: HashMap::new(),
         }
     }
@@ -396,11 +533,40 @@ impl VirtioSnd {
             .store(fd.unwrap_or(-1), Ordering::Release);
     }
 
+    fn bump_generation(&mut self) -> u64 {
+        self.stream_gen = self.stream_gen.wrapping_add(1) & STREAM_GEN_MASK;
+        self.stream_gen
+    }
+
+    fn ensure_worker(&mut self) -> Option<&mpsc::Sender<AudioCmd>> {
+        if self.worker.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let state = Arc::clone(&self.callback_state);
+            let handle = thread::Builder::new()
+                .name("cowsh-audio".to_string())
+                .spawn(move || run_audio_worker(rx, state))
+                .ok()?;
+            self.worker = Some(AudioWorker {
+                tx,
+                handle: Some(handle),
+            });
+        }
+        self.worker.as_ref().map(|w| &w.tx)
+    }
+
+    fn stop_worker(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            let _ = worker.tx.send(AudioCmd::Shutdown);
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     pub fn detach(&mut self) {
         self.audio_enabled = false;
-        if let Some(mut be) = self.backend.take() {
-            be.stop_and_dispose();
-        }
+        self.bump_generation();
+        self.stop_worker();
         self.in_flight_tx.clear();
         if let Ok(mut q) = self.callback_state.completions.lock() {
             q.clear();
@@ -430,9 +596,8 @@ impl VirtioSnd {
     }
 
     pub fn reset_device(&mut self) {
-        if let Some(mut be) = self.backend.take() {
-            be.stop_and_dispose();
-        }
+        self.bump_generation();
+        self.stop_worker();
         self.in_flight_tx.clear();
         if let Ok(mut q) = self.callback_state.completions.lock() {
             q.clear();
@@ -537,14 +702,17 @@ impl VirtioSnd {
     }
 
     fn drain_tx_completions(&mut self, mem: &GuestMemory) -> io::Result<bool> {
-        let mut ready_heads = Vec::new();
+        let mut ready = Vec::new();
         if let Ok(mut q) = self.callback_state.completions.lock() {
-            while let Some(head) = q.pop_front() {
-                ready_heads.push(head);
+            while let Some(item) = q.pop_front() {
+                ready.push(item);
             }
         }
         let mut raised = false;
-        for head in ready_heads {
+        for (generation, head) in ready {
+            if generation != self.stream_gen {
+                continue;
+            }
             if let Some(chain) = self.in_flight_tx.remove(&head) {
                 let written = write_pcm_status(mem, &chain, VIRTIO_SND_S_OK, 0)?;
                 if self.queues[QUEUE_TX].push_used(mem, chain.head_index, written)? {
@@ -688,16 +856,18 @@ impl VirtioSnd {
         if req.len() < 8 || read_u32(req, 4) != 0 {
             return write_ctl_status(mem, chain, VIRTIO_SND_S_BAD_MSG);
         }
-        if let Some(mut be) = self.backend.take() {
-            be.stop_and_dispose();
-        }
+        let generation = self.bump_generation();
         let _ = self.flush_all_in_flight_tx(mem)?;
         if self.audio_enabled {
-            self.backend = AudioBackend::new(
-                self.params.sample_rate,
-                self.params.channels,
-                Arc::clone(&self.callback_state),
-            );
+            let sample_rate = self.params.sample_rate;
+            let channels = self.params.channels;
+            if let Some(tx) = self.ensure_worker() {
+                let _ = tx.send(AudioCmd::Prepare {
+                    generation,
+                    sample_rate,
+                    channels,
+                });
+            }
         }
         write_ctl_status(mem, chain, VIRTIO_SND_S_OK)
     }
@@ -711,15 +881,17 @@ impl VirtioSnd {
         if req.len() < 8 || read_u32(req, 4) != 0 {
             return write_ctl_status(mem, chain, VIRTIO_SND_S_BAD_MSG);
         }
-        if self.audio_enabled && self.backend.is_none() {
-            self.backend = AudioBackend::new(
-                self.params.sample_rate,
-                self.params.channels,
-                Arc::clone(&self.callback_state),
-            );
-        }
-        if let Some(ref mut be) = self.backend {
-            be.start();
+        if self.audio_enabled {
+            let generation = self.stream_gen;
+            let sample_rate = self.params.sample_rate;
+            let channels = self.params.channels;
+            if let Some(tx) = self.ensure_worker() {
+                let _ = tx.send(AudioCmd::Start {
+                    generation,
+                    sample_rate,
+                    channels,
+                });
+            }
         }
         write_ctl_status(mem, chain, VIRTIO_SND_S_OK)
     }
@@ -733,8 +905,9 @@ impl VirtioSnd {
         if req.len() < 8 || read_u32(req, 4) != 0 {
             return write_ctl_status(mem, chain, VIRTIO_SND_S_BAD_MSG);
         }
-        if let Some(mut be) = self.backend.take() {
-            be.stop_and_dispose();
+        self.bump_generation();
+        if let Some(ref worker) = self.worker {
+            let _ = worker.tx.send(AudioCmd::Stop);
         }
         if self.flush_all_in_flight_tx(mem)? {
             self.interrupt_status |= VIRTIO_MMIO_INT_VRING;
@@ -751,8 +924,9 @@ impl VirtioSnd {
         if req.len() < 8 || read_u32(req, 4) != 0 {
             return write_ctl_status(mem, chain, VIRTIO_SND_S_BAD_MSG);
         }
-        if let Some(mut be) = self.backend.take() {
-            be.stop_and_dispose();
+        self.bump_generation();
+        if let Some(ref worker) = self.worker {
+            let _ = worker.tx.send(AudioCmd::Stop);
         }
         if self.flush_all_in_flight_tx(mem)? {
             self.interrupt_status |= VIRTIO_MMIO_INT_VRING;
@@ -769,17 +943,23 @@ impl VirtioSnd {
         }
         let pcm = &buf[4..];
         if self.audio_enabled && !pcm.is_empty() {
-            if self.backend.is_none() {
-                self.backend = AudioBackend::new(
-                    self.params.sample_rate,
-                    self.params.channels,
-                    Arc::clone(&self.callback_state),
-                );
-            }
-            if let Some(ref mut be) = self.backend
-                && be.enqueue(chain.head_index, pcm)
+            let generation = self.stream_gen;
+            let sample_rate = self.params.sample_rate;
+            let channels = self.params.channels;
+            let head_index = chain.head_index;
+            let pcm_owned = pcm.to_vec();
+            if let Some(tx) = self.ensure_worker()
+                && tx
+                    .send(AudioCmd::Enqueue {
+                        generation,
+                        head_index,
+                        sample_rate,
+                        channels,
+                        pcm: pcm_owned,
+                    })
+                    .is_ok()
             {
-                self.in_flight_tx.insert(chain.head_index, chain);
+                self.in_flight_tx.insert(head_index, chain);
                 return Ok(false);
             }
         }
@@ -1046,5 +1226,42 @@ mod tests {
         assert_eq!(read_u32(&st, 0), VIRTIO_SND_S_OK);
         assert_eq!(dev.params.sample_rate, 44_100);
         assert_eq!(dev.params.channels, 2);
+    }
+
+    #[test]
+    fn stale_generation_completions_are_ignored_and_current_gen_completes() {
+        let mem = GuestMemory::allocate_anonymous(RAM_BASE, HOST_PAGE_SIZE * 2).unwrap();
+        let desc_ipa = RAM_BASE;
+        let avail_ipa = RAM_BASE + 512;
+        let used_ipa = RAM_BASE + 1024;
+        let req_ipa = RAM_BASE + 2048;
+        let resp_ipa = RAM_BASE + 2304;
+
+        let mut dev = VirtioSnd::new();
+        dev.advertise_idle();
+        dev.queues[QUEUE_TX].num = 8;
+        dev.queues[QUEUE_TX].desc_addr = desc_ipa;
+        dev.queues[QUEUE_TX].driver_addr = avail_ipa;
+        dev.queues[QUEUE_TX].device_addr = used_ipa;
+        dev.queues[QUEUE_TX].ready = true;
+        dev.stream_gen = 2;
+
+        let chain = single_chain(3, (req_ipa, 16), (resp_ipa, 8));
+        dev.in_flight_tx.insert(3, chain);
+
+        // Stale generation completion must be ignored without completing the in-flight chain.
+        dev.callback_state.push_completion(1, 3);
+        assert!(!dev.drain_tx_completions(&mem).unwrap());
+        assert!(dev.in_flight_tx.contains_key(&3));
+
+        // Current generation completion must complete the chain and write VIRTIO_SND_S_OK.
+        dev.callback_state.push_completion(2, 3);
+        assert!(dev.drain_tx_completions(&mem).unwrap());
+        assert!(dev.in_flight_tx.is_empty());
+
+        let mut st = [0u8; 8];
+        mem.read_at_ipa(resp_ipa, &mut st).unwrap();
+        assert_eq!(read_u32(&st, 0), VIRTIO_SND_S_OK);
+        assert_eq!(read_u32(&st, 4), 0);
     }
 }
