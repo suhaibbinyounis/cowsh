@@ -926,10 +926,68 @@ pub fn list_apps(store: &Store) -> io::Result<Vec<AppSpec>> {
     Ok(load_registry(store)?.into_values().collect())
 }
 
-/// Loads a single registered app by slug.
+/// Loads a single registered app by exact slug.
 pub fn get_app(store: &Store, slug: &str) -> io::Result<Option<AppSpec>> {
     validate_app_slug(slug)?;
     Ok(load_registry(store)?.remove(slug))
+}
+
+/// Resolves a registered app by exact slug, case-insensitive slug, display name
+/// (e.g. `Remmina`), or reverse-DNS short name (e.g. `remmina` -> `org-remmina-remmina`).
+pub fn resolve_app(store: &Store, query: &str) -> io::Result<Option<AppSpec>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let reg = load_registry(store)?;
+    if let Some(spec) = reg.get(q) {
+        return Ok(Some(spec.clone()));
+    }
+    let pick_unique = |matches: Vec<&AppSpec>| -> io::Result<Option<AppSpec>> {
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches[0].clone())),
+            _ => {
+                let slugs: Vec<&str> = matches.iter().map(|s| s.slug.as_str()).collect();
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ambiguous app `{q}`; matches multiple apps: {}",
+                        slugs.join(", ")
+                    ),
+                ))
+            }
+        }
+    };
+    let by_slug_ci: Vec<&AppSpec> = reg
+        .values()
+        .filter(|s| s.slug.eq_ignore_ascii_case(q))
+        .collect();
+    if let Some(found) = pick_unique(by_slug_ci)? {
+        return Ok(Some(found));
+    }
+    let by_name: Vec<&AppSpec> = reg
+        .values()
+        .filter(|s| s.name.eq_ignore_ascii_case(q))
+        .collect();
+    if let Some(found) = pick_unique(by_name)? {
+        return Ok(Some(found));
+    }
+    let by_short: Vec<&AppSpec> = reg
+        .values()
+        .filter(|s| {
+            s.slug
+                .rsplit('-')
+                .next()
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(q))
+                || s.desktop_id
+                    .as_deref()
+                    .and_then(|d| Path::new(d).file_stem().and_then(|st| st.to_str()))
+                    .and_then(|st| st.rsplit('.').next())
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(q))
+        })
+        .collect();
+    pick_unique(by_short)
 }
 
 /// Builds the guest shell command to execute `spec` with optional host file arguments rewritten
@@ -1250,5 +1308,47 @@ mod tests {
         let bytes = parse_icon_extract_output(&out).expect("decoded png");
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert!(parse_icon_extract_output("no icon here").is_none());
+    }
+
+    #[test]
+    fn resolves_apps_by_slug_display_name_and_short_reverse_dns_tail() {
+        let root = temp_dir("resolve-app");
+        let store = Store::with_root(root.join("home"));
+        let spec = AppSpec {
+            slug: "org-remmina-remmina".to_owned(),
+            name: "Remmina".to_owned(),
+            comment: None,
+            snapshot: "alpine".to_owned(),
+            exec: "remmina-file-wrapper".to_owned(),
+            terminal: false,
+            gui: true,
+            net: true,
+            mount_home: true,
+            guest_home: DEFAULT_APP_GUEST_HOME.to_owned(),
+            persist: true,
+            bundle_path: root.join("Remmina.app"),
+            desktop_id: Some("org.remmina.Remmina.desktop".to_owned()),
+            categories: Vec::new(),
+        };
+        install_app(&store, spec, Path::new("/usr/local/bin/cowsh")).unwrap();
+
+        assert_eq!(
+            resolve_app(&store, "org-remmina-remmina")
+                .unwrap()
+                .unwrap()
+                .slug,
+            "org-remmina-remmina"
+        );
+        assert_eq!(
+            resolve_app(&store, "remmina").unwrap().unwrap().slug,
+            "org-remmina-remmina"
+        );
+        assert_eq!(
+            resolve_app(&store, "Remmina").unwrap().unwrap().slug,
+            "org-remmina-remmina"
+        );
+        assert!(resolve_app(&store, "nonexistent").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

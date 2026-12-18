@@ -3895,7 +3895,7 @@ fn app_launch(
     process_start: Instant,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let store = Store::open()?;
-    let spec = cowsh_sdk::app::get_app(&store, slug)?.ok_or_else(|| {
+    let spec = cowsh_sdk::app::resolve_app(&store, slug)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("app `{slug}` is not registered; see `cowsh app list`"),
@@ -3936,17 +3936,20 @@ fn app_launch(
 
 fn app_reset(slug: &str) -> io::Result<()> {
     let store = Store::open()?;
-    let _spec = cowsh_sdk::app::get_app(&store, slug)?.ok_or_else(|| {
+    let spec = cowsh_sdk::app::resolve_app(&store, slug)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("app `{slug}` is not registered; see `cowsh app list`"),
         )
     })?;
-    let cleared = cowsh_sdk::app::reset_app_state(&store, slug)?;
+    let cleared = cowsh_sdk::app::reset_app_state(&store, &spec.slug)?;
     if cleared {
-        println!("Reset saved state for app `{slug}` (next launch starts fresh)");
+        println!(
+            "Reset saved state for app `{}` (next launch starts fresh)",
+            spec.slug
+        );
     } else {
-        println!("App `{slug}` had no saved state to clear.");
+        println!("App `{}` had no saved state to clear.", spec.slug);
     }
     Ok(())
 }
@@ -3966,8 +3969,14 @@ fn app_remove(slug: Option<&str>, all: bool) -> io::Result<()> {
         return Ok(());
     }
     let target = slug.ok_or_else(|| invalid_input("missing app slug"))?;
-    if cowsh_sdk::app::remove_app(&store, target)? {
-        println!("Removed app `{target}`");
+    let Some(spec) = cowsh_sdk::app::resolve_app(&store, target)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("app `{target}` is not registered"),
+        ));
+    };
+    if cowsh_sdk::app::remove_app(&store, &spec.slug)? {
+        println!("Removed app `{}`", spec.slug);
         Ok(())
     } else {
         Err(io::Error::new(
@@ -3985,7 +3994,7 @@ fn build_pkg_install_command(manager: PkgManager, packages: &[String]) -> String
             "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y {pkg_list} && (apt-get install -y --no-install-recommends fonts-noto-core fonts-noto-color-emoji >/dev/null 2>&1 || true)"
         ),
         PkgManager::Apk => format!(
-            "apk update && apk add --no-cache {pkg_list} && (apk add --no-cache font-noto font-noto-indic font-noto-arabic font-noto-emoji >/dev/null 2>&1 || true)"
+            "apk update && apk add --no-cache {pkg_list} && (apk add --no-cache bash font-noto font-noto-indic font-noto-arabic font-noto-emoji >/dev/null 2>&1 || true)"
         ),
         PkgManager::Dnf => format!(
             "dnf install -y {pkg_list} && (dnf install -y google-noto-sans-fonts google-noto-emoji-color-fonts >/dev/null 2>&1 || true)"
