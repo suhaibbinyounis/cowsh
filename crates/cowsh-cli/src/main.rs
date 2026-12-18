@@ -3607,6 +3607,65 @@ fn extract_guest_icon_png(sdk: &Cowsh, snap_name: &str, icon: Option<&str>) -> O
     cowsh_sdk::app::parse_icon_extract_output(&stdout)
 }
 
+fn ensure_disk_snapshot_compat(
+    store: &Store,
+    snap_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let snap_dir = store.snapshot(snap_name)?;
+    let expected_gic = cowsh_hv::Gic::parameters()
+        .ok()
+        .map(|p| SnapshotGicCompat::from(&p));
+    match inspect_snapshot_compat(&snap_dir, expected_gic.as_ref(), false) {
+        SnapshotCompatStatus::Ready(_) | SnapshotCompatStatus::Missing => Ok(()),
+        SnapshotCompatStatus::Incompatible { reason, .. } => {
+            let base_ext4 = snap_dir.join("base.ext4");
+            if !base_ext4.is_file() {
+                return Ok(());
+            }
+            let (ram_mb, cpus) = fs::read(snap_dir.join("manifest.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .map(|raw| {
+                    let ram_mb = raw
+                        .get("ram_size")
+                        .and_then(|v| v.as_u64())
+                        .map(|bytes| (bytes / (1024 * 1024)).max(128))
+                        .unwrap_or(4096);
+                    let cpus = raw
+                        .get("vcpu_count")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.max(1))
+                        .unwrap_or(4);
+                    (ram_mb, cpus)
+                })
+                .unwrap_or((4096, 4));
+            eprintln!(
+                "Snapshot `{snap_name}` needs refresh for cowsh {} ({reason}); re-freezing with existing disk...",
+                env!("CARGO_PKG_VERSION")
+            );
+            let status = Command::new(std::env::current_exe()?)
+                .arg("freeze")
+                .arg(snap_name)
+                .arg("--disk")
+                .arg(&base_ext4)
+                .arg("--memory")
+                .arg(ram_mb.to_string())
+                .arg("--cpus")
+                .arg(cpus.to_string())
+                .arg("--force")
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "failed to refresh snapshot `{snap_name}` ({status}); rebuild manually with `cowsh freeze {snap_name} --disk {} --force`",
+                    base_ext4.display()
+                ))
+                .into());
+            }
+            Ok(())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn app_sync(
     snapshot: Option<String>,
@@ -3621,6 +3680,7 @@ fn app_sync(
     let store = Store::open()?;
     let snap_name = snapshot.unwrap_or_else(|| store.active_default_snapshot());
     ensure_snapshot(&snap_name, &store)?;
+    ensure_disk_snapshot_compat(&store, &snap_name)?;
     let apps_dir = match dir {
         Some(d) => d,
         None => cowsh_sdk::app::default_apps_bundle_dir()?,
@@ -3841,6 +3901,7 @@ fn app_launch(
             format!("app `{slug}` is not registered; see `cowsh app list`"),
         )
     })?;
+    ensure_disk_snapshot_compat(&store, &spec.snapshot)?;
     let host_home = if spec.mount_home {
         std::env::var_os("HOME").map(PathBuf::from)
     } else {
@@ -4012,6 +4073,8 @@ fn pkg_install(
             4,
             false,
         )?;
+    } else {
+        ensure_disk_snapshot_compat(&store, &snap_name)?;
     }
 
     let sdk = Cowsh::with_home(store.root());
@@ -4166,6 +4229,7 @@ fn pkg_remove(
     let store = Store::open()?;
     let snap_name = snapshot.unwrap_or_else(|| manager.default_distro().to_owned());
     ensure_snapshot(&snap_name, &store)?;
+    ensure_disk_snapshot_compat(&store, &snap_name)?;
 
     let sdk = Cowsh::with_home(store.root());
     let before_slugs: std::collections::HashSet<String> = {
@@ -4247,6 +4311,7 @@ fn pkg_search(
     let store = Store::open()?;
     let snap_name = snapshot.unwrap_or_else(|| manager.default_distro().to_owned());
     ensure_snapshot(&snap_name, &store)?;
+    ensure_disk_snapshot_compat(&store, &snap_name)?;
     let cmd = build_pkg_search_command(manager, &query);
     run_guest(
         Some(&snap_name),
