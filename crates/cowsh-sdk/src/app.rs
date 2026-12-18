@@ -645,11 +645,17 @@ fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
         "#!/bin/sh\n\
          {APP_LAUNCHER_MARKER}\n\
          # App: {} (snapshot: {})\n\
+         export PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${{PATH:-}}\"\n\
          if [ -z \"${{COWSH_BIN:-}}\" ]; then\n\
            COWSH_BIN={bin_quoted}\n\
          fi\n\
          if [ ! -x \"$COWSH_BIN\" ]; then\n\
            COWSH_BIN=\"$(command -v cowsh 2>/dev/null || echo cowsh)\"\n\
+         fi\n\
+         if [ $# -gt 0 ]; then\n\
+           case \"$1\" in\n\
+             -psn_*) shift ;;\n\
+           esac\n\
          fi\n",
         spec.name, spec.snapshot
     );
@@ -670,7 +676,13 @@ fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
     } else {
         format!(
             "{header}\
-             exec \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\"\n"
+             if [ ! -t 2 ]; then\n\
+               LOG_DIR=\"${{COWSH_HOME:-$HOME/.cowsh}}/apps/{slug}\"\n\
+               mkdir -p \"$LOG_DIR\" 2>/dev/null || true\n\
+               exec >>\"$LOG_DIR/launch.log\" 2>&1\n\
+             fi\n\
+             exec \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\"\n",
+            slug = spec.slug
         )
     }
 }

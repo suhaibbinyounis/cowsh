@@ -1370,8 +1370,11 @@ fn encode_attr(buf: &mut [u8], ino: u64, meta: &Metadata) {
     write_u32(buf, 56, meta.ctime_nsec() as u32);
     write_u32(buf, 60, meta.mode());
     write_u32(buf, 64, meta.nlink() as u32);
-    write_u32(buf, 68, meta.uid());
-    write_u32(buf, 72, meta.gid());
+    // Guest processes run as root (uid=0, gid=0); map host ownership so apps
+    // like Firefox, Chromium, and git do not reject mounted host directories
+    // owned by a macOS host uid (e.g. 501).
+    write_u32(buf, 68, 0);
+    write_u32(buf, 72, 0);
     write_u32(buf, 76, meta.rdev() as u32);
     write_u32(buf, 80, meta.blksize() as u32);
     write_u32(buf, 84, 0);
@@ -1568,6 +1571,8 @@ mod tests {
         assert_eq!(err, 0);
         let hello_id = read_u64(payload, 0);
         assert!(hello_id > FUSE_ROOT_ID);
+        assert_eq!(read_u32(payload, 40 + 68), 0); // uid mapped to guest root
+        assert_eq!(read_u32(payload, 40 + 72), 0); // gid mapped to guest root
 
         let open_body = [0u8; 8]; // O_RDONLY
         let reply = fs_be
