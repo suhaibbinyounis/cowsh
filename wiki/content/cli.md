@@ -22,7 +22,8 @@ related:
 | `cowsh cache <subcmd>` | Inspect or prune the content-addressed OCI layer cache (`info`, `prune`) |
 | `cowsh shim <subcmd>` | Create transparent macOS `PATH` shims for Linux tools (`add`, `list`, `rm`, `path`) |
 | `cowsh ide <subcmd>` | Launch Remote-SSH IDE bridges with live `virtio-fs` mounts (`up`, `list`, `down`, `ssh-config`) |
-| `cowsh app <subcmd>` | Generate Spotlight-indexable macOS `.app` launchers for Linux GUI & terminal apps (`sync`, `add`, `list`, `launch`, `rm`) |
+| `cowsh apt\|apk\|dnf\|flatpak <subcmd>` | One-command Linux app installer (`install`, `remove`, `search`) with auto-provisioned snapshots, real `.icns` icons in `/Applications`, and `--persist` / `--ephemeral` state |
+| `cowsh app <subcmd>` | Manage Spotlight-indexable macOS `.app` launchers for Linux GUI & terminal apps (`sync`, `add`, `list`, `launch`, `reset`, `rm`) |
 | `cowsh disk <subcmd>` | Manage sparse `ext4` disks (`create`, `import`, `resize`, `discard`) |
 | `cowsh diff <base> <clone>` | Diff a session's CoW disk against its parent snapshot |
 | `cowsh pool <subcmd>` | Manage the pre-warmed worker pool (`start`, `stop`, `status`, `exec`) |
@@ -48,7 +49,8 @@ related:
 | `-v, --volume <host:guest[:ro]>` | none | Sync a host directory into the guest via sparse `ext4` (writes sync back on exit unless `:ro`) |
 | `-w, --workdir <path>` | snapshot default | Set working directory inside the guest |
 | `-e, --env <KEY=VAL>` | none | Set guest environment variable (repeatable) |
-| `--persist` | `false` | Commit disk mutations back to the snapshot on clean exit |
+| `--persist` | `false` | Commit disk mutations back to the snapshot on clean exit (for `cowsh apt\|apk\|dnf\|flatpak install` and `cowsh app`, defaults to `true` for per-app saved state) |
+| `--ephemeral` | `false` | For `cowsh apt\|apk\|dnf\|flatpak install` and `cowsh app`: start each app launch with a fresh clean CoW session without saving user state |
 | `--keep-disk` | `false` | Keep the APFS session disk clone after exit for `cowsh diff` |
 | `--batch` | `false` | Stream newline-delimited commands over one pooled session |
 | `--timeout <secs>` | none | Terminate guest execution after `<secs>` seconds |
@@ -59,7 +61,7 @@ related:
 | Variable | Description |
 | --- | --- |
 | `COWSH_HOME` | Override state directory (default: `~/.cowsh`) |
-| `COWSH_APPS_DIR` | Override macOS `.app` launcher output folder (default: `~/Applications/cowsh Apps`) |
+| `COWSH_APPS_DIR` | Override macOS `.app` launcher output folder (default: `/Applications` when writable, otherwise `~/Applications/cowsh Apps`) |
 | `COWSH_NO_POOL=1` | Bypass the warm worker pool and perform a direct daemonless CoW thaw |
 | `COWSH_POOL_WORKERS` | Number of standby workers maintained by `cowsh pool start` |
 | `COWSH_KERNEL` | Path to a custom ARM64 Linux `Image` binary |

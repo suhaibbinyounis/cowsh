@@ -9,20 +9,27 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::shell_single_quote;
 use crate::shim::rewrite_host_arg;
 use crate::store::Store;
+use crate::{HostMount, shell_single_quote};
 
 /// Default guest mount point for `$HOME` when launching a desktop app.
 pub const DEFAULT_APP_GUEST_HOME: &str = "/host-home";
+/// Guest mount point for per-app persistent state when `$HOME` is not mounted or
+/// `$COWSH_HOME` lives outside `$HOME`.
+pub const DEFAULT_APP_STATE_GUEST_HOME: &str = "/app-home";
 /// Marker line embedded in generated `.app/Contents/MacOS/launcher` scripts for safe removal.
 pub const APP_LAUNCHER_MARKER: &str = "# cowsh-app v1";
 /// Sentinel emitted between `.desktop` files during guest scan.
 const DESKTOP_SCAN_BEGIN: &str = "___COWSH_DESKTOP_BEGIN___";
 const DESKTOP_SCAN_END: &str = "___COWSH_DESKTOP_END___";
+const ICON_B64_BEGIN: &str = "___COWSH_ICON_B64_BEGIN___";
+const ICON_B64_END: &str = "___COWSH_ICON_B64_END___";
 
 /// Parsed FreeDesktop `.desktop` application entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,11 +67,20 @@ pub struct AppSpec {
     pub mount_home: bool,
     #[serde(default = "default_guest_home")]
     pub guest_home: String,
+    #[serde(default)]
+    pub persist: bool,
     pub bundle_path: PathBuf,
     #[serde(default)]
     pub desktop_id: Option<String>,
     #[serde(default)]
     pub categories: Vec<String>,
+}
+
+/// Computed guest launch plan (command + optional VirtIO-fs mount) for a registered app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppLaunchPlan {
+    pub command: String,
+    pub mount: Option<HostMount>,
 }
 
 fn default_true() -> bool {
@@ -75,13 +91,35 @@ fn default_guest_home() -> String {
     DEFAULT_APP_GUEST_HOME.to_owned()
 }
 
+fn dir_is_writable(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let Ok(cstr) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 /// Default macOS Applications directory for Spotlight-indexed cowsh launchers.
+///
+/// Respects `COWSH_APPS_DIR` first, then prefers `/Applications` when writable so
+/// installed Linux apps appear directly alongside native macOS apps, and falls back
+/// to `~/Applications/cowsh Apps`.
 pub fn default_apps_bundle_dir() -> io::Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("COWSH_APPS_DIR")
         && !override_dir.trim().is_empty()
     {
         return Ok(PathBuf::from(override_dir));
     }
+    let system_apps = PathBuf::from("/Applications");
+    if dir_is_writable(&system_apps) {
+        return Ok(system_apps);
+    }
+    fallback_user_apps_dir()
+}
+
+fn fallback_user_apps_dir() -> io::Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -89,6 +127,24 @@ pub fn default_apps_bundle_dir() -> io::Result<PathBuf> {
         )
     })?;
     Ok(PathBuf::from(home).join("Applications").join("cowsh Apps"))
+}
+
+/// Host directory storing per-app persistent state (`$COWSH_HOME/apps/<slug>/home`).
+pub fn app_state_home(store: &Store, slug: &str) -> io::Result<PathBuf> {
+    validate_app_slug(slug)?;
+    Ok(store.apps_dir().join(slug).join("home"))
+}
+
+/// Clears a registered app's persistent state directory (`$COWSH_HOME/apps/<slug>`).
+/// Returns `true` if saved state existed and was removed.
+pub fn reset_app_state(store: &Store, slug: &str) -> io::Result<bool> {
+    validate_app_slug(slug)?;
+    let dir = store.apps_dir().join(slug);
+    if !dir.exists() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(true)
 }
 
 /// Validates and normalizes an app slug (`a-z`, `0-9`, `-`, `_`).
@@ -278,7 +334,7 @@ pub fn parse_desktop_entry(filename: &str, content: &str) -> Option<DesktopEntry
 
 /// POSIX shell command run inside a snapshot to dump all `.desktop` files in one pass.
 pub fn build_desktop_scan_command() -> &'static str {
-    "for d in /usr/share/applications /usr/local/share/applications /root/.local/share/applications; do \
+    "for d in /usr/share/applications /usr/local/share/applications /root/.local/share/applications /var/lib/flatpak/exports/share/applications /root/.local/share/flatpak/exports/share/applications; do \
        [ -d \"$d\" ] || continue; \
        for f in \"$d\"/*.desktop; do \
          [ -f \"$f\" ] || continue; \
@@ -312,6 +368,184 @@ pub fn parse_desktop_scan_output(stdout: &str) -> Vec<DesktopEntry> {
         }
     }
     by_slug.into_values().collect()
+}
+
+/// Builds a guest shell command that locates the highest-resolution PNG icon for
+/// `icon` (either an absolute path or a FreeDesktop icon theme name) and prints it
+/// as base64 between `ICON_B64_BEGIN` and `ICON_B64_END` (capped at 512 KiB).
+pub fn build_icon_extract_command(icon: &str) -> String {
+    let icon_q = shell_single_quote(icon.trim());
+    format!(
+        "ICON={icon_q}; FOUND=''; \
+         if [ -f \"$ICON\" ]; then \
+           case \"$ICON\" in *.png|*.PNG) FOUND=\"$ICON\" ;; esac; \
+         fi; \
+         if [ -z \"$FOUND\" ]; then \
+           for dir in \
+             /usr/share/icons/hicolor/512x512/apps \
+             /usr/share/icons/hicolor/256x256/apps \
+             /usr/share/icons/hicolor/128x128/apps \
+             /usr/share/icons/hicolor/96x96/apps \
+             /usr/share/icons/hicolor/64x64/apps \
+             /usr/share/icons/hicolor/48x48/apps \
+             /var/lib/flatpak/exports/share/icons/hicolor/512x512/apps \
+             /var/lib/flatpak/exports/share/icons/hicolor/256x256/apps \
+             /var/lib/flatpak/exports/share/icons/hicolor/128x128/apps \
+             /usr/share/pixmaps \
+             /usr/share/icons; do \
+             if [ -f \"$dir/$ICON.png\" ]; then FOUND=\"$dir/$ICON.png\"; break; fi; \
+             if [ -f \"$dir/$ICON\" ]; then \
+               case \"$dir/$ICON\" in *.png|*.PNG) FOUND=\"$dir/$ICON\"; break ;; esac; \
+             fi; \
+           done; \
+         fi; \
+         if [ -n \"$FOUND\" ] && [ -f \"$FOUND\" ]; then \
+           SZ=$(wc -c < \"$FOUND\" 2>/dev/null || echo 9999999); \
+           if [ \"$SZ\" -le 524288 ] && command -v base64 >/dev/null 2>&1; then \
+             printf '{ICON_B64_BEGIN}\\n'; \
+             base64 \"$FOUND\"; \
+             printf '\\n{ICON_B64_END}\\n'; \
+           fi; \
+         fi"
+    )
+}
+
+/// Decodes a PNG payload emitted by `build_icon_extract_command`.
+pub fn parse_icon_extract_output(stdout: &str) -> Option<Vec<u8>> {
+    let mut collecting = false;
+    let mut b64 = String::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == ICON_B64_BEGIN {
+            collecting = true;
+            b64.clear();
+        } else if trimmed == ICON_B64_END {
+            if collecting && !b64.is_empty() {
+                let bytes = decode_base64(&b64)?;
+                // Verify PNG magic header.
+                if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+                    return Some(bytes);
+                }
+            }
+            return None;
+        } else if collecting {
+            b64.push_str(trimmed);
+        }
+    }
+    None
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Converts a PNG image into `Contents/Resources/AppIcon.icns` inside `bundle_path`
+/// using macOS's built-in `sips` and `iconutil` tools. Returns `Ok(true)` if created.
+pub fn install_app_icon_png(bundle_path: &Path, png_bytes: &[u8]) -> io::Result<bool> {
+    if png_bytes.len() < 8 || &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Ok(false);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("cowsh-icon-{}-{nanos}", std::process::id()));
+    let iconset_dir = work_dir.join("AppIcon.iconset");
+    fs::create_dir_all(&iconset_dir)?;
+    let src_png = work_dir.join("source.png");
+    fs::write(&src_png, png_bytes)?;
+
+    let sizes: &[(&str, &str)] = &[
+        ("16", "icon_16x16.png"),
+        ("32", "icon_16x16@2x.png"),
+        ("32", "icon_32x32.png"),
+        ("64", "icon_32x32@2x.png"),
+        ("128", "icon_128x128.png"),
+        ("256", "icon_128x128@2x.png"),
+        ("256", "icon_256x256.png"),
+        ("512", "icon_256x256@2x.png"),
+        ("512", "icon_512x512.png"),
+    ];
+    let mut sips_ok = true;
+    for &(px, fname) in sizes {
+        let out_file = iconset_dir.join(fname);
+        let status = Command::new("/usr/bin/sips")
+            .args(["-z", px, px])
+            .arg(&src_png)
+            .arg("--out")
+            .arg(&out_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            sips_ok = false;
+            break;
+        }
+    }
+
+    let mut created = false;
+    if sips_ok {
+        let resources_dir = bundle_path.join("Contents").join("Resources");
+        fs::create_dir_all(&resources_dir)?;
+        let icns_path = resources_dir.join("AppIcon.icns");
+        let status = Command::new("/usr/bin/iconutil")
+            .args(["-c", "icns", "-o"])
+            .arg(&icns_path)
+            .arg(&iconset_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if matches!(status, Ok(s) if s.success()) && icns_path.is_file() {
+            created = true;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+    Ok(created)
+}
+
+/// Resolves the host macOS IANA timezone name (for example `Asia/Kolkata`) from `/etc/localtime`.
+pub fn host_iana_timezone() -> Option<String> {
+    let target = fs::read_link("/etc/localtime").ok()?;
+    let target_str = target.to_string_lossy();
+    let (_, tz) = target_str.split_once("zoneinfo/")?;
+    let tz = tz.trim().trim_start_matches('/');
+    if tz.is_empty()
+        || !tz
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
+    {
+        return None;
+    }
+    Some(tz.to_owned())
 }
 
 fn registry_path(store: &Store) -> PathBuf {
@@ -361,11 +595,16 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn render_info_plist(spec: &AppSpec) -> String {
+fn render_info_plist(spec: &AppSpec, has_icon: bool) -> String {
     let bundle_id = format!("in.suhaib.cowsh.app.{}", spec.slug);
     let name_xml = xml_escape(&spec.name);
     let id_xml = xml_escape(&bundle_id);
     let version = env!("CARGO_PKG_VERSION");
+    let icon_entry = if has_icon {
+        "    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>\n"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -375,7 +614,7 @@ fn render_info_plist(spec: &AppSpec) -> String {
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>launcher</string>
-    <key>CFBundleIdentifier</key>
+{icon_entry}    <key>CFBundleIdentifier</key>
     <string>{id_xml}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
@@ -438,6 +677,17 @@ fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
 
 /// Writes the native macOS `.app` bundle on disk and registers `spec` in `$COWSH_HOME/apps/apps.json`.
 pub fn install_app(store: &Store, spec: AppSpec, cowsh_bin: &Path) -> io::Result<AppSpec> {
+    install_app_with_icon(store, spec, cowsh_bin, None)
+}
+
+/// Writes the native macOS `.app` bundle on disk (optionally embedding a PNG icon converted
+/// to `AppIcon.icns`) and registers `spec` in `$COWSH_HOME/apps/apps.json`.
+pub fn install_app_with_icon(
+    store: &Store,
+    spec: AppSpec,
+    cowsh_bin: &Path,
+    icon_png: Option<&[u8]>,
+) -> io::Result<AppSpec> {
     validate_app_slug(&spec.slug)?;
     if !spec.guest_home.starts_with('/') || spec.guest_home.contains('\0') {
         return Err(io::Error::new(
@@ -450,8 +700,18 @@ pub fn install_app(store: &Store, spec: AppSpec, cowsh_bin: &Path) -> io::Result
     let macos_dir = contents_dir.join("MacOS");
     fs::create_dir_all(&macos_dir)?;
 
+    let mut has_icon = contents_dir
+        .join("Resources")
+        .join("AppIcon.icns")
+        .is_file();
+    if let Some(png) = icon_png
+        && let Ok(true) = install_app_icon_png(&spec.bundle_path, png)
+    {
+        has_icon = true;
+    }
+
     let plist_path = contents_dir.join("Info.plist");
-    fs::write(&plist_path, render_info_plist(&spec))?;
+    fs::write(&plist_path, render_info_plist(&spec, has_icon))?;
 
     let launcher_path = macos_dir.join("launcher");
     let tmp = macos_dir.join(format!(".launcher.tmp.{}", std::process::id()));
@@ -481,7 +741,8 @@ pub fn is_cowsh_app_bundle(bundle_path: &Path) -> bool {
 
 /// Discovers all `cowsh`-managed `.app` bundles belonging to `store` (and, when
 /// `include_default_dir` is true, any orphaned marked `.app` bundles under
-/// `default_apps_bundle_dir()`).
+/// `default_apps_bundle_dir()`, `/Applications`, and `~/Applications/cowsh Apps`).
+/// Non-cowsh `.app` bundles are strictly ignored.
 pub fn collect_uninstall_app_bundles(store: &Store, include_default_dir: bool) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut push_unique = |path: PathBuf| {
@@ -498,16 +759,31 @@ pub fn collect_uninstall_app_bundles(store: &Store, include_default_dir: bool) -
         }
     }
 
-    if include_default_dir
-        && let Ok(default_dir) = default_apps_bundle_dir()
-        && let Ok(entries) = fs::read_dir(&default_dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("app")
-                && is_cowsh_app_bundle(&path)
-            {
-                push_unique(path);
+    if include_default_dir {
+        let mut scan_dirs = Vec::new();
+        if let Ok(default_dir) = default_apps_bundle_dir() {
+            scan_dirs.push(default_dir);
+        }
+        let sys_apps = PathBuf::from("/Applications");
+        if !scan_dirs.contains(&sys_apps) {
+            scan_dirs.push(sys_apps);
+        }
+        if let Ok(user_apps) = fallback_user_apps_dir()
+            && !scan_dirs.contains(&user_apps)
+        {
+            scan_dirs.push(user_apps);
+        }
+        for dir in scan_dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("app")
+                    && is_cowsh_app_bundle(&path)
+                {
+                    push_unique(path);
+                }
             }
         }
     }
@@ -592,11 +868,17 @@ pub fn remove_all_apps(store: &Store, include_default_dir: bool) -> io::Result<V
         }
     }
 
-    if include_default_dir
-        && let Ok(default_dir) = default_apps_bundle_dir()
-        && !parent_dirs.contains(&default_dir)
-    {
-        parent_dirs.push(default_dir);
+    if include_default_dir {
+        if let Ok(default_dir) = default_apps_bundle_dir()
+            && !parent_dirs.contains(&default_dir)
+        {
+            parent_dirs.push(default_dir);
+        }
+        if let Ok(user_apps) = fallback_user_apps_dir()
+            && !parent_dirs.contains(&user_apps)
+        {
+            parent_dirs.push(user_apps);
+        }
     }
     for dir in parent_dirs {
         remove_empty_cowsh_apps_dir(&dir);
@@ -658,10 +940,76 @@ pub fn build_app_guest_command(
     cmd
 }
 
+/// Builds the complete launch plan (guest shell command + VirtIO-fs mount) for `spec`,
+/// automatically configuring Wayland env vars, host timezone, and per-app persistent
+/// `$HOME` when `spec.persist` is enabled.
+pub fn build_app_launch_plan(
+    store: &Store,
+    spec: &AppSpec,
+    host_home: Option<&Path>,
+    raw_args: &[String],
+) -> io::Result<AppLaunchPlan> {
+    let mut mount: Option<HostMount> = None;
+    let mut guest_app_home: Option<String> = None;
+
+    if spec.persist {
+        let state_home = app_state_home(store, &spec.slug)?;
+        fs::create_dir_all(&state_home)?;
+        let mapped_inside_host_home = if spec.mount_home
+            && let Some(hh) = host_home
+            && let Ok(rel) = state_home.strip_prefix(hh)
+        {
+            Some((hh.to_path_buf(), rel.to_path_buf()))
+        } else {
+            None
+        };
+        if let Some((hh, rel)) = mapped_inside_host_home {
+            let base = spec.guest_home.trim_end_matches('/');
+            guest_app_home = Some(format!("{base}/{}", rel.to_string_lossy()));
+            mount = Some(HostMount::new(hh, spec.guest_home.clone()));
+        } else {
+            guest_app_home = Some(DEFAULT_APP_STATE_GUEST_HOME.to_owned());
+            mount = Some(HostMount::new(state_home, DEFAULT_APP_STATE_GUEST_HOME));
+        }
+    } else if spec.mount_home
+        && let Some(hh) = host_home
+    {
+        mount = Some(HostMount::new(hh.to_path_buf(), spec.guest_home.clone()));
+    }
+
+    let mut setup_parts = Vec::new();
+    if spec.gui {
+        setup_parts.push(
+            "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland SDL_VIDEODRIVER=wayland XDG_SESSION_TYPE=wayland".to_owned(),
+        );
+    }
+    if let Some(tz) = host_iana_timezone() {
+        setup_parts.push(format!("export TZ={}", shell_single_quote(&tz)));
+    }
+    if let Some(ref app_home) = guest_app_home {
+        let q = shell_single_quote(app_home);
+        setup_parts.push(format!(
+            "mkdir -p {q}/.config {q}/.local/share {q}/.cache && export HOME={q} XDG_CONFIG_HOME={q}/.config XDG_DATA_HOME={q}/.local/share XDG_CACHE_HOME={q}/.cache"
+        ));
+    }
+
+    let exec_cmd = build_app_guest_command(
+        spec,
+        if spec.mount_home { host_home } else { None },
+        raw_args,
+    );
+    let command = if setup_parts.is_empty() {
+        exec_cmd
+    } else {
+        format!("{}; exec {exec_cmd}", setup_parts.join("; "))
+    };
+
+    Ok(AppLaunchPlan { command, mount })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -745,6 +1093,7 @@ mod tests {
             net: true,
             mount_home: true,
             guest_home: DEFAULT_APP_GUEST_HOME.to_owned(),
+            persist: true,
             bundle_path: apps_dir.join("XClock & Friends.app"),
             desktop_id: Some("xclock.desktop".to_owned()),
             categories: vec!["Utility".to_owned()],
@@ -766,6 +1115,7 @@ mod tests {
         let listed = list_apps(&store).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].slug, "xclock");
+        assert!(listed[0].persist);
 
         assert!(remove_app(&store, "xclock").unwrap());
         assert!(!spec.bundle_path.exists());
@@ -818,5 +1168,75 @@ mod tests {
         assert!(root.join("RealApp.app").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_plan_supports_persistent_and_ephemeral_modes_and_reset() {
+        let root = temp_dir("launch-plan");
+        let fake_home = root.join("userhome");
+        let store = Store::with_root(fake_home.join(".cowsh"));
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let persist_spec = AppSpec {
+            slug: "firefox".to_owned(),
+            name: "Firefox".to_owned(),
+            comment: None,
+            snapshot: "alpine".to_owned(),
+            exec: "firefox --no-remote".to_owned(),
+            terminal: false,
+            gui: true,
+            net: true,
+            mount_home: true,
+            guest_home: DEFAULT_APP_GUEST_HOME.to_owned(),
+            persist: true,
+            bundle_path: root.join("Firefox.app"),
+            desktop_id: Some("firefox.desktop".to_owned()),
+            categories: Vec::new(),
+        };
+
+        let plan = build_app_launch_plan(&store, &persist_spec, Some(&fake_home), &[]).unwrap();
+        assert!(plan.command.contains("MOZ_ENABLE_WAYLAND=1"));
+        assert!(plan.command.contains("GDK_BACKEND=wayland"));
+        assert!(
+            plan.command
+                .contains("HOME='/host-home/.cowsh/apps/firefox/home'")
+        );
+        assert!(plan.command.contains("exec firefox --no-remote"));
+        let mount = plan.mount.expect("host home mount");
+        assert_eq!(mount.host_path, fake_home);
+        assert_eq!(mount.guest_path, DEFAULT_APP_GUEST_HOME);
+        assert!(app_state_home(&store, "firefox").unwrap().is_dir());
+
+        // Reset removes saved state directory.
+        assert!(reset_app_state(&store, "firefox").unwrap());
+        assert!(!app_state_home(&store, "firefox").unwrap().exists());
+        assert!(!reset_app_state(&store, "firefox").unwrap());
+
+        // Ephemeral mode does not set persistent HOME or create state dir.
+        let mut eph_spec = persist_spec.clone();
+        eph_spec.persist = false;
+        let eph_plan = build_app_launch_plan(&store, &eph_spec, Some(&fake_home), &[]).unwrap();
+        assert!(eph_plan.command.contains("MOZ_ENABLE_WAYLAND=1"));
+        assert!(!eph_plan.command.contains("XDG_CONFIG_HOME="));
+        assert!(!app_state_home(&store, "firefox").unwrap().exists());
+
+        // Persistent mode when store is outside $HOME mounts state dir directly at /app-home.
+        let outside_store = Store::with_root(root.join("outside-cowsh"));
+        let outside_plan =
+            build_app_launch_plan(&outside_store, &persist_spec, Some(&fake_home), &[]).unwrap();
+        let outside_mount = outside_plan.mount.expect("state mount");
+        assert_eq!(outside_mount.guest_path, DEFAULT_APP_STATE_GUEST_HOME);
+        assert!(outside_plan.command.contains("HOME='/app-home'"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decodes_base64_png_icon_payload() {
+        // Minimal 8-byte PNG header in base64: iVBORw0KGgo=
+        let out = format!("{ICON_B64_BEGIN}\niVBORw0KGgo=\n{ICON_B64_END}\n");
+        let bytes = parse_icon_extract_output(&out).expect("decoded png");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(parse_icon_extract_output("no icon here").is_none());
     }
 }

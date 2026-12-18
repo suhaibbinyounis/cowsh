@@ -85,32 +85,43 @@ cowsh ide down --all
 
 `cowsh ide up` automatically generates a per-session Ed25519 keypair under `~/.cowsh/ide/<name>/`, binds a free localhost port forwarded to guest `sshd` (or `dropbear`) on port `2222`, enables outbound `--net`, mounts your host project directory over `virtio-fs`, and updates `~/.cowsh/ide/ssh_config` with a ready-to-use `Host cowsh-<name>` entry.
 
-## Linux Desktop Apps & Native macOS Windows (`--gui` / `cowsh app`)
+## Linux Desktop Apps & Native macOS Windows (`cowsh apt|apk|dnf|flatpak`, `--gui`, `cowsh app`)
 
-Run Linux GUI applications directly in native macOS windows (`NSWindow`) with `--gui` using `cowsh`'s built-in Wayland-to-macOS compositor, or generate Spotlight-indexable `.app` bundles with `cowsh app`:
+Install Linux GUI applications straight into macOS `/Applications` in a single command, or run any Wayland/Xwayland app directly in a native macOS window (`NSWindow`):
 
 ```bash
-# Run any Linux Wayland app directly in a native macOS window (no XQuartz required)
-cowsh -d debian --gui -c "weston-terminal"
+# One-command install into /Applications (auto-creates GUI snapshot + Noto/emoji fonts + .icns icon)
+cowsh apt install firefox-esr
+cowsh apk install firefox
+cowsh dnf install gimp
+cowsh flatpak install org.libreoffice.LibreOffice
 
-# Scan /usr/share/applications inside a snapshot and create macOS .app bundles
-cowsh app sync debian
+# Ephemeral mode: every launch starts completely fresh with zero saved state
+cowsh apk install firefox --ephemeral
 
-# Or register a manual app bundle (GUI, terminal, or headless)
-cowsh app add firefox --name "Firefox (Linux)" -d debian
-cowsh app add htop --name "Linux Htop" -d debian --terminal
+# Search or uninstall packages (removes orphaned .app bundles automatically)
+cowsh apt search gimp
+cowsh apk remove firefox
 
-# List, launch from CLI, or remove generated .app bundles
+# Manage registered apps, launch from CLI, or wipe saved per-app state
 cowsh app list
 cowsh app launch firefox
+cowsh app reset firefox
 cowsh app rm firefox
+
+# Or run a one-off Wayland app directly without creating a bundle
+cowsh -d debian --gui -c "weston-terminal"
+cowsh app sync debian
 ```
 
+- **One-command provisioning (`apt`, `apk`, `dnf`, `flatpak`):** Running `cowsh apt install`, `cowsh apk install`, `cowsh dnf install`, or `cowsh flatpak install` automatically creates a GUI-ready `4096 MiB` / `4 vCPU` snapshot (`debian`, `alpine`, `fedora`, or `debian` with Flathub for `flatpak`) if it does not already exist, installs multilingual Noto and emoji fonts so international scripts render cleanly, commits the installed packages into the snapshot, extracts each new `.desktop` entry's PNG icon into `Contents/Resources/AppIcon.icns`, and places the `.app` bundle directly in `/Applications` (falling back to `~/Applications/cowsh Apps` if `/Applications` is not writable, or `COWSH_APPS_DIR` / `--dir`).
+- **Persistent vs. ephemeral app state:** Installed apps default to `--persist`, which stores each app's `$HOME` and XDG config/data/cache under `~/.cowsh/apps/<slug>/home` so logins, profiles, and settings survive across launches while the root filesystem remains Copy-on-Write. Pass `--ephemeral` during install (or `cowsh app sync` / `cowsh app add`) for a clean, stateless session on every launch, or run `cowsh app reset <slug>` anytime to wipe saved state.
+- **Note on `snap`:** Snap (`snapd`) requires `systemd` as PID 1 along with squashfs, loop devices, and AppArmor confinement, which `cowsh`'s millisecond `cowsh-init` microVM intentionally avoids. Use `cowsh apt`, `cowsh flatpak`, or `cowsh apk` instead.
 - **Zero external host setup:** `cowsh --gui` runs a built-in pure-Rust Wayland server inside `cowsh-init` (`/run/cowsh/wayland-0`, with automatic `Xwayland :0 -rootless` fallback if `Xwayland` is installed in the guest distro), streams dirty-strip 60 Hz window frames and mouse/keyboard/clipboard events over `virtio-vsock`, and presents native macOS windows via AppKit and CoreGraphics. No XQuartz, `xhost`, PulseAudio, or `--net` is required.
 - **Native Retina 2x HiDPI & fullscreen:** Supports `backingScaleFactor`, `wl_surface.enter(wl_output)`, `wp_viewporter` v1, `wl_subcompositor` + `zxdg_decoration_manager_v1` subsurface compositing, and native macOS fullscreen sync (`xdg_toplevel.set_fullscreen`).
 - **Zero-setup VirtIO sound (`virtio-snd`):** Exposes a VirtIO 1.2 Sound PCM playback device (`CONFIG_SND_VIRTIO=y` in the guest kernel) bridged to macOS `AudioToolbox` `AudioQueue` on a dedicated `cowsh-audio` worker thread so browser and media audio play directly through your Mac speakers.
 - **Zero impact on non-GUI runs:** The Wayland server, macOS AppKit event loop, and `cowsh-audio` thread are strictly gated behind `--gui`. Standard CLI runs, CoW snapshot thaws, and warm pool workers never initialize Cocoa or AudioToolbox, never flash a Dock icon, and add 0 ms overhead.
-- **Native Spotlight `.app` bundles:** `cowsh app sync` and `cowsh app add` write `Info.plist` + executable `Contents/MacOS/launcher` bundles into `~/Applications/cowsh Apps/` (override via `--dir` or `COWSH_APPS_DIR`), automatically mount `$HOME` at `/host-home` over `virtio-fs`, and rewrite host file arguments into `/host-home/...`.
+- **Safe `/Applications` cleanup:** Every `cowsh`-generated bundle embeds `# cowsh-app v1` in `Contents/MacOS/launcher`. `cowsh app rm`, `cowsh <pm> remove`, and `cowsh uninstall` strictly verify that marker and never touch non-`cowsh` apps in `/Applications`.
 
 ## Inspecting Changes with Diff & Commit
 

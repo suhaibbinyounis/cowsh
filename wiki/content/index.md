@@ -38,9 +38,10 @@ cowsh -s alpine -c "apk --version && uname -a"
 cowsh --mount .:/work -c "ls -la /work"
 cowsh shim add gcc -d debian && eval "$(cowsh shim path)"
 
-# 5. Run Linux GUI apps in native macOS windows or generate Spotlight .app launchers
-cowsh -d debian --gui -c "weston-terminal"
-cowsh app sync debian
+# 5. Install Linux GUI apps directly into macOS /Applications (persistent or --ephemeral)
+cowsh apt install firefox
+cowsh apk install firefox --ephemeral
+cowsh flatpak install org.gimp.GIMP
 
 # 6. Run your test suite across Alpine, Debian, and Ubuntu in parallel
 cowsh matrix -d alpine,debian,ubuntu --copy .:/work -w /work -- "pytest -q"

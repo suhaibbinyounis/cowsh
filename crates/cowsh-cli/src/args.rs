@@ -7,6 +7,33 @@ pub struct VolumeMount {
     pub read_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PkgManager {
+    Apt,
+    Apk,
+    Dnf,
+    Flatpak,
+}
+
+impl PkgManager {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apt => "apt",
+            Self::Apk => "apk",
+            Self::Dnf => "dnf",
+            Self::Flatpak => "flatpak",
+        }
+    }
+
+    pub fn default_distro(self) -> &'static str {
+        match self {
+            Self::Apt | Self::Flatpak => "ubuntu",
+            Self::Apk => "alpine",
+            Self::Dnf => "fedora",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Action {
     Run {
@@ -104,6 +131,7 @@ pub enum Action {
         only: Vec<String>,
         include_terminal: bool,
         prune: bool,
+        persist: bool,
         mount_home: bool,
         guest_home: String,
     },
@@ -116,6 +144,7 @@ pub enum Action {
         terminal: bool,
         gui: bool,
         net: bool,
+        persist: bool,
         mount_home: bool,
         guest_home: String,
     },
@@ -124,9 +153,33 @@ pub enum Action {
         slug: String,
         args: Vec<String>,
     },
+    AppReset {
+        slug: String,
+    },
     AppRemove {
         slug: Option<String>,
         all: bool,
+    },
+    PkgInstall {
+        manager: PkgManager,
+        packages: Vec<String>,
+        snapshot: Option<String>,
+        dir: Option<PathBuf>,
+        persist: bool,
+        mount_home: bool,
+        guest_home: String,
+        include_terminal: bool,
+        no_bundle: bool,
+    },
+    PkgRemove {
+        manager: PkgManager,
+        packages: Vec<String>,
+        snapshot: Option<String>,
+    },
+    PkgSearch {
+        manager: PkgManager,
+        query: Vec<String>,
+        snapshot: Option<String>,
     },
     DiskCreate {
         path: PathBuf,
@@ -276,6 +329,14 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("shim") => parse_shim(args),
         Some("ide") => parse_ide(args),
         Some("app") => parse_app(args),
+        Some("apt") => parse_pkg(PkgManager::Apt, args),
+        Some("apk") => parse_pkg(PkgManager::Apk, args),
+        Some("dnf") => parse_pkg(PkgManager::Dnf, args),
+        Some("flatpak") => parse_pkg(PkgManager::Flatpak, args),
+        Some("snap") => Err(
+            "`snap` requires systemd as PID 1, squashfs, loop devices, and AppArmor, which microVMs do not run. Use `cowsh apt install <pkg>`, `cowsh flatpak install <app>`, or `cowsh apk install <pkg>` instead."
+                .into(),
+        ),
         Some("distro") => parse_distro(args),
         Some("matrix") => parse_matrix(args),
         Some("build") => parse_build(args),
@@ -844,6 +905,8 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             let mut only: Vec<String> = Vec::new();
             let mut include_terminal = false;
             let mut prune = false;
+            let mut persist_flag = false;
+            let mut ephemeral_flag = false;
             let mut mount_home = true;
             let mut guest_home = cowsh_sdk::DEFAULT_APP_GUEST_HOME.to_owned();
             while let Some(arg) = args.next() {
@@ -869,6 +932,8 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                     }
                     "--include-terminal" => include_terminal = true,
                     "--prune" => prune = true,
+                    "--persist" => persist_flag = true,
+                    "--ephemeral" => ephemeral_flag = true,
                     "--no-home" => mount_home = false,
                     "--guest-home" => {
                         guest_home = args.next().ok_or("missing path for --guest-home")?;
@@ -886,12 +951,16 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                     }
                 }
             }
+            if persist_flag && ephemeral_flag {
+                return Err("`--persist` and `--ephemeral` cannot be used together".into());
+            }
             Ok(Action::AppSync {
                 snapshot,
                 dir,
                 only,
                 include_terminal,
                 prune,
+                persist: !ephemeral_flag,
                 mount_home,
                 guest_home,
             })
@@ -905,6 +974,8 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             let mut terminal = false;
             let mut gui = true;
             let mut net = true;
+            let mut persist_flag = false;
+            let mut ephemeral_flag = false;
             let mut mount_home = true;
             let mut guest_home = cowsh_sdk::DEFAULT_APP_GUEST_HOME.to_owned();
             while let Some(arg) = args.next() {
@@ -930,6 +1001,8 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                     "--gui" => gui = true,
                     "--no-gui" => gui = false,
                     "--no-net" => net = false,
+                    "--persist" => persist_flag = true,
+                    "--ephemeral" => ephemeral_flag = true,
                     "--no-home" => mount_home = false,
                     "--guest-home" => {
                         guest_home = args.next().ok_or("missing path for --guest-home")?;
@@ -945,6 +1018,9 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                     }
                 }
             }
+            if persist_flag && ephemeral_flag {
+                return Err("`--persist` and `--ephemeral` cannot be used together".into());
+            }
             let command = command.ok_or("missing guest command for `cowsh app add`")?;
             Ok(Action::AppAdd {
                 command,
@@ -955,6 +1031,7 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 terminal,
                 gui,
                 net,
+                persist: !ephemeral_flag,
                 mount_home,
                 guest_home,
             })
@@ -975,6 +1052,12 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 slug,
                 args: passthrough,
             })
+        }
+        Some("reset") => {
+            let slug = args
+                .next()
+                .ok_or("missing app slug for `cowsh app reset`")?;
+            no_extra(args, Action::AppReset { slug })
         }
         Some("rm" | "remove") => {
             let mut slug: Option<String> = None;
@@ -1004,7 +1087,143 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         }
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown app command `{cmd}`")),
-        None => Err("expected `sync`, `add`, `list`, `launch`, or `rm` after `app`".into()),
+        None => {
+            Err("expected `sync`, `add`, `list`, `launch`, `reset`, or `rm` after `app`".into())
+        }
+    }
+}
+
+fn parse_pkg(
+    manager: PkgManager,
+    mut args: impl Iterator<Item = String>,
+) -> Result<Action, String> {
+    let mgr = manager.as_str();
+    match args.next().as_deref() {
+        Some("install" | "add") => {
+            let mut packages = Vec::new();
+            let mut snapshot: Option<String> = None;
+            let mut dir: Option<PathBuf> = None;
+            let mut persist_flag = false;
+            let mut ephemeral_flag = false;
+            let mut mount_home = true;
+            let mut guest_home = cowsh_sdk::DEFAULT_APP_GUEST_HOME.to_owned();
+            let mut include_terminal = false;
+            let mut no_bundle = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--dir" => {
+                        dir = Some(PathBuf::from(args.next().ok_or("missing path for --dir")?));
+                    }
+                    "--persist" => persist_flag = true,
+                    "--ephemeral" => ephemeral_flag = true,
+                    "--no-home" => mount_home = false,
+                    "--guest-home" => {
+                        guest_home = args.next().ok_or("missing path for --guest-home")?;
+                    }
+                    "--include-terminal" => include_terminal = true,
+                    "--no-bundle" => no_bundle = true,
+                    "--" => {
+                        packages.extend(args);
+                        break;
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `{mgr} install`"));
+                    }
+                    _ => packages.push(arg),
+                }
+            }
+            if persist_flag && ephemeral_flag {
+                return Err("`--persist` and `--ephemeral` cannot be used together".into());
+            }
+            if packages.is_empty() {
+                return Err(format!(
+                    "missing package name for `cowsh {mgr} install <PACKAGE...>`"
+                ));
+            }
+            Ok(Action::PkgInstall {
+                manager,
+                packages,
+                snapshot,
+                dir,
+                persist: !ephemeral_flag,
+                mount_home,
+                guest_home,
+                include_terminal,
+                no_bundle,
+            })
+        }
+        Some("remove" | "rm" | "uninstall") => {
+            let mut packages = Vec::new();
+            let mut snapshot: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--" => {
+                        packages.extend(args);
+                        break;
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `{mgr} remove`"));
+                    }
+                    _ => packages.push(arg),
+                }
+            }
+            if packages.is_empty() {
+                return Err(format!(
+                    "missing package name for `cowsh {mgr} remove <PACKAGE...>`"
+                ));
+            }
+            Ok(Action::PkgRemove {
+                manager,
+                packages,
+                snapshot,
+            })
+        }
+        Some("search" | "find") => {
+            let mut query = Vec::new();
+            let mut snapshot: Option<String> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-s" | "--snapshot" | "-d" | "--distro" => {
+                        snapshot =
+                            Some(args.next().ok_or("missing value for --snapshot/--distro")?);
+                    }
+                    "--" => {
+                        query.extend(args);
+                        break;
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `{mgr} search`"));
+                    }
+                    _ => query.push(arg),
+                }
+            }
+            if query.is_empty() {
+                return Err(format!(
+                    "missing search term for `cowsh {mgr} search <QUERY>`"
+                ));
+            }
+            Ok(Action::PkgSearch {
+                manager,
+                query,
+                snapshot,
+            })
+        }
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown {mgr} command `{cmd}`")),
+        None => Err(format!(
+            "expected `install`, `remove`, or `search` after `{mgr}`"
+        )),
     }
 }
 
@@ -1870,9 +2089,12 @@ USAGE:
     cowsh shim list|rm ALIAS|path
     cowsh ide up [PATH] [--name NAME] [-s|-d SNAPSHOT] [--port PORT] [--guest-dir PATH] [--ro] [--open vscode|cursor|zed]
     cowsh ide list|down NAME|--all|ssh-config [--install]
-    cowsh app sync [SNAPSHOT] [--dir PATH] [--only LIST] [--include-terminal] [--prune]
-    cowsh app add COMMAND [--name NAME] [--as SLUG] [-s|-d SNAPSHOT] [--terminal] [--no-gui] [--no-net] [--dir PATH]
-    cowsh app list|launch SLUG [-- ARGS...]|rm SLUG|--all
+    cowsh apt|apk|dnf|flatpak install PACKAGE... [--persist | --ephemeral] [-s|-d SNAPSHOT] [--dir PATH] [--no-bundle]
+    cowsh apt|apk|dnf|flatpak remove PACKAGE... [-s|-d SNAPSHOT]
+    cowsh apt|apk|dnf|flatpak search QUERY [-s|-d SNAPSHOT]
+    cowsh app sync [SNAPSHOT] [--persist | --ephemeral] [--dir PATH] [--only LIST] [--include-terminal] [--prune]
+    cowsh app add COMMAND [--name NAME] [--as SLUG] [-s|-d SNAPSHOT] [--persist | --ephemeral] [--terminal] [--no-gui] [--no-net] [--dir PATH]
+    cowsh app list|launch SLUG [-- ARGS...]|reset SLUG|rm SLUG|--all
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
@@ -2695,6 +2917,7 @@ mod tests {
             "firefox,gimp",
             "--include-terminal",
             "--prune",
+            "--ephemeral",
             "--dir",
             "/tmp/apps",
         ])
@@ -2706,6 +2929,7 @@ mod tests {
                 only,
                 include_terminal,
                 prune,
+                persist,
                 mount_home,
                 guest_home,
             } => {
@@ -2714,6 +2938,7 @@ mod tests {
                 assert_eq!(only, vec!["firefox", "gimp"]);
                 assert!(include_terminal);
                 assert!(prune);
+                assert!(!persist);
                 assert!(mount_home);
                 assert_eq!(guest_home, "/host-home");
             }
@@ -2733,6 +2958,7 @@ mod tests {
                 gui,
                 net,
                 terminal,
+                persist,
                 ..
             } => {
                 assert_eq!(command, "xclock");
@@ -2742,6 +2968,7 @@ mod tests {
                 assert!(!gui);
                 assert!(!net);
                 assert!(!terminal);
+                assert!(persist);
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -2750,6 +2977,10 @@ mod tests {
                 assert_eq!(slug, "xclock");
                 assert_eq!(args, vec!["-digital"]);
             }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["app", "reset", "firefox"]).unwrap() {
+            Action::AppReset { slug } => assert_eq!(slug, "firefox"),
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(matches!(
@@ -2764,5 +2995,87 @@ mod tests {
             }
         ));
         assert!(parse_vec(&["app", "rm"]).is_err());
+        assert!(parse_vec(&["app", "sync", "--persist", "--ephemeral"]).is_err());
+
+        match parse_vec(&["apt", "install", "firefox", "gimp"]).unwrap() {
+            Action::PkgInstall {
+                manager,
+                packages,
+                snapshot,
+                persist,
+                no_bundle,
+                ..
+            } => {
+                assert_eq!(manager, PkgManager::Apt);
+                assert_eq!(packages, vec!["firefox", "gimp"]);
+                assert_eq!(snapshot, None);
+                assert!(persist);
+                assert!(!no_bundle);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&[
+            "apk",
+            "install",
+            "firefox",
+            "--ephemeral",
+            "-d",
+            "alpine",
+            "--no-bundle",
+        ])
+        .unwrap()
+        {
+            Action::PkgInstall {
+                manager,
+                packages,
+                snapshot,
+                persist,
+                no_bundle,
+                ..
+            } => {
+                assert_eq!(manager, PkgManager::Apk);
+                assert_eq!(packages, vec!["firefox"]);
+                assert_eq!(snapshot.as_deref(), Some("alpine"));
+                assert!(!persist);
+                assert!(no_bundle);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["flatpak", "install", "org.gimp.GIMP"]).unwrap() {
+            Action::PkgInstall {
+                manager, packages, ..
+            } => {
+                assert_eq!(manager, PkgManager::Flatpak);
+                assert_eq!(packages, vec!["org.gimp.GIMP"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["dnf", "remove", "inkscape", "-d", "fedora"]).unwrap() {
+            Action::PkgRemove {
+                manager,
+                packages,
+                snapshot,
+            } => {
+                assert_eq!(manager, PkgManager::Dnf);
+                assert_eq!(packages, vec!["inkscape"]);
+                assert_eq!(snapshot.as_deref(), Some("fedora"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["apt", "search", "blender"]).unwrap() {
+            Action::PkgSearch {
+                manager,
+                query,
+                snapshot,
+            } => {
+                assert_eq!(manager, PkgManager::Apt);
+                assert_eq!(query, vec!["blender"]);
+                assert_eq!(snapshot, None);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["apt", "install", "firefox", "--persist", "--ephemeral"]).is_err());
+        assert!(parse_vec(&["apt", "install"]).is_err());
+        assert!(parse_vec(&["snap", "install", "firefox"]).is_err());
     }
 }

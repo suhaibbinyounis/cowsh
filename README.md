@@ -64,7 +64,12 @@ eval "$(cowsh shim path)"
 cowsh ide ssh-config --install
 cowsh ide up . -d debian --open cursor
 
-# Run Linux GUI apps natively on macOS (built-in Wayland host, zero XQuartz) or generate Spotlight .app launchers
+# Install any Linux GUI app into macOS /Applications with one command
+cowsh apt install firefox
+cowsh apk install firefox --ephemeral
+cowsh flatpak install org.gimp.GIMP
+
+# Run Linux GUI apps directly or sync existing snapshot apps
 cowsh -d debian --gui -c "weston-terminal"
 cowsh app sync debian
 
@@ -78,7 +83,7 @@ cowsh matrix -d alpine,debian,ubuntu --copy .:/work -w /work -- "pytest -q"
 - **Live host directory mounts (`virtio-fs`):** Attach macOS project folders zero-copy into thawed or cold-booted guests with `--mount HOST:GUEST[:ro]`, with strict host root confinement and `:ro` enforcement.
 - **Transparent macOS `PATH` shims (`cowsh shim`):** Run Linux tools like `gcc`, `pytest`, or `strace` directly from your macOS shell with automatic `$PWD` `virtio-fs` mounting and host-to-guest path rewriting.
 - **IDE Remote-SSH bridges (`cowsh ide`):** Launch a `virtio-fs`-mounted Linux snapshot with auto-generated Ed25519 keys, localhost SSH forwarding, and one-command VS Code, Cursor, or Zed attachment.
-- **Built-in Linux GUI windows, audio & native `.app` launchers (`--gui`, `cowsh app`):** Run Linux Wayland (and Xwayland) GUI apps in native macOS windows (`NSWindow`) with Retina 2x HiDPI (`wp_viewporter` + `wl_subcompositor`), native macOS fullscreen, and zero-setup VirtIO sound (`virtio-snd` -> macOS AudioToolbox) over `virtio-vsock` with zero external host software (no XQuartz, no PulseAudio), zero overhead on non-GUI runs, and Spotlight-indexable `.app` bundles under `~/Applications/cowsh Apps/`.
+- **One-command Linux app installs, native macOS windows & audio (`cowsh apt|apk|dnf|flatpak`, `--gui`, `cowsh app`):** Install Linux desktop apps with `cowsh apt install`, `cowsh apk install`, `cowsh dnf install`, or `cowsh flatpak install`. `cowsh` auto-provisions a GUI-ready snapshot with Noto/emoji fonts, extracts the app's icon into a native `.icns` bundle in `/Applications`, and runs it in a native macOS window (`NSWindow`) with Retina 2x HiDPI, fullscreen, and zero-setup `virtio-snd` audio (no XQuartz, no PulseAudio). Choose `--persist` (default, per-app state saved across launches, reset anytime with `cowsh app reset`) or `--ephemeral` (fresh CoW state every launch).
 - **Real Linux distros & OCI images:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with `cowsh distro create` (with verified persistent OCI layer caching and pure-Rust `ext4` packing).
 - **Multi-stage Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a SHA-256 cached microVM snapshot with `cowsh build -t myapp .`.
 - **Parallel cross-distro matrix:** Run one test suite across multiple distros concurrently with `cowsh matrix`, isolated project copies, `--fail-fast`, and `--json`.

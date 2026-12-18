@@ -17,7 +17,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use args::{Action, VolumeMount};
+use args::{Action, PkgManager, VolumeMount};
 use cowsh_sdk::store::{self, Store};
 use cowsh_sdk::{
     Cowsh, Ext4DiffChange, Ext4EntryKind, SnapshotCompatStatus, apply_ext4_diff_to_host,
@@ -185,6 +185,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             only,
             include_terminal,
             prune,
+            persist,
             mount_home,
             guest_home,
         } => {
@@ -194,6 +195,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                 only,
                 include_terminal,
                 prune,
+                persist,
                 mount_home,
                 guest_home,
             )?;
@@ -208,11 +210,13 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             terminal,
             gui,
             net,
+            persist,
             mount_home,
             guest_home,
         } => {
             app_add(
-                command, name, slug, snapshot, dir, terminal, gui, net, mount_home, guest_home,
+                command, name, slug, snapshot, dir, terminal, gui, net, persist, mount_home,
+                guest_home,
             )?;
             Ok(0)
         }
@@ -221,10 +225,46 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             Ok(0)
         }
         Action::AppLaunch { slug, args } => app_launch(&slug, &args, process_start),
+        Action::AppReset { slug } => {
+            app_reset(&slug)?;
+            Ok(0)
+        }
         Action::AppRemove { slug, all } => {
             app_remove(slug.as_deref(), all)?;
             Ok(0)
         }
+        Action::PkgInstall {
+            manager,
+            packages,
+            snapshot,
+            dir,
+            persist,
+            mount_home,
+            guest_home,
+            include_terminal,
+            no_bundle,
+        } => pkg_install(
+            manager,
+            packages,
+            snapshot,
+            dir,
+            persist,
+            mount_home,
+            guest_home,
+            include_terminal,
+            no_bundle,
+            process_start,
+        ),
+        Action::PkgRemove {
+            manager,
+            packages,
+            snapshot,
+        } => pkg_remove(manager, packages, snapshot, process_start),
+        Action::PkgSearch {
+            manager,
+            query,
+            snapshot,
+        } => pkg_search(manager, query, snapshot, process_start),
         Action::DistroList => {
             distro_list()?;
             Ok(0)
@@ -3554,6 +3594,19 @@ fn ide_ssh_config(install: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn extract_guest_icon_png(sdk: &Cowsh, snap_name: &str, icon: Option<&str>) -> Option<Vec<u8>> {
+    let icon_name = icon?.trim();
+    if icon_name.is_empty() {
+        return None;
+    }
+    let cmd = cowsh_sdk::app::build_icon_extract_command(icon_name);
+    let out = sdk
+        .exec(snap_name, &cmd, &cowsh_sdk::ExecOptions::default())
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    cowsh_sdk::app::parse_icon_extract_output(&stdout)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn app_sync(
     snapshot: Option<String>,
@@ -3561,6 +3614,7 @@ fn app_sync(
     only: Vec<String>,
     include_terminal: bool,
     prune: bool,
+    persist: bool,
     mount_home: bool,
     guest_home: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3595,6 +3649,7 @@ fn app_sync(
         {
             continue;
         }
+        let icon_png = extract_guest_icon_png(&sdk, &snap_name, entry.icon.as_deref());
         let bundle_name = cowsh_sdk::app::sanitize_bundle_name(&entry.name);
         let bundle_path = apps_dir.join(format!("{bundle_name}.app"));
         let spec = cowsh_sdk::AppSpec {
@@ -3606,15 +3661,22 @@ fn app_sync(
             terminal: entry.terminal,
             gui: !entry.terminal,
             net: true,
+            persist,
             mount_home,
             guest_home: guest_home.clone(),
             bundle_path,
             desktop_id: Some(entry.desktop_id),
             categories: entry.categories,
         };
-        let installed = cowsh_sdk::app::install_app(&store, spec, &cowsh_bin)?;
+        let installed =
+            cowsh_sdk::app::install_app_with_icon(&store, spec, &cowsh_bin, icon_png.as_deref())?;
+        let state = if installed.persist {
+            "persist"
+        } else {
+            "ephemeral"
+        };
         println!(
-            "  + {} ({}) -> {}",
+            "  + {} ({}, {state}) -> {}",
             installed.name,
             installed.slug,
             installed.bundle_path.display()
@@ -3666,6 +3728,7 @@ fn app_add(
     terminal: bool,
     gui: bool,
     net: bool,
+    persist: bool,
     mount_home: bool,
     guest_home: String,
 ) -> io::Result<()> {
@@ -3702,6 +3765,7 @@ fn app_add(
         terminal,
         gui,
         net,
+        persist,
         mount_home,
         guest_home,
         bundle_path,
@@ -3716,9 +3780,14 @@ fn app_add(
     } else {
         "headless"
     };
+    let state = if installed.persist {
+        "persist"
+    } else {
+        "ephemeral"
+    };
     println!(
-        "Created app `{}` ({}, snapshot: {}, mode: {})",
-        installed.slug, installed.name, installed.snapshot, mode
+        "Created app `{}` ({}, snapshot: {}, mode: {}, state: {})",
+        installed.slug, installed.name, installed.snapshot, mode, state
     );
     println!("  bundle: {}", installed.bundle_path.display());
     Ok(())
@@ -3729,13 +3798,14 @@ fn app_list() -> io::Result<()> {
     let apps = cowsh_sdk::app::list_apps(&store)?;
     if apps.is_empty() {
         println!("No Linux apps registered.");
+        println!("Install one with:       cowsh apt install firefox  (or apk / dnf / flatpak)");
         println!("Sync desktop apps with: cowsh app sync <snapshot>");
         println!("Or add one manually:    cowsh app add xclock --name XClock -d debian");
         return Ok(());
     }
     println!(
-        "{:<18} {:<22} {:<14} {:<9} BUNDLE",
-        "SLUG", "NAME", "SNAPSHOT", "MODE"
+        "{:<18} {:<22} {:<12} {:<9} {:<10} BUNDLE",
+        "SLUG", "NAME", "SNAPSHOT", "MODE", "STATE"
     );
     for app in apps {
         let mode = if app.terminal {
@@ -3745,12 +3815,14 @@ fn app_list() -> io::Result<()> {
         } else {
             "headless"
         };
+        let state = if app.persist { "persist" } else { "ephemeral" };
         println!(
-            "{:<18} {:<22} {:<14} {:<9} {}",
+            "{:<18} {:<22} {:<12} {:<9} {:<10} {}",
             app.slug,
             app.name,
             app.snapshot,
             mode,
+            state,
             app.bundle_path.display()
         );
     }
@@ -3774,15 +3846,15 @@ fn app_launch(
     } else {
         None
     };
-    let guest_cmd = cowsh_sdk::app::build_app_guest_command(&spec, host_home.as_deref(), args);
-    let mount = host_home.map(|host_path| VolumeMount {
-        host_path,
-        guest_path: spec.guest_home,
-        read_only: false,
+    let plan = cowsh_sdk::app::build_app_launch_plan(&store, &spec, host_home.as_deref(), args)?;
+    let mount = plan.mount.map(|m| VolumeMount {
+        host_path: m.host_path,
+        guest_path: m.guest_path,
+        read_only: m.read_only,
     });
     run_guest(
         Some(&spec.snapshot),
-        Some(guest_cmd),
+        Some(plan.command),
         false,
         None,
         None,
@@ -3799,6 +3871,23 @@ fn app_launch(
         false,
         process_start,
     )
+}
+
+fn app_reset(slug: &str) -> io::Result<()> {
+    let store = Store::open()?;
+    let _spec = cowsh_sdk::app::get_app(&store, slug)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("app `{slug}` is not registered; see `cowsh app list`"),
+        )
+    })?;
+    let cleared = cowsh_sdk::app::reset_app_state(&store, slug)?;
+    if cleared {
+        println!("Reset saved state for app `{slug}` (next launch starts fresh)");
+    } else {
+        println!("App `{slug}` had no saved state to clear.");
+    }
+    Ok(())
 }
 
 fn app_remove(slug: Option<&str>, all: bool) -> io::Result<()> {
@@ -3825,6 +3914,359 @@ fn app_remove(slug: Option<&str>, all: bool) -> io::Result<()> {
             format!("app `{target}` is not registered"),
         ))
     }
+}
+
+fn build_pkg_install_command(manager: PkgManager, packages: &[String]) -> String {
+    let quoted: Vec<String> = packages.iter().map(|p| shell_single_quote(p)).collect();
+    let pkg_list = quoted.join(" ");
+    match manager {
+        PkgManager::Apt => format!(
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y {pkg_list} && (apt-get install -y --no-install-recommends fonts-noto-core fonts-noto-color-emoji >/dev/null 2>&1 || true)"
+        ),
+        PkgManager::Apk => format!(
+            "apk update && apk add --no-cache {pkg_list} && (apk add --no-cache font-noto font-noto-indic font-noto-arabic font-noto-emoji >/dev/null 2>&1 || true)"
+        ),
+        PkgManager::Dnf => format!(
+            "dnf install -y {pkg_list} && (dnf install -y google-noto-sans-fonts google-noto-emoji-color-fonts >/dev/null 2>&1 || true)"
+        ),
+        PkgManager::Flatpak => format!(
+            "if ! command -v flatpak >/dev/null 2>&1; then \
+              if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y flatpak ca-certificates; \
+              elif command -v dnf >/dev/null 2>&1; then dnf install -y flatpak ca-certificates; \
+              elif command -v apk >/dev/null 2>&1; then apk update && apk add --no-cache flatpak ca-certificates; \
+              fi; \
+            fi && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install -y --noninteractive flathub {pkg_list}"
+        ),
+    }
+}
+
+fn build_pkg_remove_command(manager: PkgManager, packages: &[String]) -> String {
+    let quoted: Vec<String> = packages.iter().map(|p| shell_single_quote(p)).collect();
+    let pkg_list = quoted.join(" ");
+    match manager {
+        PkgManager::Apt => {
+            format!("export DEBIAN_FRONTEND=noninteractive && apt-get remove -y {pkg_list}")
+        }
+        PkgManager::Apk => format!("apk del {pkg_list}"),
+        PkgManager::Dnf => format!("dnf remove -y {pkg_list}"),
+        PkgManager::Flatpak => format!("flatpak uninstall -y --noninteractive {pkg_list}"),
+    }
+}
+
+fn build_pkg_search_command(manager: PkgManager, query: &[String]) -> String {
+    let quoted: Vec<String> = query.iter().map(|q| shell_single_quote(q)).collect();
+    let q = quoted.join(" ");
+    match manager {
+        PkgManager::Apt => format!("apt-cache search {q}"),
+        PkgManager::Apk => format!("apk search {q}"),
+        PkgManager::Dnf => format!("dnf search {q}"),
+        PkgManager::Flatpak => format!("flatpak search {q}"),
+    }
+}
+
+fn desktop_entry_matches_package(entry: &cowsh_sdk::DesktopEntry, packages: &[String]) -> bool {
+    packages.iter().any(|pkg| {
+        let pkg_lower = pkg.to_ascii_lowercase();
+        let short = pkg_lower.rsplit('.').next().unwrap_or(&pkg_lower);
+        entry.slug.eq_ignore_ascii_case(&pkg_lower)
+            || entry.slug.eq_ignore_ascii_case(short)
+            || entry.name.eq_ignore_ascii_case(&pkg_lower)
+            || entry.name.eq_ignore_ascii_case(short)
+            || entry.desktop_id.to_ascii_lowercase().contains(&pkg_lower)
+            || entry.desktop_id.to_ascii_lowercase().contains(short)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pkg_install(
+    manager: PkgManager,
+    packages: Vec<String>,
+    snapshot: Option<String>,
+    dir: Option<PathBuf>,
+    persist: bool,
+    mount_home: bool,
+    guest_home: String,
+    include_terminal: bool,
+    no_bundle: bool,
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    store.ensure()?;
+    let snap_name = snapshot.unwrap_or_else(|| manager.default_distro().to_owned());
+    let snap_dir = store.snapshot(&snap_name)?;
+    if !snap_dir.join("manifest.json").is_file() {
+        let distro = if oci::lookup_distro_preset(&snap_name).is_some() {
+            snap_name.as_str()
+        } else {
+            manager.default_distro()
+        };
+        let disk_mb = if distro == "alpine" { 8192 } else { 16384 };
+        println!(
+            "Snapshot `{snap_name}` does not exist yet; auto-creating GUI-ready `{distro}` snapshot (4096 MiB RAM, 4 vCPUs, {disk_mb} MiB sparse ext4)..."
+        );
+        distro_create(
+            distro,
+            Some(&snap_name),
+            Some(4096),
+            Some(disk_mb),
+            4,
+            false,
+        )?;
+    }
+
+    let sdk = Cowsh::with_home(store.root());
+    let before_slugs: std::collections::HashSet<String> = if no_bundle {
+        std::collections::HashSet::new()
+    } else {
+        let out = sdk.exec(
+            &snap_name,
+            cowsh_sdk::app::build_desktop_scan_command(),
+            &cowsh_sdk::ExecOptions::default(),
+        )?;
+        cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .map(|e| e.slug)
+            .collect()
+    };
+
+    let install_cmd = build_pkg_install_command(manager, &packages);
+    println!(
+        "Installing {} via {} in snapshot `{snap_name}`...",
+        packages.join(", "),
+        manager.as_str()
+    );
+    let code = run_guest(
+        Some(&snap_name),
+        Some(install_cmd),
+        false,
+        None,
+        None,
+        None,
+        false,
+        true,
+        128,
+        1,
+        true,
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        process_start,
+    )?;
+    if code != 0 {
+        return Ok(code);
+    }
+
+    if no_bundle {
+        println!(
+            "Installed {} in snapshot `{snap_name}` (skipped macOS app bundling).",
+            packages.join(", ")
+        );
+        return Ok(0);
+    }
+
+    let apps_dir = match dir {
+        Some(d) => d,
+        None => cowsh_sdk::app::default_apps_bundle_dir()?,
+    };
+    let out = sdk.exec(
+        &snap_name,
+        cowsh_sdk::app::build_desktop_scan_command(),
+        &cowsh_sdk::ExecOptions::default(),
+    )?;
+    let all_entries =
+        cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout));
+
+    let mut target_entries: Vec<cowsh_sdk::DesktopEntry> = all_entries
+        .iter()
+        .filter(|e| !before_slugs.contains(&e.slug))
+        .filter(|e| !e.terminal || include_terminal)
+        .cloned()
+        .collect();
+    if target_entries.is_empty() {
+        target_entries = all_entries
+            .into_iter()
+            .filter(|e| desktop_entry_matches_package(e, &packages))
+            .filter(|e| !e.terminal || include_terminal)
+            .collect();
+    }
+
+    if target_entries.is_empty() {
+        println!(
+            "Installed {} in snapshot `{snap_name}` (no GUI .desktop entry found).",
+            packages.join(", ")
+        );
+        if let Some(first) = packages.first() {
+            println!("  run:  cowsh -d {snap_name} -c \"{first}\"");
+            println!("  shim: cowsh shim add {first} -d {snap_name}");
+        }
+        return Ok(0);
+    }
+
+    let cowsh_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cowsh"));
+    let state_label = if persist {
+        "persistent (saves state across launches)"
+    } else {
+        "ephemeral (fresh clean session every launch)"
+    };
+    let mut installed_apps = Vec::new();
+    for entry in target_entries {
+        let icon_png = extract_guest_icon_png(&sdk, &snap_name, entry.icon.as_deref());
+        let bundle_name = cowsh_sdk::app::sanitize_bundle_name(&entry.name);
+        let bundle_path = apps_dir.join(format!("{bundle_name}.app"));
+        let spec = cowsh_sdk::AppSpec {
+            slug: entry.slug.clone(),
+            name: entry.name,
+            comment: entry.comment,
+            snapshot: snap_name.clone(),
+            exec: entry.exec,
+            terminal: entry.terminal,
+            gui: !entry.terminal,
+            net: true,
+            persist,
+            mount_home,
+            guest_home: guest_home.clone(),
+            bundle_path,
+            desktop_id: Some(entry.desktop_id),
+            categories: entry.categories,
+        };
+        let installed =
+            cowsh_sdk::app::install_app_with_icon(&store, spec, &cowsh_bin, icon_png.as_deref())?;
+        installed_apps.push(installed);
+    }
+
+    println!(
+        "\nReady! Installed {} macOS app launcher(s) ({state_label}):",
+        installed_apps.len()
+    );
+    for app in &installed_apps {
+        println!("  + {} -> {}", app.name, app.bundle_path.display());
+    }
+    if let Some(first) = installed_apps.first() {
+        println!("\nLaunch from Spotlight/Applications, or:");
+        println!("  open \"{}\"", first.bundle_path.display());
+        println!("  cowsh app launch {}", first.slug);
+        if persist {
+            println!(
+                "  cowsh app reset {}   (wipe saved state anytime)",
+                first.slug
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn pkg_remove(
+    manager: PkgManager,
+    packages: Vec<String>,
+    snapshot: Option<String>,
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let snap_name = snapshot.unwrap_or_else(|| manager.default_distro().to_owned());
+    ensure_snapshot(&snap_name, &store)?;
+
+    let sdk = Cowsh::with_home(store.root());
+    let before_slugs: std::collections::HashSet<String> = {
+        let out = sdk.exec(
+            &snap_name,
+            cowsh_sdk::app::build_desktop_scan_command(),
+            &cowsh_sdk::ExecOptions::default(),
+        )?;
+        cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .map(|e| e.slug)
+            .collect()
+    };
+
+    let remove_cmd = build_pkg_remove_command(manager, &packages);
+    println!(
+        "Removing {} via {} from snapshot `{snap_name}`...",
+        packages.join(", "),
+        manager.as_str()
+    );
+    let code = run_guest(
+        Some(&snap_name),
+        Some(remove_cmd),
+        false,
+        None,
+        None,
+        None,
+        false,
+        true,
+        128,
+        1,
+        true,
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        process_start,
+    )?;
+    if code != 0 {
+        return Ok(code);
+    }
+
+    let after_slugs: std::collections::HashSet<String> = {
+        let out = sdk.exec(
+            &snap_name,
+            cowsh_sdk::app::build_desktop_scan_command(),
+            &cowsh_sdk::ExecOptions::default(),
+        )?;
+        cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .map(|e| e.slug)
+            .collect()
+    };
+
+    for app in cowsh_sdk::app::list_apps(&store)? {
+        if app.snapshot == snap_name
+            && app.desktop_id.is_some()
+            && before_slugs.contains(&app.slug)
+            && !after_slugs.contains(&app.slug)
+            && cowsh_sdk::app::remove_app(&store, &app.slug)?
+        {
+            println!(
+                "  - removed app launcher `{}` ({})",
+                app.slug,
+                app.bundle_path.display()
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn pkg_search(
+    manager: PkgManager,
+    query: Vec<String>,
+    snapshot: Option<String>,
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let snap_name = snapshot.unwrap_or_else(|| manager.default_distro().to_owned());
+    ensure_snapshot(&snap_name, &store)?;
+    let cmd = build_pkg_search_command(manager, &query);
+    run_guest(
+        Some(&snap_name),
+        Some(cmd),
+        false,
+        None,
+        None,
+        None,
+        false,
+        false,
+        128,
+        1,
+        true,
+        false,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        process_start,
+    )
 }
 
 fn invalid_input(message: impl ToString) -> io::Error {
