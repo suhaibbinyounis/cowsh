@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://cowsh.suhaib.in">Documentation</a> ·
   <a href="wiki/content/sdk.md">Rust SDK</a> ·
-  <a href="docs/release-0.9.1.md">Release v0.9.1</a> ·
+  <a href="docs/release-0.10.0.md">Release v0.10.0</a> ·
   <a href="LICENSE">License</a>
 </p>
 
@@ -78,7 +78,7 @@ cowsh matrix -d alpine,debian,ubuntu --copy .:/work -w /work -- "pytest -q"
 - **Live host directory mounts (`virtio-fs`):** Attach macOS project folders zero-copy into thawed or cold-booted guests with `--mount HOST:GUEST[:ro]`, with strict host root confinement and `:ro` enforcement.
 - **Transparent macOS `PATH` shims (`cowsh shim`):** Run Linux tools like `gcc`, `pytest`, or `strace` directly from your macOS shell with automatic `$PWD` `virtio-fs` mounting and host-to-guest path rewriting.
 - **IDE Remote-SSH bridges (`cowsh ide`):** Launch a `virtio-fs`-mounted Linux snapshot with auto-generated Ed25519 keys, localhost SSH forwarding, and one-command VS Code, Cursor, or Zed attachment.
-- **Built-in Linux GUI windows & native `.app` launchers (`--gui`, `cowsh app`):** Run Linux Wayland (and Xwayland) GUI apps in native macOS windows (`NSWindow`) over `virtio-vsock` with zero external host software (no XQuartz), zero overhead on non-GUI runs, and Spotlight-indexable `.app` bundles under `~/Applications/cowsh Apps/`.
+- **Built-in Linux GUI windows, audio & native `.app` launchers (`--gui`, `cowsh app`):** Run Linux Wayland (and Xwayland) GUI apps in native macOS windows (`NSWindow`) with Retina 2x HiDPI (`wp_viewporter` + `wl_subcompositor`), native macOS fullscreen, and zero-setup VirtIO sound (`virtio-snd` -> macOS AudioToolbox) over `virtio-vsock` with zero external host software (no XQuartz, no PulseAudio), zero overhead on non-GUI runs, and Spotlight-indexable `.app` bundles under `~/Applications/cowsh Apps/`.
 - **Real Linux distros & OCI images:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with `cowsh distro create` (with verified persistent OCI layer caching and pure-Rust `ext4` packing).
 - **Multi-stage Cowfile & Dockerfile builds:** Compile a `Cowfile` or `Dockerfile` into a SHA-256 cached microVM snapshot with `cowsh build -t myapp .`.
 - **Parallel cross-distro matrix:** Run one test suite across multiple distros concurrently with `cowsh matrix`, isolated project copies, `--fail-fast`, and `--json`.
@@ -125,7 +125,7 @@ cowsh -s myapp
 
 ```toml
 [dependencies]
-cowsh-sdk = "0.9"
+cowsh-sdk = "0.10"
 ```
 
 ```rust
@@ -143,7 +143,7 @@ See the [Rust SDK guide](wiki/content/sdk.md) and full docs at [cowsh.suhaib.in]
 
 ## Workspace & Crates
 
-All five crates are published on crates.io (`0.9.1`):
+All five crates are published on crates.io (`0.10.0`):
 
 - `cowsh`: CLI binary, `Cowfile` builder, `matrix` runner, and `mcp` server
 - `cowsh-sdk`: Embeddable Rust SDK (`Cowsh`, `PoolClient`, `Cowfile`, `MatrixConfig`, `oci`, `ext4` helpers)

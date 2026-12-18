@@ -12,7 +12,7 @@ keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Co
 
 - **Hardware isolation in milliseconds:** Every shell runs inside its own ARM64 Linux VM with `MAP_PRIVATE` Copy-on-Write memory and an APFS-cloned disk. Exit discards all mutations automatically.
 - **Real Linux distros and Cowfiles:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image. Build SHA-256 cached snapshots from a `Cowfile` or `Dockerfile` with `cowsh build`.
-- **Live macOS integration (`--mount`, `shim`, `ide`, `--gui`, `app`):** Live-mount host folders over `virtio-fs`, expose Linux tools on your macOS `PATH` via `cowsh shim`, open VS Code/Cursor/Zed via `cowsh ide`, render Linux GUI apps in native macOS windows via `--gui` (no XQuartz), and generate Spotlight `.app` launchers via `cowsh app`.
+- **Live macOS integration (`--mount`, `shim`, `ide`, `--gui`, `app`):** Live-mount host folders over `virtio-fs`, expose Linux tools on your macOS `PATH` via `cowsh shim`, open VS Code/Cursor/Zed via `cowsh ide`, render Linux GUI apps in native macOS windows with Retina 2x HiDPI, fullscreen, and zero-setup `virtio-snd` audio via `--gui` (no XQuartz), and generate Spotlight `.app` launchers via `cowsh app`.
 - **Parallel cross-distro testing:** Run a single test suite across multiple Linux distros concurrently with `cowsh matrix`, with isolated project copies and machine-readable JSON output.
 - **Embeddable Rust SDK & MCP:** Embed `cowsh-sdk` directly in Rust (`2.3 ms` pooled execution) or run `cowsh mcp` to give AI coding agents hardware-isolated Linux sandboxes.
 - **Zero-daemon default, optional warm pool:** Works standalone with zero background services (`12.8 ms` thaw), or attach the built-in `CWPL v4` worker pool for `6.7 ms` CLI execution (`2.3 ms` direct).
@@ -70,4 +70,4 @@ Yes. `cowsh build` supports both `Cowfile` and standard `Dockerfile` syntax (`FR
 
 ### Can I embed cowsh inside a Rust application or AI agent?
 
-Yes. Add `cowsh-sdk = "0.9"` in Rust for programmatic snapshot execution, `2.3 ms` `PoolClient` dispatch, warm branching, `Cowfile` hashing, parallel `MatrixConfig` runs, and pure-Rust `ext4` diffs (see [Rust SDK](./sdk.md)). For AI agents like Claude Desktop or Cursor, run `cowsh mcp` for a ready-to-use JSON-RPC 2.0 MCP server (see [Matrix & MCP](./matrix-and-mcp.md)).
+Yes. Add `cowsh-sdk = "0.10"` in Rust for programmatic snapshot execution, `2.3 ms` `PoolClient` dispatch, warm branching, `Cowfile` hashing, parallel `MatrixConfig` runs, and pure-Rust `ext4` diffs (see [Rust SDK](./sdk.md)). For AI agents like Claude Desktop or Cursor, run `cowsh mcp` for a ready-to-use JSON-RPC 2.0 MCP server (see [Matrix & MCP](./matrix-and-mcp.md)).

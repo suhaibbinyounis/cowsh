@@ -106,8 +106,10 @@ cowsh app launch firefox
 cowsh app rm firefox
 ```
 
-- **Zero external host setup:** `cowsh --gui` runs a built-in pure-Rust Wayland server inside `cowsh-init` (`/run/cowsh/wayland-0`, with automatic `Xwayland :0 -rootless` fallback if `Xwayland` is installed in the guest distro), streams window frames and mouse/keyboard/clipboard events over `virtio-vsock`, and presents native macOS windows via AppKit and CoreGraphics. No XQuartz, `xhost`, or `--net` is required.
-- **Zero impact on non-GUI runs:** The Wayland server and macOS AppKit event loop are strictly gated behind `--gui`. Standard CLI runs, CoW snapshot thaws, and warm pool workers never initialize Cocoa, never flash a Dock icon, and add 0 ms overhead.
+- **Zero external host setup:** `cowsh --gui` runs a built-in pure-Rust Wayland server inside `cowsh-init` (`/run/cowsh/wayland-0`, with automatic `Xwayland :0 -rootless` fallback if `Xwayland` is installed in the guest distro), streams dirty-strip 60 Hz window frames and mouse/keyboard/clipboard events over `virtio-vsock`, and presents native macOS windows via AppKit and CoreGraphics. No XQuartz, `xhost`, PulseAudio, or `--net` is required.
+- **Native Retina 2x HiDPI & fullscreen:** Supports `backingScaleFactor`, `wl_surface.enter(wl_output)`, `wp_viewporter` v1, `wl_subcompositor` + `zxdg_decoration_manager_v1` subsurface compositing, and native macOS fullscreen sync (`xdg_toplevel.set_fullscreen`).
+- **Zero-setup VirtIO sound (`virtio-snd`):** Exposes a VirtIO 1.2 Sound PCM playback device (`CONFIG_SND_VIRTIO=y` in the guest kernel) bridged to macOS `AudioToolbox` `AudioQueue` on a dedicated `cowsh-audio` worker thread so browser and media audio play directly through your Mac speakers.
+- **Zero impact on non-GUI runs:** The Wayland server, macOS AppKit event loop, and `cowsh-audio` thread are strictly gated behind `--gui`. Standard CLI runs, CoW snapshot thaws, and warm pool workers never initialize Cocoa or AudioToolbox, never flash a Dock icon, and add 0 ms overhead.
 - **Native Spotlight `.app` bundles:** `cowsh app sync` and `cowsh app add` write `Info.plist` + executable `Contents/MacOS/launcher` bundles into `~/Applications/cowsh Apps/` (override via `--dir` or `COWSH_APPS_DIR`), automatically mount `$HOME` at `/host-home` over `virtio-fs`, and rewrite host file arguments into `/host-home/...`.
 
 ## Inspecting Changes with Diff & Commit
