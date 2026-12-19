@@ -558,6 +558,7 @@ mod macos {
                 0
             };
             let mut last_pb_poll = Instant::now();
+            let mut idle_ticks: u32 = 0;
 
             let mut windows: HashMap<u32, NativeWindow> = HashMap::new();
             let mut ptr_to_wid: HashMap<usize, u32> = HashMap::new();
@@ -897,15 +898,24 @@ mod macos {
                     }
                 }
 
-                // 3. Pump macOS NSEvents (0ms if more frames are queued, 2ms active, 8ms idle).
+                // 3. Pump macOS NSEvents with adaptive idle backoff (0ms saturated, 2ms active,
+                // ramping 8ms -> 20ms -> 50ms when idle; real NSEvents always wake immediately).
+                if c2h_count > 0 {
+                    idle_ticks = 0;
+                }
                 let wait_secs = if c2h_count >= MAX_C2H_PER_TICK {
                     0.0
                 } else if c2h_count > 0 {
                     0.002
-                } else {
+                } else if idle_ticks < 8 {
                     0.008
+                } else if idle_ticks < 24 {
+                    0.020
+                } else {
+                    0.050
                 };
                 let mut pending_motion: Option<(u32, i32, i32, u32)> = None;
+                let mut saw_event = false;
                 let mut first = true;
                 loop {
                     let until_date = if first {
@@ -929,6 +939,7 @@ mod macos {
                     if event.is_null() {
                         break;
                     }
+                    saw_event = true;
                     let ev_type = msg0_usize(event, sel(c"type"));
                     let ev_win = msg0_id(event, sel(c"window"));
                     let time_ms = started_at.elapsed().as_millis() as u32;
@@ -1192,6 +1203,11 @@ mod macos {
                     if !swallow {
                         msg1_void_id(app, sel(c"sendEvent:"), event);
                     }
+                }
+                if saw_event || c2h_count > 0 {
+                    idle_ticks = 0;
+                } else {
+                    idle_ticks = idle_ticks.saturating_add(1);
                 }
                 if let Some((mid, mx, my, mt)) = pending_motion.take() {
                     host.send_h2c(&GuiH2c::PointerMotion {

@@ -1005,6 +1005,7 @@ pub struct VirtioFs {
     config: [u8; FS_CONFIG_BYTES],
     present: bool,
     backend: Option<FsBackend>,
+    req_buf: Vec<u8>,
 }
 
 impl Default for VirtioFs {
@@ -1033,6 +1034,7 @@ impl VirtioFs {
             config,
             present: false,
             backend: None,
+            req_buf: Vec::new(),
         }
     }
 
@@ -1164,30 +1166,36 @@ impl VirtioFs {
     }
 
     fn handle_chain(&mut self, mem: &GuestMemory, chain: &VirtqChain) -> io::Result<u32> {
-        let mut req = Vec::new();
-        chain.read_all_bounded(mem, &mut req, MAX_FUSE_REQ_BYTES)?;
+        self.req_buf.clear();
+        chain.read_all_bounded(mem, &mut self.req_buf, MAX_FUSE_REQ_BYTES)?;
         let reply = if let Some(ref mut backend) = self.backend {
-            let Some(reply) = backend.handle_request(&req) else {
+            let Some(reply) = backend.handle_request(&self.req_buf) else {
+                if self.req_buf.capacity() > 256 * 1024 {
+                    self.req_buf = Vec::new();
+                }
                 return Ok(0);
             };
             reply
         } else {
-            if req.len() < FUSE_IN_HEADER_SIZE {
+            if self.req_buf.len() < FUSE_IN_HEADER_SIZE {
                 return Ok(0);
             }
-            let opcode = read_u32(&req, 4);
+            let opcode = read_u32(&self.req_buf, 4);
             if opcode == FUSE_FORGET || opcode == FUSE_BATCH_FORGET {
                 return Ok(0);
             }
-            encode_fuse_reply(read_u64(&req, 8), Err(LINUX_ENODEV))
+            encode_fuse_reply(read_u64(&self.req_buf, 8), Err(LINUX_ENODEV))
         };
         if chain.writable.is_empty() {
+            if self.req_buf.capacity() > 256 * 1024 {
+                self.req_buf = Vec::new();
+            }
             return Ok(0);
         }
         let max_writable = chain.checked_total_writable()?;
         let to_write = if reply.len() > max_writable {
-            let unique = if req.len() >= 16 {
-                read_u64(&req, 8)
+            let unique = if self.req_buf.len() >= 16 {
+                read_u64(&self.req_buf, 8)
             } else {
                 0
             };
@@ -1195,6 +1203,9 @@ impl VirtioFs {
         } else {
             reply
         };
+        if self.req_buf.capacity() > 256 * 1024 {
+            self.req_buf = Vec::new();
+        }
         let written = chain.write_slices(mem, &[&to_write])?;
         Ok(written as u32)
     }

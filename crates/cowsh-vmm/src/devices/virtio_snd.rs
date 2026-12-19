@@ -595,6 +595,10 @@ impl VirtioSnd {
         self.present && self.notify_pending
     }
 
+    pub fn has_in_flight_tx(&self) -> bool {
+        self.present && !self.in_flight_tx.is_empty()
+    }
+
     pub fn reset_device(&mut self) {
         self.bump_generation();
         self.stop_worker();
@@ -941,13 +945,12 @@ impl VirtioSnd {
             let written = write_pcm_status(mem, &chain, VIRTIO_SND_S_BAD_MSG, 0)?;
             return self.queues[QUEUE_TX].push_used(mem, chain.head_index, written);
         }
-        let pcm = &buf[4..];
-        if self.audio_enabled && !pcm.is_empty() {
+        if self.audio_enabled && buf.len() > 4 {
             let generation = self.stream_gen;
             let sample_rate = self.params.sample_rate;
             let channels = self.params.channels;
             let head_index = chain.head_index;
-            let pcm_owned = pcm.to_vec();
+            buf.drain(..4);
             if let Some(tx) = self.ensure_worker()
                 && tx
                     .send(AudioCmd::Enqueue {
@@ -955,7 +958,7 @@ impl VirtioSnd {
                         head_index,
                         sample_rate,
                         channels,
-                        pcm: pcm_owned,
+                        pcm: buf,
                     })
                     .is_ok()
             {

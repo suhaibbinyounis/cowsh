@@ -571,6 +571,7 @@ fn spawn_secondary_vcpu(
                             continue;
                         }
                         let mut vtimer_pending_eoi = false;
+                        let mut consecutive_wfi = 0u32;
                         'outer: loop {
                             match psci.wait_until_on(cpu_index as usize, &stop_flag) {
                                 WakeAction::Stopped => break 'outer,
@@ -626,12 +627,14 @@ fn spawn_secondary_vcpu(
                                 match handle_exit(
                                     exit,
                                     cpu_index,
+                                    true,
                                     &vcpu,
                                     &gic,
                                     &devices,
                                     &memory,
                                     mailbox_ipa,
                                     &mut vtimer_pending_eoi,
+                                    &mut consecutive_wfi,
                                     warm_setup_active,
                                     &*psci,
                                     &wfi_wake,
@@ -639,6 +642,7 @@ fn spawn_secondary_vcpu(
                                     Ok(None) => {}
                                     Ok(Some(RunExit::CpuOff)) => {
                                         vtimer_pending_eoi = false;
+                                        consecutive_wfi = 0;
                                         break;
                                     }
                                     Ok(Some(res)) => {
@@ -1104,6 +1108,8 @@ impl Machine {
     ) -> io::Result<RunExit> {
         let t_run = trace.as_ref().map(|_| Instant::now());
         let mut vtimer_pending_eoi = false;
+        let mut consecutive_wfi = 0u32;
+        let is_smp = !self.workers.is_empty();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_outcome = Arc::new(SharedRunOutcome::new());
         let all_handles = Arc::new(self.vcpu_handles.clone());
@@ -1195,12 +1201,14 @@ impl Machine {
             match handle_exit(
                 exit,
                 0,
+                is_smp,
                 &self.vcpu,
                 &self.gic,
                 &self.devices,
                 &self.memory,
                 self.mailbox_ipa,
                 &mut vtimer_pending_eoi,
+                &mut consecutive_wfi,
                 warm_setup_active,
                 &*self.psci,
                 &self.wfi_wake,
@@ -2681,7 +2689,15 @@ fn net_poll_loop(
             let dev = devices.lock().unwrap();
             dev.net.push_poll_fds(&mut pollfds);
         }
-        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 20) };
+        // When no host sockets are open, block longer (500ms) since guest TX wakes notify_rd immediately.
+        let poll_timeout_ms = if pollfds.len() <= 2 { 500 } else { 20 };
+        let rc = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -2852,7 +2868,19 @@ fn snd_poll_loop(
     loop {
         pollfds[0].revents = 0;
         pollfds[1].revents = 0;
-        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 50) };
+        // Block indefinitely when no audio buffers are in flight; audio completions wake notify_rd immediately.
+        let poll_timeout_ms = if devices.lock().unwrap().snd.has_in_flight_tx() {
+            50
+        } else {
+            -1
+        };
+        let rc = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;

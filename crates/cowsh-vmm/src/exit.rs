@@ -123,18 +123,29 @@ impl WfiWake {
 pub fn handle_exit(
     exit: VcpuExit,
     cpu_index: u32,
+    is_smp: bool,
     vcpu: &Vcpu,
     gic: &Gic,
     devices: &Mutex<DeviceBus>,
     memory: &GuestMemory,
     mailbox_ipa: Option<u64>,
     vtimer_pending_eoi: &mut bool,
+    consecutive_wfi: &mut u32,
     warm_setup_active: bool,
     psci: &dyn PsciHandler,
     wfi_wake: &WfiWake,
 ) -> io::Result<Option<RunExit>> {
     if *vtimer_pending_eoi {
         maybe_unmask_vtimer(vcpu, gic, vtimer_pending_eoi)?;
+    }
+
+    let is_wfi_exit = matches!(
+        exit,
+        VcpuExit::Exception { syndrome, .. }
+            if ((syndrome >> ESR_EC_SHIFT) & 0x3f) as u8 == EC_WFX && (syndrome & 1) == 0
+    );
+    if !is_wfi_exit {
+        *consecutive_wfi = 0;
     }
 
     match exit {
@@ -276,7 +287,17 @@ pub fn handle_exit(
                         let seen_epoch = wfi_wake.epoch();
                         let irq_pending = devices.lock().unwrap().any_irq_pending();
                         if !irq_pending {
-                            wait_for_wfi_or_timer(vcpu, gic, wfi_wake, seen_epoch);
+                            *consecutive_wfi = consecutive_wfi.saturating_add(1);
+                            wait_for_wfi_or_timer(
+                                vcpu,
+                                gic,
+                                wfi_wake,
+                                seen_epoch,
+                                is_smp,
+                                *consecutive_wfi,
+                            );
+                        } else {
+                            *consecutive_wfi = 0;
                         }
                     }
                 }
@@ -324,7 +345,40 @@ fn maybe_unmask_vtimer(vcpu: &Vcpu, gic: &Gic, vtimer_pending_eoi: &mut bool) ->
     Ok(())
 }
 
-fn wait_for_wfi_or_timer(vcpu: &Vcpu, gic: &Gic, wfi_wake: &WfiWake, seen_epoch: u64) {
+/// Computes the maximum WFI sleep cap in nanoseconds.
+///
+/// - On 1-vCPU guests (`!is_smp`), no cross-vCPU SGIs exist and all external I/O
+///   wakes `WfiWake` immediately, so we can sleep directly to the guest timer
+///   deadline (capped at 50 ms) or 10 ms when the timer is disabled.
+/// - On SMP guests (`is_smp`), we start at 250 us (zero IPI latency impact while
+///   active) and ramp smoothly up to 10 ms across consecutive idle WFIs so idle
+///   4-vCPU GUI/IDE snapshots cut VM exits by ~40x.
+pub(crate) fn wfi_wait_cap_ns(is_smp: bool, consecutive_wfi: u32, timer_armed: bool) -> u64 {
+    if !is_smp {
+        return if timer_armed { 50_000_000 } else { 10_000_000 };
+    }
+    match consecutive_wfi {
+        0..=2 => {
+            if timer_armed {
+                250_000
+            } else {
+                200_000
+            }
+        }
+        3..=5 => 1_000_000,
+        6..=9 => 4_000_000,
+        _ => 10_000_000,
+    }
+}
+
+fn wait_for_wfi_or_timer(
+    vcpu: &Vcpu,
+    gic: &Gic,
+    wfi_wake: &WfiWake,
+    seen_epoch: u64,
+    is_smp: bool,
+    consecutive_wfi: u32,
+) {
     let pend = gic
         .get_redistributor_reg(vcpu, ffi::HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0)
         .unwrap_or(0);
@@ -348,12 +402,14 @@ fn wait_for_wfi_or_timer(vcpu: &Vcpu, gic: &Gic, wfi_wake: &WfiWake, seen_epoch:
             .max(1);
         let remaining_ns =
             ((cval - guest_now) as u128).saturating_mul(1_000_000_000) / (freq as u128);
-        let wait = Duration::from_nanos(remaining_ns.min(250_000) as u64);
+        let cap_ns = u128::from(wfi_wait_cap_ns(is_smp, consecutive_wfi, true));
+        let wait = Duration::from_nanos(remaining_ns.min(cap_ns) as u64);
         if !wait.is_zero() {
             wfi_wake.wait_timeout(seen_epoch, wait);
         }
     } else {
-        wfi_wake.wait_timeout(seen_epoch, Duration::from_micros(200));
+        let cap_ns = wfi_wait_cap_ns(is_smp, consecutive_wfi, false);
+        wfi_wake.wait_timeout(seen_epoch, Duration::from_nanos(cap_ns));
     }
 }
 
@@ -453,5 +509,16 @@ mod tests {
         assert_eq!(access.width, 4);
         assert_eq!(access.target_register, 3);
         assert!(access.is_write);
+    }
+
+    #[test]
+    fn wfi_wait_cap_scales_for_uniprocessor_and_smp() {
+        assert_eq!(wfi_wait_cap_ns(false, 1, true), 50_000_000);
+        assert_eq!(wfi_wait_cap_ns(false, 1, false), 10_000_000);
+        assert_eq!(wfi_wait_cap_ns(true, 1, true), 250_000);
+        assert_eq!(wfi_wait_cap_ns(true, 1, false), 200_000);
+        assert_eq!(wfi_wait_cap_ns(true, 4, true), 1_000_000);
+        assert_eq!(wfi_wait_cap_ns(true, 7, true), 4_000_000);
+        assert_eq!(wfi_wait_cap_ns(true, 12, true), 10_000_000);
     }
 }
