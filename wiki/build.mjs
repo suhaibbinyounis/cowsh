@@ -234,8 +234,8 @@ function renderHomeHero(rootPrefix) {
         <span>Apple Silicon · macOS 15+ · Linux ${escapeHtml(SITE.kernelVersion)}</span>
       </div>
     </div>
-    <h1 id="top">Millisecond Linux microVMs on Apple Silicon.</h1>
-    <p class="hero-lead">Snapshot-restored Copy-on-Write ARM64 Linux shells with APFS-cloned disks, Cowfile builds, parallel distro matrix runs, and a built-in MCP server. No Docker daemon. No root.</p>
+    <h1 id="top">Run Linux on your Mac.<br>Use it like it's part of macOS.</h1>
+    <p class="hero-lead">Install Linux desktop apps straight into /Applications and open them from Spotlight. Run real Linux terminals and fresh, isolated environments in milliseconds. No separate Linux computer, no Docker Desktop, no XQuartz, no root.</p>
     <div class="hero-install" data-install-tabs>
       <div class="install-tabs" role="tablist" aria-label="Installation method">
         <button type="button" role="tab" class="install-tab active" aria-selected="true" data-tab="cargo">Cargo</button>
@@ -248,8 +248,8 @@ function renderHomeHero(rootPrefix) {
       </div>
     </div>
     <div class="hero-actions">
-      <a class="btn-primary" href="${pageUrl("install", rootPrefix)}">Get Started</a>
-      <a class="btn-secondary" href="${pageUrl("cli", rootPrefix)}">CLI Reference</a>
+      <a class="btn-primary" href="${pageUrl("linux-apps", rootPrefix)}">Linux Apps on Mac</a>
+      <a class="btn-secondary" href="${pageUrl("install", rootPrefix)}">Get Started</a>
       <a class="btn-ghost" href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>
   </section>`;
@@ -547,12 +547,12 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
           priceCurrency: "USD",
         },
         featureList: [
-          "Millisecond Copy-on-Write ARM64 Linux microVMs on Apple Silicon Hypervisor.framework",
-          "APFS fclonefileat(2) CoW ext4 disks with pure-Rust filesystem diffs and atomic commits",
-          "Cowfile and Dockerfile builds with deterministic SHA-256 content-hash caching",
-          "Parallel cross-distro testing via cowsh matrix",
-          "Built-in JSON-RPC 2.0 MCP server for AI coding agents",
-          "Embeddable cowsh-sdk Rust crate with 2.3 ms CWPL v4 PoolClient dispatch",
+          "Install Linux desktop apps straight into macOS /Applications with native Cocoa windows, Retina 2x HiDPI, fullscreen, and audio",
+          "Run real ARM64 Linux in lightweight hardware-virtualized microVMs on Apple Silicon Hypervisor.framework",
+          "Snapshot-restored Copy-on-Write memory and APFS-cloned ext4 disks with disposable or persistent environments",
+          "Live macOS folder mounts (virtio-fs), CLI shims on macOS PATH, and one-command IDE Remote-SSH",
+          "Cowfile and Dockerfile builds plus parallel multi-distro testing via cowsh matrix",
+          "Programmable Rust, Python, and TypeScript SDKs plus a built-in JSON-RPC 2.0 MCP server",
         ],
         license: "https://www.apache.org/licenses/LICENSE-2.0",
         image: ogImageUrl,
@@ -575,34 +575,34 @@ function renderJsonLd({ pageMeta, title, subtitle, canonicalUrl, origin, ogImage
         mainEntity: [
           {
             "@type": "Question",
-            name: "How is cowsh different from Docker Desktop on macOS?",
+            name: "Can I install Linux desktop apps on my Mac with cowsh?",
             acceptedAnswer: {
               "@type": "Answer",
-              text: "Docker Desktop runs a single long-lived Linux VM and shares its kernel across containers using namespaces. cowsh runs a dedicated, hardware-isolated ARM64 Linux microVM per invocation directly on Apple's Hypervisor.framework with zero background daemon required, restoring from sparse Copy-on-Write memory snapshots in 12.8 ms (6.7 ms pooled, 2.3 ms via cowsh-sdk).",
+              text: "Yes. Run cowsh apt install, cowsh apk install, cowsh dnf install, or cowsh flatpak install. cowsh installs the Linux app, extracts its icon into /Applications, and opens it as a native macOS window from Spotlight or Finder with Retina 2x graphics and audio.",
             },
           },
           {
             "@type": "Question",
-            name: "Does cowsh require root privileges or a background daemon?",
+            name: "How is cowsh different from Docker or traditional VM software?",
             acceptedAnswer: {
               "@type": "Answer",
-              text: "No. cowsh runs completely unprivileged on macOS 15+ Apple Silicon using the standard com.apple.security.hypervisor ad-hoc entitlement, APFS fclonefileat(2) clones, pure-Rust ext4 images, and a user-space NAT stack. The CWPL v4 worker pool is strictly opt-in.",
+              text: "Docker runs applications in containers sharing one Linux kernel, and traditional VM software asks you to manage a separate desktop operating system. cowsh integrates real ARM64 Linux directly into macOS: Linux desktop apps open like Mac apps, and commands or workflows run in fast, dedicated microVMs with disposable or persistent state.",
             },
           },
           {
             "@type": "Question",
-            name: "Can cowsh build existing Dockerfiles?",
+            name: "Does cowsh require root privileges, XQuartz, or a background daemon?",
             acceptedAnswer: {
               "@type": "Answer",
-              text: "Yes. cowsh build supports both Cowfile and standard Dockerfile syntax (FROM, ARG, RUN, COPY, WORKDIR, ENV, CMD, ENTRYPOINT, LABEL, plus accepted Dockerfile no-ops like EXPOSE and USER) and compiles them into SHA-256 cached microVM snapshots.",
+              text: "No. cowsh runs completely unprivileged on Apple Silicon macOS 15+ using Apple's Hypervisor.framework, a built-in pure-Rust Wayland-to-macOS GUI bridge, APFS clones, and user-space networking. No Docker Desktop, XQuartz, PulseAudio, or background daemon is required.",
             },
           },
           {
             "@type": "Question",
-            name: "Can I embed cowsh inside a Rust application or AI agent?",
+            name: "Can I embed cowsh inside a Rust, Python, or TypeScript app or AI agent?",
             acceptedAnswer: {
               "@type": "Answer",
-              text: "Yes. Add cowsh-sdk = 0.5 in Rust for programmatic snapshot execution, 2.3 ms PoolClient dispatch, warm branching, Cowfile hashing, parallel MatrixConfig runs, and pure-Rust ext4 diffs. For AI agents like Claude Desktop or Cursor, run cowsh mcp for a ready-to-use JSON-RPC 2.0 MCP server.",
+              text: "Yes. Add cowsh-sdk = 0.10 in Rust (or use the zero-dependency Python and TypeScript SDKs in sdks/) for programmatic snapshot execution, 2.3 ms PoolClient dispatch, Cowfile builds, and parallel matrix runs. For AI agents like Claude Desktop or Cursor, run cowsh mcp for a ready-to-use JSON-RPC 2.0 MCP server.",
             },
           },
         ],
@@ -683,7 +683,7 @@ function renderPageHtml({
   const isHome = pageMeta.slug === "index";
   const origin = SITE.defaultOrigin.replace(/\/$/, "");
   const fullTitle = isHome
-    ? `${SITE.shortName} | Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon`
+    ? `${SITE.shortName} | Real Linux on your Mac`
     : `${title} | ${SITE.shortName} Docs`;
   const canonicalUrl = `${origin}/${isHome ? "" : `${pageMeta.slug}/`}`;
   const ogImageUrl = `${origin}/assets/og-image.png`;
@@ -788,14 +788,14 @@ function renderPageHtml({
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="cowsh: Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon">
+  <meta property="og:image:alt" content="cowsh: Real Linux on your Mac">
   ${!isHome ? `<meta property="article:modified_time" content="${escapeHtml(lastmod)}">
   <meta property="article:section" content="${escapeHtml(pageMeta.categoryLabel)}">` : ""}
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${escapeHtml(fullTitle)}">
   <meta name="twitter:description" content="${escapeHtml(subtitle)}">
   <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}">
-  <meta name="twitter:image:alt" content="cowsh: Millisecond Copy-on-Write Linux MicroVMs for Apple Silicon">
+  <meta name="twitter:image:alt" content="cowsh: Real Linux on your Mac">
   ${jsonLdTag}
   <script>
     (function () {

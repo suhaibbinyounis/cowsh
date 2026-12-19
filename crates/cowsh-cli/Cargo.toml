@@ -1,6 +1,6 @@
 [package]
 name = "cowsh"
-description = "Sub-2ms Copy-on-Write ARM64 Linux microVM shell for Apple Silicon"
+description = "Real Linux on macOS: native Linux apps, fast ARM64 microVMs, and disposable environments for Apple Silicon"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

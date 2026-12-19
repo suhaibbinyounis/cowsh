@@ -17,7 +17,7 @@ function readWorkspaceVersion() {
 export const SITE = {
   name: "cowsh Docs",
   shortName: "cowsh",
-  tagline: "Install real Linux apps straight into macOS /Applications & boot millisecond Linux microVMs on Apple Silicon",
+  tagline: "Real Linux on your Mac: native Linux apps, instant ARM64 microVMs, and disposable Linux environments for Apple Silicon",
   version: readWorkspaceVersion(),
   kernelVersion: "6.12.11",
   snapshotFormat: "COWSHST7",
@@ -44,7 +44,7 @@ export const CATEGORIES = [
         title: "cowsh",
         navLabel: "Overview",
         summary:
-          "Install real Linux apps straight into macOS /Applications in one command and boot hardware-isolated ARM64 Linux microVMs in milliseconds on Apple Silicon.",
+          "Run Linux on your Mac and use it like it's part of macOS: install Linux desktop apps into /Applications, open real Linux terminals in milliseconds, and run clean environments across distros.",
       },
       {
         slug: "install",

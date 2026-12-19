@@ -5,10 +5,11 @@
 <h1 align="center">cowsh</h1>
 
 <p align="center">
-  <strong>Install real Linux apps straight into macOS <code>/Applications</code>. Boot hardware-isolated Linux microVMs in milliseconds.</strong>
+  <strong>Run Linux on your Mac. Use it like it's part of macOS.</strong>
 </p>
 
 <p align="center">
+  Linux applications. Real Linux environments. Native macOS integration.<br>
   <code>v0.10.1</code> · Apple Silicon (macOS 15+) · Apache-2.0 · Zero Docker · Zero XQuartz · Zero Root
 </p>
 
@@ -22,25 +23,43 @@
 </p>
 
 ```bash
-# Install any Linux GUI app into macOS /Applications with one command (icon, Retina 2x, audio included)
+# Install a Linux desktop app into macOS /Applications and open it from Spotlight
 cowsh apt install kolourpaint
 cowsh apk install firefox --ephemeral
 cowsh flatpak install org.gimp.GIMP
 
-# Or launch a hardware-isolated ARM64 Linux shell in 12.8 ms (6.7 ms pooled, 2.3 ms via SDK)
+# Or open a real, clean ARM64 Linux terminal in milliseconds
 cowsh
 ```
 
-**`cowsh` brings real ARM64 Linux (`6.12.11`) natively to Apple Silicon Macs.** Run Linux-only desktop apps right from Spotlight and `/Applications` in native macOS windows with Retina 2x graphics, fullscreen, and audio. Put Linux CLI tools directly on your macOS `PATH`. Attach VS Code, Cursor, or Zed to a live-mounted Linux workspace. Test across Alpine, Debian, and Ubuntu in parallel, or give AI agents millisecond hardware-isolated Linux sandboxes.
+Ever needed a Linux-only app, a real Linux terminal, or a clean Linux environment, without leaving your Mac or managing a separate virtual machine?
 
-Everything runs directly on Apple's `Hypervisor.framework` with `MAP_PRIVATE` Copy-on-Write memory and instant APFS-cloned `ext4` disks. **No Docker Desktop. No QEMU. No XQuartz. No PulseAudio. No background daemon required. No root.**
+**`cowsh` is a native Linux environment for Apple Silicon Macs.** It runs real ARM64 Linux (`6.12.11`) in lightweight, hardware-virtualized microVMs so Linux desktop apps open from Finder, Spotlight, and `/Applications` like Mac apps, and fresh Linux environments for commands, development, testing, and AI agents start in milliseconds.
 
-## Why `cowsh`?
+No separate Linux computer. No full VM desktop window to live inside. **No Docker Desktop, no QEMU, no XQuartz, no PulseAudio, no background daemon, and no root.**
 
-- **Real Linux apps on your Mac, zero friction:** Run `cowsh apt install`, `cowsh apk install`, `cowsh dnf install`, or `cowsh flatpak install`. `cowsh` provisions a GUI-ready Linux snapshot, installs fonts and toolkit plugins automatically, extracts the app's real `.icns` icon into `/Applications`, and opens it in a native macOS `NSWindow` with Retina 2x HiDPI, fullscreen, and working audio. Keep app data across launches (`--persist`, default) or start completely clean every time (`--ephemeral`).
-- **Millisecond Linux microVMs (`2.3 ms` to `12.8 ms`):** Freeze a live ARM64 Linux VM once and thaw isolated copies on demand. Every run gets its own private RAM and APFS Copy-on-Write disk, discarding mutations automatically on exit.
-- **Native macOS developer workflow:** Mount your macOS folders live into Linux (`--mount .:/work`), expose Linux binaries like `gcc`, `pytest`, or `strace` directly on your macOS `PATH` (`cowsh shim`), and open VS Code, Cursor, or Zed over Remote-SSH in one command (`cowsh ide`).
-- **Built for multi-distro CI & AI agents:** Build SHA-256 cached snapshots from `Cowfile` or `Dockerfile` (`cowsh build`), run test suites across distros in parallel (`cowsh matrix`), lock down egress with domain/IP allowlists (`--net-allow`), or plug straight into Claude Desktop and Cursor via `cowsh mcp` and the Rust, Python, and TypeScript SDKs.
+## What You Can Do With `cowsh`
+
+1. **Run Linux apps on your Mac:** Install desktop apps from Debian (`apt`), Alpine (`apk`), Fedora (`dnf`), or Flathub (`flatpak`). They appear in `/Applications` with their real icon and open as native macOS windows with Retina 2x HiDPI, fullscreen, and audio. Keep app state (`--persist`, default) or launch completely clean every time (`--ephemeral`).
+2. **Use a real Linux terminal & clean environments:** Work with Ubuntu, Debian, Alpine, Fedora, or any ARM64 OCI image without installing separate virtual machines. Mount macOS folders live (`--mount .:/work`), put Linux tools like `gcc`, `pytest`, or `strace` directly on your macOS `PATH` (`cowsh shim`), and open VS Code, Cursor, or Zed over Remote-SSH (`cowsh ide`).
+3. **Automate, test, and build with programmable Linux:** Build SHA-256 cached snapshots from `Cowfile` or `Dockerfile` (`cowsh build`), run tests across multiple distros in parallel (`cowsh matrix`), restrict egress (`--net-allow`), or drive isolated Linux execution from Rust, Python, TypeScript, and AI agents (`cowsh mcp`).
+
+## How `cowsh` Is Different
+
+`cowsh` is not trying to replace Docker or be another traditional VM manager. Each tool answers a different question:
+
+| Category | Primary question | Experience |
+| --- | --- | --- |
+| **Docker** | *How do I run this app in a container?* | Runs containers sharing a single Linux kernel inside a background VM. |
+| **Traditional VM software** | *How do I run another operating system?* | Boot and manage a full separate desktop computer inside a window. |
+| **Linux VM managers (e.g. Lima)** | *How do I provision a Linux VM on macOS?* | Create and manage long-lived Linux VMs from the terminal. |
+| **`cowsh`** | ***How do I use Linux directly from my Mac?*** | **Linux apps become Mac apps; commands and workflows run in fast, dedicated Linux microVMs.** |
+
+- **Linux apps become part of the Mac workflow:** Click a Linux app in `/Applications` or launch it from Spotlight. You do not boot a desktop VM or open VNC.
+- **Each execution gets its own real ARM64 Linux VM:** Powered by Apple's `Hypervisor.framework` with snapshot-restored Copy-on-Write memory (`2.3 ms` to `13.8 ms`), idling at **0.0% CPU** and **~26.5 MiB host RSS** for a 4 GiB Ubuntu VM.
+- **Disposable or persistent by choice:** Discard changes automatically on exit, retain per-app state, branch from live snapshots, or build reusable environments with `Cowfile`.
+- **Connects Linux to macOS instead of isolating you inside a guest desktop:** Live `virtio-fs` mounts, `PATH` shims, IDE integration, native Cocoa windows, and audio forwarding all share one engine.
+- **Programmable from day one:** The CLI, Rust/Python/TypeScript SDKs, and MCP server all expose the exact same execution engine. *(Note: hardware virtualization provides a strong OS-level isolation boundary per run, though `cowsh` has not yet undergone an independent security audit for arbitrary hostile workloads.)*
 
 ## Find What You Need
 
