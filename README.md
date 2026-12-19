@@ -82,6 +82,7 @@ No separate Linux computer. No full VM desktop window to live inside. **No Docke
 | **Inspect exact disk diffs and commit atomically** | `cowsh diff <clone>` / `cowsh snapshot commit` | [Disks, Diffs & Networking](wiki/content/storage-and-networking.md) |
 | **Give AI agents hardware-isolated Linux sandboxes** | `cowsh mcp` | [Matrix & MCP](wiki/content/matrix-and-mcp.md) |
 | **Embed 2.3 ms microVMs in Rust, Python, or TypeScript** | `cowsh-sdk = "0.10"` | [Rust SDK](wiki/content/sdk.md) |
+| **Fix outdated snapshots, GUI logs, or entitlements** | `cowsh doctor` / `cowsh freeze --force` | [Troubleshooting & FAQ](wiki/content/troubleshooting.md) |
 
 ## Install
 
@@ -279,6 +280,7 @@ Full guides, CLI reference, benchmarks, and internals live at **[cowsh.suhaib.in
 - [Rust SDK (`cowsh-sdk`)](wiki/content/sdk.md)
 - [Worker Pool & Benchmarks](wiki/content/worker-pool.md)
 - [Architecture & Stack](wiki/content/architecture.md)
+- [Troubleshooting & FAQ](wiki/content/troubleshooting.md)
 
 ## License
 

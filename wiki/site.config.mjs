@@ -53,6 +53,13 @@ export const CATEGORIES = [
         summary:
           "Install via Cargo, Homebrew, or shell script on Apple Silicon macOS 15+, verify with cowsh doctor, update, or uninstall cleanly.",
       },
+      {
+        slug: "troubleshooting",
+        title: "Troubleshooting & FAQ",
+        navLabel: "Troubleshooting",
+        summary:
+          "Fix outdated snapshots after upgrades, debug Linux GUI apps via launch.log, resolve entitlements, reclaim APFS disk space, and reset the worker pool.",
+      },
     ],
   },
   {
