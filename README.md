@@ -1,45 +1,63 @@
 <p align="center">
-  <img src="assets/logo.png" alt="cowsh official logo" width="116" height="116">
+  <img src="assets/logo.png" alt="cowsh official logo" width="120" height="120">
 </p>
 
 <h1 align="center">cowsh</h1>
 
 <p align="center">
-  <strong>Real ARM64 Linux on Apple Silicon in milliseconds, from instant microVM shells to native macOS Linux GUI apps.</strong>
+  <strong>Install real Linux apps straight into macOS <code>/Applications</code>. Boot hardware-isolated Linux microVMs in milliseconds.</strong>
 </p>
 
 <p align="center">
-  <code>v0.10.0</code> · Apple Silicon (macOS 15+) · Apache-2.0
+  <code>v0.10.0</code> · Apple Silicon (macOS 15+) · Apache-2.0 · Zero Docker · Zero XQuartz · Zero Root
 </p>
 
 <p align="center">
   <a href="https://cowsh.suhaib.in">Documentation</a> ·
-  <a href="#linux-desktop-apps-in-macos-applications">Linux GUI Apps</a> ·
-  <a href="#find-what-you-need">Features</a> ·
+  <a href="#install-linux-apps-on-your-mac">Linux Apps on Mac</a> ·
+  <a href="#find-what-you-need">All Features</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#under-the-hood-our-stack--how-gui-apps-work">Stack &amp; How It Works</a> ·
   <a href="docs/release-0.10.0.md">Release v0.10.0</a>
 </p>
 
-`cowsh` boots real ARM64 Linux (`6.12.11`) directly on Apple's `Hypervisor.framework`, freezes live VMs into sparse Copy-on-Write snapshots, and restores isolated environments in **2.3 ms to 12.8 ms**. Every session gets private `MAP_PRIVATE` memory and an instant APFS-cloned `ext4` disk.
+```bash
+# Install any Linux GUI app into macOS /Applications with one command (icon, Retina 2x, audio included)
+cowsh apt install kolourpaint
+cowsh apk install firefox --ephemeral
+cowsh flatpak install org.gimp.GIMP
 
-No Docker Desktop. No QEMU. No XQuartz. No PulseAudio. No root.
+# Or launch a hardware-isolated ARM64 Linux shell in 12.8 ms (6.7 ms pooled, 2.3 ms via SDK)
+cowsh
+```
+
+**`cowsh` brings real ARM64 Linux (`6.12.11`) natively to Apple Silicon Macs.** Run Linux-only desktop apps right from Spotlight and `/Applications` in native macOS windows with Retina 2x graphics, fullscreen, and audio. Put Linux CLI tools directly on your macOS `PATH`. Attach VS Code, Cursor, or Zed to a live-mounted Linux workspace. Test across Alpine, Debian, and Ubuntu in parallel, or give AI agents millisecond hardware-isolated Linux sandboxes.
+
+Everything runs directly on Apple's `Hypervisor.framework` with `MAP_PRIVATE` Copy-on-Write memory and instant APFS-cloned `ext4` disks. **No Docker Desktop. No QEMU. No XQuartz. No PulseAudio. No background daemon required. No root.**
+
+## Why `cowsh`?
+
+- **Real Linux apps on your Mac, zero friction:** Run `cowsh apt install`, `cowsh apk install`, `cowsh dnf install`, or `cowsh flatpak install`. `cowsh` provisions a GUI-ready Linux snapshot, installs fonts and toolkit plugins automatically, extracts the app's real `.icns` icon into `/Applications`, and opens it in a native macOS `NSWindow` with Retina 2x HiDPI, fullscreen, and working audio. Keep app data across launches (`--persist`, default) or start completely clean every time (`--ephemeral`).
+- **Millisecond Linux microVMs (`2.3 ms` to `12.8 ms`):** Freeze a live ARM64 Linux VM once and thaw isolated copies on demand. Every run gets its own private RAM and APFS Copy-on-Write disk, discarding mutations automatically on exit.
+- **Native macOS developer workflow:** Mount your macOS folders live into Linux (`--mount .:/work`), expose Linux binaries like `gcc`, `pytest`, or `strace` directly on your macOS `PATH` (`cowsh shim`), and open VS Code, Cursor, or Zed over Remote-SSH in one command (`cowsh ide`).
+- **Built for multi-distro CI & AI agents:** Build SHA-256 cached snapshots from `Cowfile` or `Dockerfile` (`cowsh build`), run test suites across distros in parallel (`cowsh matrix`), lock down egress with domain/IP allowlists (`--net-allow`), or plug straight into Claude Desktop and Cursor via `cowsh mcp` and the Rust, Python, and TypeScript SDKs.
 
 ## Find What You Need
 
-| If you want to... | Run this | Learn more |
+| What you want to do | Command | Guide |
 | --- | --- | --- |
 | **Install Linux GUI apps into macOS `/Applications`** | `cowsh apt install kolourpaint` | [Linux Apps & Native GUI](wiki/content/linux-apps.md) |
-| **Launch an ephemeral Linux shell in milliseconds** | `cowsh` or `cowsh -c "uname -a"` | [Quick Start](#quick-start) |
-| **Mount a macOS folder live into Linux (`virtio-fs`)** | `cowsh --mount .:/work -c "ls /work"` | [Mounts, Shims & IDE](wiki/content/macos-integration.md) |
-| **Run Linux tools directly on your macOS `PATH`** | `cowsh shim add gcc -d debian` | [Mounts, Shims & IDE](wiki/content/macos-integration.md) |
-| **Code inside Linux with VS Code, Cursor, or Zed** | `cowsh ide up . -d debian --open cursor` | [Mounts, Shims & IDE](wiki/content/macos-integration.md) |
-| **Pull Alpine, Debian, Ubuntu, Fedora, or OCI images** | `cowsh distro create ubuntu` | [Distros & Cowfile](wiki/content/distros-and-cowfile.md) |
+| **Run a disposable Linux browser (fresh VM every launch)** | `cowsh apk install firefox --ephemeral` | [Linux Apps & Native GUI](wiki/content/linux-apps.md) |
+| **Open an instant ephemeral Linux shell** | `cowsh` or `cowsh -c "uname -a"` | [Quick Start](#quick-start) |
+| **Live-mount a macOS folder into Linux (`virtio-fs`)** | `cowsh --mount .:/work -c "ls /work"` | [Mounts, Shims & IDE](wiki/content/macos-integration.md) |
+| **Use Linux CLI tools directly on your macOS `PATH`** | `cowsh shim add gcc -d debian` | [Mounts, Shims & IDE](wiki/content/macos-integration.md) |
+| **Code inside Linux with Cursor, VS Code, or Zed** | `cowsh ide up . -d debian --open cursor` | [Mounts, Shims & IDE](wiki/content/macos-integration.md) |
+| **Pull Alpine, Debian, Ubuntu, Fedora, or any OCI image** | `cowsh distro create ubuntu` | [Distros & Cowfile](wiki/content/distros-and-cowfile.md) |
 | **Build cached snapshots from `Cowfile` / `Dockerfile`** | `cowsh build -t myapp .` | [Distros & Cowfile](wiki/content/distros-and-cowfile.md) |
-| **Test across multiple Linux distros in parallel** | `cowsh matrix -d alpine,debian,ubuntu -- "pytest"` | [Matrix & MCP](wiki/content/matrix-and-mcp.md) |
-| **Inspect exact disk changes and commit atomically** | `cowsh diff <clone>` / `cowsh snapshot commit` | [Disks, Diffs & Networking](wiki/content/storage-and-networking.md) |
+| **Run tests across multiple Linux distros in parallel** | `cowsh matrix -d alpine,debian,ubuntu -- "pytest"` | [Matrix & MCP](wiki/content/matrix-and-mcp.md) |
+| **Inspect exact disk diffs and commit atomically** | `cowsh diff <clone>` / `cowsh snapshot commit` | [Disks, Diffs & Networking](wiki/content/storage-and-networking.md) |
 | **Give AI agents hardware-isolated Linux sandboxes** | `cowsh mcp` | [Matrix & MCP](wiki/content/matrix-and-mcp.md) |
-| **Embed 2.3 ms microVMs in Rust, Python, or TS** | `cowsh-sdk = "0.10"` | [Rust SDK](wiki/content/sdk.md) |
+| **Embed 2.3 ms microVMs in Rust, Python, or TypeScript** | `cowsh-sdk = "0.10"` | [Rust SDK](wiki/content/sdk.md) |
 
 ## Install
 
@@ -64,13 +82,15 @@ Verify your environment anytime (or remove everything cleanly later with `cowsh 
 cowsh doctor
 ```
 
-## Linux Desktop Apps in macOS `/Applications`
+## Install Linux Apps on Your Mac
 
-Install real Linux GUI apps from **Debian (`apt`)**, **Alpine (`apk`)**, **Fedora (`dnf`)**, or **Flathub (`flatpak`)** in one command. They show up in **Spotlight** and **`/Applications`** with real `.icns` icons, open in native macOS windows (`NSWindow`) with **Retina 2x HiDPI**, **native fullscreen**, and **zero-setup audio** (`virtio-snd`).
+Want a Linux-only app on macOS, a clean Linux browser, or a native desktop tool from Debian, Alpine, Fedora, or Flathub? Install it in one command and launch it from **Spotlight** or **`/Applications`** like any Mac app:
 
 ```bash
-# Install Linux apps straight into macOS /Applications
+# Install from Debian (apt), Alpine (apk), Fedora (dnf), or Flathub (flatpak)
 cowsh apt install kolourpaint
+cowsh apt install meld
+cowsh apk install remmina
 cowsh apk install firefox
 cowsh dnf install gimp
 cowsh flatpak install org.libreoffice.LibreOffice
@@ -78,21 +98,22 @@ cowsh flatpak install org.libreoffice.LibreOffice
 # Disposable mode: every launch starts completely clean with zero saved state
 cowsh apk install firefox --ephemeral
 
-# Launch from Spotlight, Finder, or CLI
+# Open from Spotlight, Finder, or terminal
 open "/Applications/KolourPaint.app"
 cowsh app launch kolourpaint
 
-# Manage apps, wipe saved per-app state, or uninstall cleanly
+# List installed apps, wipe saved per-app state, or uninstall cleanly
 cowsh app list
 cowsh app reset firefox
 cowsh apt remove kolourpaint
 ```
 
-What `cowsh` automates for you on every install:
-- **Zero-config GUI snapshot:** Auto-creates a `4096 MiB` RAM / `4 vCPU` snapshot if needed, installs multilingual Noto and emoji fonts, installs Alpine `bash` for `.desktop` wrappers, and conditionally installs matching Qt5/Qt6 Wayland plugins (`qtwayland5`, `qt6-wayland`, `qt5-qtwayland`, `qt6-qtwayland`) whenever Qt GUI libraries are present.
-- **Persistent or ephemeral state:** Defaults to `--persist` (isolated per-app `$HOME` and XDG dirs under `~/.cowsh/apps/<slug>/home` while the Linux rootfs stays Copy-on-Write). Pass `--ephemeral` for a clean sandbox on every launch, or wipe state anytime with `cowsh app reset <slug>`.
-- **Zero overhead on CLI runs:** The Wayland compositor, macOS AppKit event loop, and `cowsh-audio` thread only activate with `--gui`. Standard shells and pooled commands add `0 ms` overhead.
-- **Safe `/Applications` management:** Every generated bundle embeds `# cowsh-app v1`; uninstalling never touches non-`cowsh` apps.
+What `cowsh` handles automatically behind the scenes:
+- **Zero-config GUI snapshot:** Auto-creates a `4096 MiB` RAM / `4 vCPU` snapshot on first install, adds multilingual Noto and emoji fonts, installs Alpine `bash` for `.desktop` wrappers, and conditionally installs matching Qt5/Qt6 Wayland plugins (`qtwayland5`, `qt6-wayland`, `qt5-qtwayland`, `qt6-qtwayland`) whenever Qt GUI libraries are installed.
+- **Native macOS experience:** Extracts each app's PNG icon into `Contents/Resources/AppIcon.icns`, renders in a native Cocoa `NSWindow` with **Retina 2x HiDPI** and **native macOS fullscreen**, and streams audio directly to your Mac speakers via `virtio-snd`.
+- **Persistent or ephemeral state:** Defaults to `--persist` (per-app `$HOME` and XDG directories stored under `~/.cowsh/apps/<slug>/home` while the Linux rootfs stays Copy-on-Write). Pass `--ephemeral` for a clean sandbox on every launch, or run `cowsh app reset <slug>` anytime.
+- **Zero overhead on CLI runs:** The Wayland compositor, AppKit event loop, and `cowsh-audio` thread only activate with `--gui`. Standard CLI runs and warm pool workers add `0 ms` overhead.
+- **Safe `/Applications` cleanup:** Every `cowsh`-created bundle embeds `# cowsh-app v1`; uninstalling never touches non-`cowsh` apps.
 
 ## Quick Start
 

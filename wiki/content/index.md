@@ -1,16 +1,26 @@
 ---
 title: cowsh
-subtitle: Millisecond Copy-on-Write ARM64 Linux microVMs and one-command native macOS Linux GUI apps on Apple Silicon.
-keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Copy-on-Write, Linux apps, Wayland, Cowfile, matrix, MCP, cowsh-sdk, Rust]
+subtitle: Install real Linux apps straight into macOS /Applications and boot hardware-isolated ARM64 Linux microVMs in milliseconds on Apple Silicon.
+keywords: [cowsh, install Linux apps on Mac, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Copy-on-Write, Linux apps, Wayland, Cowfile, matrix, MCP, cowsh-sdk, Rust]
 ---
 
 {{stats-hero}}
 
-## What cowsh Does
+## Run Real Linux on Your Mac Like It's Native
 
-`cowsh` brings real, hardware-isolated ARM64 Linux (`6.12.11`) straight to Apple Silicon Macs via `Hypervisor.framework` with zero Docker daemon, zero root privileges, and zero XQuartz. Freeze a live Linux VM once and restore clean copies in milliseconds, or install Linux desktop apps straight into macOS `/Applications` with a single command.
+`cowsh` lets you **install real Linux GUI apps straight into macOS `/Applications` in one command** and **boot hardware-isolated ARM64 Linux (`6.12.11`) microVMs in 2.3 ms to 12.8 ms** on Apple Silicon. No Docker Desktop, no QEMU, no XQuartz, no PulseAudio, and no root privileges.
 
-- **One-command Linux apps in macOS `/Applications`:** Run `cowsh apt install`, `cowsh apk install`, `cowsh dnf install`, or `cowsh flatpak install` to install Linux GUI apps with real `.icns` icons, Retina 2x HiDPI native macOS windows (`NSWindow`), fullscreen, and zero-setup `virtio-snd` audio. Choose persistent per-app state (`--persist`, default) or clean disposable sessions (`--ephemeral`). See [Linux Apps & Native GUI](./linux-apps.md).
+```bash
+# Install Linux desktop apps straight into macOS /Applications (real icon, Retina 2x, audio)
+cowsh apt install kolourpaint
+cowsh apk install firefox --ephemeral
+cowsh flatpak install org.gimp.GIMP
+
+# Or launch an ephemeral hardware-isolated ARM64 Linux shell in milliseconds
+cowsh
+```
+
+- **Install Linux apps on macOS (`apt`, `apk`, `dnf`, `flatpak`):** Run `cowsh apt install`, `cowsh apk install`, `cowsh dnf install`, or `cowsh flatpak install`. `cowsh` auto-provisions a GUI-ready Linux snapshot, installs Noto/emoji fonts and Qt5/Qt6 Wayland plugins automatically, extracts the app's `.icns` icon into `/Applications`, and runs it in a native macOS `NSWindow` with Retina 2x HiDPI, fullscreen, and zero-setup `virtio-snd` audio. Choose persistent per-app state (`--persist`, default) or clean disposable sessions (`--ephemeral`). See [Linux Apps & Native GUI](./linux-apps.md).
 - **Hardware isolation in milliseconds:** Every shell runs inside its own ARM64 Linux microVM with `MAP_PRIVATE` Copy-on-Write memory and an instant APFS-cloned `ext4` disk (`12.8 ms` daemonless thaw, `6.7 ms` pooled CLI, `2.3 ms` via `cowsh-sdk`).
 - **Seamless macOS developer workflow:** Live-mount project folders zero-copy over `virtio-fs` (`--mount`), expose Linux binaries directly on your macOS `PATH` (`cowsh shim`), and attach VS Code, Cursor, or Zed over Remote-SSH (`cowsh ide`). See [Mounts, Shims & IDE](./macos-integration.md).
 - **Real Linux distros & `Cowfile` builds:** Pull Alpine, Ubuntu, Debian, Fedora, Rocky, openSUSE, or any ARM64 OCI image with verified layer caching. Compile `Cowfile` or `Dockerfile` projects into SHA-256 cached snapshots with `cowsh build`. See [Distros & Cowfile](./distros-and-cowfile.md).
@@ -26,13 +36,13 @@ keywords: [cowsh, Apple Silicon, Hypervisor.framework, ARM64, Linux, microVM, Co
 # 1. Install
 cargo install cowsh
 
-# 2. Launch an interactive ARM64 Linux shell (downloads signed base kernel on first run)
-cowsh
-
-# 3. Install any Linux GUI app into macOS /Applications in one command
+# 2. Install any Linux GUI app into macOS /Applications in one command
 cowsh apt install kolourpaint
 cowsh apk install firefox --ephemeral
 cowsh flatpak install org.gimp.GIMP
+
+# 3. Launch an interactive ARM64 Linux shell (downloads signed base kernel on first run)
+cowsh
 
 # 4. Live-mount your project folder, shim Linux tools onto PATH, or attach your IDE
 cowsh --mount .:/work -c "ls -la /work"
@@ -53,13 +63,17 @@ cowsh matrix -d alpine,debian,ubuntu --copy .:/work -w /work -- "pytest -q"
 
 ## Frequently Asked Questions
 
-### How is cowsh different from Docker Desktop on macOS?
+### Can I really install Linux-only GUI apps on my Mac with one command?
 
-Docker Desktop runs a single long-lived Linux VM and shares its kernel across containers using namespaces. `cowsh` runs a dedicated, hardware-isolated ARM64 Linux microVM per invocation directly on Apple's `Hypervisor.framework` with zero background daemon required, restoring from sparse Copy-on-Write memory snapshots in `12.8 ms` (`6.7 ms` pooled, `2.3 ms` via `cowsh-sdk`).
+Yes. Run `cowsh apt install <pkg>` (Debian), `cowsh apk install <pkg>` (Alpine), `cowsh dnf install <pkg>` (Fedora), or `cowsh flatpak install <app-id>` (Flathub). `cowsh` provisions a GUI-ready snapshot, installs fonts and toolkit plugins, extracts the app's `.icns` icon, and places a native `.app` launcher in `/Applications` so you can open it from Spotlight or Finder. See [Linux Apps & Native GUI](./linux-apps.md).
 
 ### How do Linux GUI apps work without XQuartz or VNC?
 
-`cowsh` includes a pure-Rust Wayland compositor inside its guest `cowsh-init` (with automatic `Xwayland` fallback) that streams dirty-strip 60 Hz Retina 2x frames over `virtio-vsock` to a native macOS AppKit/CoreGraphics `NSWindow`, paired with a `virtio-snd` device bridged to macOS `AudioToolbox` for zero-setup audio. See [Linux Apps & Native GUI](./linux-apps.md) and [Architecture & Stack](./architecture.md).
+`cowsh` includes a pure-Rust Wayland compositor inside its guest `cowsh-init` (with automatic `Xwayland` fallback) that streams dirty-strip 60 Hz Retina 2x frames over `virtio-vsock` to a native macOS AppKit/CoreGraphics `NSWindow`, paired with a `virtio-snd` device bridged to macOS `AudioToolbox` for zero-setup audio. See [Architecture & Stack](./architecture.md).
+
+### How is cowsh different from Docker Desktop on macOS?
+
+Docker Desktop runs a single long-lived Linux VM and shares its kernel across containers using namespaces. `cowsh` runs a dedicated, hardware-isolated ARM64 Linux microVM per invocation directly on Apple's `Hypervisor.framework` with zero background daemon required, restoring from sparse Copy-on-Write memory snapshots in `12.8 ms` (`6.7 ms` pooled, `2.3 ms` via `cowsh-sdk`).
 
 ### Does cowsh require root privileges or a background daemon?
 

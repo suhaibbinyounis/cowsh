@@ -17,7 +17,7 @@ function readWorkspaceVersion() {
 export const SITE = {
   name: "cowsh Docs",
   shortName: "cowsh",
-  tagline: "Millisecond Copy-on-Write Linux microVMs & Native Linux GUI Apps for Apple Silicon",
+  tagline: "Install real Linux apps straight into macOS /Applications & boot millisecond Linux microVMs on Apple Silicon",
   version: readWorkspaceVersion(),
   kernelVersion: "6.12.11",
   snapshotFormat: "COWSHST7",
@@ -44,7 +44,7 @@ export const CATEGORIES = [
         title: "cowsh",
         navLabel: "Overview",
         summary:
-          "Millisecond Copy-on-Write ARM64 Linux microVMs and one-command native macOS Linux GUI apps on Apple Silicon, with live virtio-fs mounts, shims, IDE bridges, Cowfile builds, parallel matrix testing, Rust SDK, and MCP.",
+          "Install real Linux apps straight into macOS /Applications in one command and boot hardware-isolated ARM64 Linux microVMs in milliseconds on Apple Silicon.",
       },
       {
         slug: "install",
