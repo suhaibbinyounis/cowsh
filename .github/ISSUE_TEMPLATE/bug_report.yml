@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a bug in cowsh, a Linux GUI app launch, or a snapshot/SDK workflow
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting a bug! Please include `cowsh doctor` output (and `~/.cowsh/apps/<slug>/launch.log` for GUI app issues) so we can reproduce it quickly.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Linux GUI Apps (--gui / apt / apk / dnf / flatpak)
+        - Core VMM / Snapshots / Freeze & Thaw
+        - Mounts (--mount / virtio-fs), Shims, or IDE
+        - Distros / OCI / Cowfile Build
+        - Networking (--net / --net-allow / -p)
+        - Worker Pool / Matrix / MCP / SDK
+        - Install / Update / Uninstall
+        - Documentation / Wiki
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run `cowsh ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment & `cowsh doctor` output
+      description: macOS version, Apple Silicon chip (e.g. M1/M2/M3/M4), `cowsh --version`, and `cowsh doctor` output.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (optional)
+      description: Paste `~/.cowsh/apps/<slug>/launch.log` or terminal stderr if applicable.
+      render: shell
