@@ -18,7 +18,12 @@ cowsh apt install kolourpaint
 cowsh apk install firefox --ephemeral
 cowsh flatpak install org.gimp.GIMP
 
-# Or open a real, clean ARM64 Linux terminal in milliseconds
+# Run Linux commands directly from your Mac terminal (instant, feels completely natural)
+cowsh -c "uname -a"
+cowsh -s ubuntu -c "apt --version"
+cowsh --mount .:/work -c "ls /work"
+
+# Or drop into a real, clean ARM64 Linux shell in milliseconds
 cowsh
 ```
 
