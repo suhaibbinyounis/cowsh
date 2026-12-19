@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <code>v0.10.0</code> · Apple Silicon (macOS 15+) · Apache-2.0 · Zero Docker · Zero XQuartz · Zero Root
+  <code>v0.10.1</code> · Apple Silicon (macOS 15+) · Apache-2.0 · Zero Docker · Zero XQuartz · Zero Root
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
   <a href="#find-what-you-need">All Features</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#under-the-hood-our-stack--how-gui-apps-work">Stack &amp; How It Works</a> ·
-  <a href="docs/release-0.10.0.md">Release v0.10.0</a>
+  <a href="docs/release-0.10.1.md">Release v0.10.1</a>
 </p>
 
 ```bash
@@ -70,7 +70,7 @@ cargo install cowsh
 # Homebrew
 brew install suhaibbinyounis/tap/cowsh
 
-# Shell script (pin with COWSH_VERSION=v0.10.0)
+# Shell script (pin with COWSH_VERSION=v0.10.1)
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
 ```
 
@@ -233,7 +233,7 @@ Zero-dependency **Python** and **TypeScript** SDKs are included in [`sdks/python
 
 ## Workspace & Crates
 
-All five crates are published on crates.io (`0.10.0`):
+All five crates are published on crates.io (`0.10.1`):
 
 - `cowsh`: CLI binary, `apt/apk/dnf/flatpak` app installer, `app`, `shim`, `ide`, `Cowfile` builder, `matrix` runner, and `mcp` server
 - `cowsh-sdk`: Embeddable Rust SDK (`Cowsh`, `PoolClient`, `GuiHost`, `app`, `shim`, `ide`, `Cowfile`, `MatrixConfig`, `oci`, `ext4` helpers)
