@@ -749,7 +749,7 @@ unsafe fn prepare_child_session(interactive: bool, chroot_rootfs: bool) -> io::R
 fn apply_command_env(command: &mut Command, wake: &WakePacket, disk_mode: DiskMode, shell: &str) {
     command.env_clear();
     let default_path = if disk_mode == DiskMode::ChrootRootfs {
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games"
     } else {
         "/bin:/sbin:/usr/bin:/usr/sbin"
     };

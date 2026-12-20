@@ -1047,10 +1047,10 @@ pub fn build_app_launch_plan(
         mount = Some(HostMount::new(hh.to_path_buf(), spec.guest_home.clone()));
     }
 
-    let mut setup_parts = Vec::new();
+    let mut setup_parts = vec!["export PATH=\"$PATH:/usr/local/games:/usr/games\"".to_owned()];
     if spec.gui {
         setup_parts.push(
-            "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland SDL_VIDEODRIVER=wayland XDG_SESSION_TYPE=wayland".to_owned(),
+            "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland SDL_VIDEODRIVER=wayland XDG_SESSION_TYPE=wayland LIBGL_ALWAYS_SOFTWARE=1".to_owned(),
         );
     }
     if let Some(tz) = host_iana_timezone() {
@@ -1265,8 +1265,13 @@ mod tests {
         };
 
         let plan = build_app_launch_plan(&store, &persist_spec, Some(&fake_home), &[]).unwrap();
+        assert!(
+            plan.command
+                .contains("PATH=\"$PATH:/usr/local/games:/usr/games\"")
+        );
         assert!(plan.command.contains("MOZ_ENABLE_WAYLAND=1"));
         assert!(plan.command.contains("GDK_BACKEND=wayland"));
+        assert!(plan.command.contains("LIBGL_ALWAYS_SOFTWARE=1"));
         assert!(
             plan.command
                 .contains("HOME='/host-home/.cowsh/apps/firefox/home'")

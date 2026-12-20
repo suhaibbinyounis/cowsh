@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -450,6 +450,7 @@ struct WaylandClient {
     data_devices: Vec<u32>,
     data_sources: HashMap<u32, Vec<String>>,
     viewports: HashMap<u32, u32>,
+    non_window_surfaces: HashSet<u32>,
     next_server_id: u32,
 }
 
@@ -478,6 +479,7 @@ impl WaylandClient {
             data_devices: Vec::new(),
             data_sources: HashMap::new(),
             viewports: HashMap::new(),
+            non_window_surfaces: HashSet::new(),
             next_server_id: SERVER_ID_START,
         }
     }
@@ -1398,6 +1400,7 @@ impl WaylandServer {
                     // destroy
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
                         c.delete_client_object(obj_id);
+                        c.non_window_surfaces.remove(&obj_id);
                         let removed = c.surfaces.remove(&obj_id)?;
                         if let Some(sub_id) = removed.subsurface_id
                             && let Some(sub) = c.subsurfaces.remove(&sub_id)
@@ -1794,14 +1797,37 @@ impl WaylandServer {
                 }
                 _ => {}
             },
-            ObjectKind::Pointer => {
-                if opcode == 1
-                    && let Some(c) = self.clients.get_mut(&cid)
-                {
-                    c.pointers.retain(|&id| id != obj_id);
-                    c.delete_client_object(obj_id);
+            ObjectKind::Pointer => match opcode {
+                0 => {
+                    // wl_pointer.set_cursor(serial, surface, hotspot_x, hotspot_y)
+                    let _serial = r.u32();
+                    if let Some(surf_id) = r.u32()
+                        && surf_id != 0
+                    {
+                        let bare_wid = self.clients.get_mut(&cid).and_then(|c| {
+                            c.non_window_surfaces.insert(surf_id);
+                            let surf = c.surfaces.get_mut(&surf_id)?;
+                            if surf.xdg_surface_id.is_none() {
+                                surf.host_window_id.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(wid) = bare_wid {
+                            self.windows.remove(&wid);
+                            let payload = encode_c2h_destroy_window(wid);
+                            let _ = write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &payload);
+                        }
+                    }
                 }
-            }
+                1 => {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.pointers.retain(|&id| id != obj_id);
+                        c.delete_client_object(obj_id);
+                    }
+                }
+                _ => {}
+            },
             ObjectKind::Keyboard => {
                 if opcode == 0
                     && let Some(c) = self.clients.get_mut(&cid)
@@ -1861,7 +1887,28 @@ impl WaylandServer {
                 _ => {}
             },
             ObjectKind::DataDevice => {
-                if opcode == 1 {
+                if opcode == 0 {
+                    // start_drag(source: object, origin: object, icon: object, serial: u32)
+                    let (_src, _origin) = (r.u32(), r.u32());
+                    if let Some(icon_surf_id) = r.u32()
+                        && icon_surf_id != 0
+                    {
+                        let bare_wid = self.clients.get_mut(&cid).and_then(|c| {
+                            c.non_window_surfaces.insert(icon_surf_id);
+                            let surf = c.surfaces.get_mut(&icon_surf_id)?;
+                            if surf.xdg_surface_id.is_none() {
+                                surf.host_window_id.take()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(wid) = bare_wid {
+                            self.windows.remove(&wid);
+                            let payload = encode_c2h_destroy_window(wid);
+                            let _ = write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &payload);
+                        }
+                    }
+                } else if opcode == 1 {
                     // set_selection(source: object, serial: u32)
                     let Some(source_id) = r.u32() else {
                         return Ok(());
@@ -2177,42 +2224,62 @@ impl WaylandServer {
             return Ok(Some(wid));
         }
 
-        // Only create a host window for surfaces with an xdg_toplevel or xdg_popup role.
+        // Create a host window for xdg_toplevel / xdg_popup surfaces, and also allow bare
+        // root-level wl_surfaces (such as Xwayland -rootless windows) when Xwayland is active.
+        let xwayland_active = self.xwayland.is_some();
         let meta = self.clients.get(&cid).and_then(|c| {
             let surf = c.surfaces.get(&surface_id)?;
-            let xdg_id = surf.xdg_surface_id?;
-            let xs = c.xdg_surfaces.get(&xdg_id)?;
-            if let Some(tl_id) = xs.toplevel_id {
-                let tl = c.toplevels.get(&tl_id)?;
+            if let Some(xdg_id) = surf.xdg_surface_id {
+                let xs = c.xdg_surfaces.get(&xdg_id)?;
+                if let Some(tl_id) = xs.toplevel_id {
+                    let tl = c.toplevels.get(&tl_id)?;
+                    Some((
+                        xdg_id,
+                        Some(tl_id),
+                        None,
+                        false,
+                        0u32,
+                        0i32,
+                        0i32,
+                        tl.title.clone(),
+                        tl.app_id.clone(),
+                    ))
+                } else if let Some(pop_id) = xs.popup_id {
+                    let pop = c.popups.get(&pop_id)?;
+                    let parent_wid = c
+                        .xdg_surfaces
+                        .get(&pop.parent_xdg_surface_id)
+                        .and_then(|pxs| c.surfaces.get(&pxs.surface_id))
+                        .and_then(|ps| ps.host_window_id)
+                        .unwrap_or(0);
+                    Some((
+                        xdg_id,
+                        None,
+                        Some(pop_id),
+                        true,
+                        parent_wid,
+                        pop.x,
+                        pop.y,
+                        String::new(),
+                        String::new(),
+                    ))
+                } else {
+                    None
+                }
+            } else if xwayland_active
+                && surf.subsurface_id.is_none()
+                && !c.non_window_surfaces.contains(&surface_id)
+            {
                 Some((
-                    xdg_id,
-                    Some(tl_id),
+                    0u32,
+                    None,
                     None,
                     false,
                     0u32,
                     0i32,
                     0i32,
-                    tl.title.clone(),
-                    tl.app_id.clone(),
-                ))
-            } else if let Some(pop_id) = xs.popup_id {
-                let pop = c.popups.get(&pop_id)?;
-                let parent_wid = c
-                    .xdg_surfaces
-                    .get(&pop.parent_xdg_surface_id)
-                    .and_then(|pxs| c.surfaces.get(&pxs.surface_id))
-                    .and_then(|ps| ps.host_window_id)
-                    .unwrap_or(0);
-                Some((
-                    xdg_id,
-                    None,
-                    Some(pop_id),
-                    true,
-                    parent_wid,
-                    pop.x,
-                    pop.y,
-                    String::new(),
-                    String::new(),
+                    "X11".to_owned(),
+                    "xwayland".to_owned(),
                 ))
             } else {
                 None
@@ -2285,7 +2352,9 @@ impl WaylandServer {
                 ev.array(&states);
                 c.push_event(tl, 0, &ev.buf);
             }
-            c.push_event(xdg_id, 0, &serial.to_ne_bytes());
+            if xdg_id != 0 {
+                c.push_event(xdg_id, 0, &serial.to_ne_bytes());
+            }
         }
     }
 

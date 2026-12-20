@@ -3992,21 +3992,24 @@ fn build_pkg_install_command(manager: PkgManager, packages: &[String]) -> String
     match manager {
         PkgManager::Apt => format!(
             "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y {pkg_list} \
-            && (apt-get install -y --no-install-recommends fonts-noto-core fonts-noto-color-emoji >/dev/null 2>&1 || true) \
+            && (apt-get install -y --no-install-recommends ca-certificates fonts-noto-core fonts-noto-color-emoji >/dev/null 2>&1 || true) \
             && (if dpkg-query -W -f='${{Status}}\\n' 'libqt5gui5*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qtwayland5 >/dev/null 2>&1 || true; fi) \
-            && (if dpkg-query -W -f='${{Status}}\\n' 'libqt6gui6*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qt6-wayland >/dev/null 2>&1 || true; fi)"
+            && (if dpkg-query -W -f='${{Status}}\\n' 'libqt6gui6*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qt6-wayland >/dev/null 2>&1 || true; fi) \
+            && (if dpkg-query -W -f='${{Status}}\\n' 'libsdl2-*' 'libgl1*' 'libglx*' 'libopengl0*' 'libegl*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Apk => format!(
             "apk update && apk add --no-cache {pkg_list} \
-            && (apk add --no-cache bash font-noto font-noto-indic font-noto-arabic font-noto-emoji >/dev/null 2>&1 || true) \
+            && (apk add --no-cache ca-certificates bash font-noto font-noto-indic font-noto-arabic font-noto-emoji >/dev/null 2>&1 || true) \
             && (if apk info -e qt5-qtbase-x11 >/dev/null 2>&1 || apk info -e qt5-qtbase >/dev/null 2>&1; then apk add --no-cache qt5-qtwayland >/dev/null 2>&1 || true; fi) \
-            && (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland >/dev/null 2>&1 || true; fi)"
+            && (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland >/dev/null 2>&1 || true; fi) \
+            && (if apk info -e sdl2 >/dev/null 2>&1 || apk info -e mesa-gl >/dev/null 2>&1; then apk add --no-cache mesa-egl mesa-gles mesa-dri-gallium >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Dnf => format!(
             "dnf install -y {pkg_list} \
             && (dnf install -y google-noto-sans-fonts google-noto-emoji-color-fonts >/dev/null 2>&1 || true) \
             && (if rpm -q qt5-qtbase-gui >/dev/null 2>&1; then dnf install -y qt5-qtwayland >/dev/null 2>&1 || true; fi) \
-            && (if rpm -q qt6-qtbase-gui >/dev/null 2>&1; then dnf install -y qt6-qtwayland >/dev/null 2>&1 || true; fi)"
+            && (if rpm -q qt6-qtbase-gui >/dev/null 2>&1; then dnf install -y qt6-qtwayland >/dev/null 2>&1 || true; fi) \
+            && (if rpm -q SDL2 >/dev/null 2>&1 || rpm -q mesa-libGL >/dev/null 2>&1; then dnf install -y mesa-libEGL mesa-libGLES mesa-dri-drivers >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Flatpak => format!(
             "if ! command -v flatpak >/dev/null 2>&1; then \
