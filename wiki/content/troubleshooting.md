@@ -103,6 +103,19 @@ Audio requires a snapshot created with `cowsh v0.10.0+` (which exposes `virtio-s
 
 GUI snapshots created by `cowsh apt|apk|dnf|flatpak install` include Noto and emoji fonts automatically. On a manually created snapshot, install `fonts-noto` and `fonts-noto-color-emoji` (Debian/Ubuntu) or `font-noto` and `font-noto-emoji` (Alpine).
 
+### Missing app icon in `/Applications`
+
+`cowsh` extracts PNG (`512x512` down to `32x32`), SVG (`scalable/apps/*.svg`), XPM, and symlinked Flatpak/theme icons automatically. If an older snapshot was created before `librsvg2-bin` (`rsvg-convert`) was installed, install it once and re-sync the snapshot's app bundles:
+
+```bash
+cowsh apt install librsvg2-bin --no-bundle
+cowsh app sync ubuntu
+```
+
+### Slow 3D or OpenGL apps
+
+`cowsh` uses a pure-Rust Wayland pipeline with Mesa software OpenGL/GLES (`llvmpipe` via `LIBGL_ALWAYS_SOFTWARE=1`) rather than hardware 3D GPU passthrough. Native 2D Linux apps (browsers, editors, IDEs, office suites, and 2D games) run smoothly at 2x Retina, while heavy 3D games will be CPU-bound.
+
 ## Command Syntax & Shell Quoting
 
 ### `cowsh: use -c to pass a command string`
