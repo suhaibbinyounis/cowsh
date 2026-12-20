@@ -370,43 +370,110 @@ pub fn parse_desktop_scan_output(stdout: &str) -> Vec<DesktopEntry> {
     by_slug.into_values().collect()
 }
 
-/// Builds a guest shell command that locates the highest-resolution PNG icon for
-/// `icon` (either an absolute path or a FreeDesktop icon theme name) and prints it
-/// as base64 between `ICON_B64_BEGIN` and `ICON_B64_END` (capped at 512 KiB).
+/// Builds a guest shell command that locates the highest-resolution PNG or SVG icon
+/// for `icon` (either an absolute path or a FreeDesktop icon theme name), rasterizes
+/// SVG/XPM icons to 512x512 PNG when a guest converter is available, and prints the
+/// PNG payload as base64 between `ICON_B64_BEGIN` and `ICON_B64_END` (capped at 2 MiB).
 pub fn build_icon_extract_command(icon: &str) -> String {
     let icon_q = shell_single_quote(icon.trim());
     format!(
-        "ICON={icon_q}; FOUND=''; \
+        "ICON={icon_q}; STEM=\"${{ICON%.*}}\"; FOUND=''; KIND=''; \
          if [ -f \"$ICON\" ]; then \
-           case \"$ICON\" in *.png|*.PNG) FOUND=\"$ICON\" ;; esac; \
+           case \"$ICON\" in \
+             *.png|*.PNG) FOUND=\"$ICON\"; KIND=png ;; \
+             *.svg|*.SVG) FOUND=\"$ICON\"; KIND=svg ;; \
+             *.xpm|*.XPM) FOUND=\"$ICON\"; KIND=xpm ;; \
+           esac; \
          fi; \
          if [ -z \"$FOUND\" ]; then \
-           for dir in \
-             /usr/share/icons/hicolor/512x512/apps \
-             /usr/share/icons/hicolor/256x256/apps \
-             /usr/share/icons/hicolor/128x128/apps \
-             /usr/share/icons/hicolor/96x96/apps \
-             /usr/share/icons/hicolor/64x64/apps \
-             /usr/share/icons/hicolor/48x48/apps \
-             /var/lib/flatpak/exports/share/icons/hicolor/512x512/apps \
-             /var/lib/flatpak/exports/share/icons/hicolor/256x256/apps \
-             /var/lib/flatpak/exports/share/icons/hicolor/128x128/apps \
-             /usr/share/pixmaps \
-             /usr/share/icons; do \
-             if [ -f \"$dir/$ICON.png\" ]; then FOUND=\"$dir/$ICON.png\"; break; fi; \
-             if [ -f \"$dir/$ICON\" ]; then \
-               case \"$dir/$ICON\" in *.png|*.PNG) FOUND=\"$dir/$ICON\"; break ;; esac; \
-             fi; \
+           for root in \
+             /usr/share/icons/hicolor \
+             /usr/local/share/icons/hicolor \
+             /root/.local/share/icons/hicolor \
+             /var/lib/flatpak/exports/share/icons/hicolor \
+             /root/.local/share/flatpak/exports/share/icons/hicolor; do \
+             for sz in 512x512 256x256 192x192 128x128 96x96 64x64 48x48 32x32; do \
+               for cand in \"$root/$sz/apps/$ICON.png\" \"$root/$sz/apps/$STEM.png\" \"$root/$sz/apps/$ICON\"; do \
+                 if [ -f \"$cand\" ]; then \
+                   case \"$cand\" in *.png|*.PNG) FOUND=\"$cand\"; KIND=png; break 3 ;; esac; \
+                 fi; \
+               done; \
+             done; \
            done; \
          fi; \
-         if [ -n \"$FOUND\" ] && [ -f \"$FOUND\" ]; then \
-           SZ=$(wc -c < \"$FOUND\" 2>/dev/null || echo 9999999); \
-           if [ \"$SZ\" -le 524288 ] && command -v base64 >/dev/null 2>&1; then \
+         if [ -z \"$FOUND\" ]; then \
+           for dir in /usr/share/pixmaps /usr/local/share/pixmaps /usr/share/icons; do \
+             for cand in \"$dir/$ICON.png\" \"$dir/$STEM.png\" \"$dir/$ICON\"; do \
+               if [ -f \"$cand\" ]; then \
+                 case \"$cand\" in *.png|*.PNG) FOUND=\"$cand\"; KIND=png; break 2 ;; esac; \
+               fi; \
+             done; \
+           done; \
+         fi; \
+         if [ -z \"$FOUND\" ]; then \
+           for root in \
+             /usr/share/icons/hicolor \
+             /usr/local/share/icons/hicolor \
+             /root/.local/share/icons/hicolor \
+             /var/lib/flatpak/exports/share/icons/hicolor \
+             /root/.local/share/flatpak/exports/share/icons/hicolor; do \
+             for cand in \"$root/scalable/apps/$ICON.svg\" \"$root/scalable/apps/$STEM.svg\" \"$root/scalable/apps/$ICON\"; do \
+               if [ -f \"$cand\" ]; then \
+                 case \"$cand\" in *.svg|*.SVG) FOUND=\"$cand\"; KIND=svg; break 2 ;; esac; \
+               fi; \
+             done; \
+           done; \
+         fi; \
+         if [ -z \"$FOUND\" ]; then \
+           for dir in /usr/share/pixmaps /usr/local/share/pixmaps; do \
+             for cand in \"$dir/$ICON.svg\" \"$dir/$STEM.svg\" \"$dir/$ICON.xpm\" \"$dir/$STEM.xpm\"; do \
+               if [ -f \"$cand\" ]; then \
+                 case \"$cand\" in \
+                   *.svg|*.SVG) FOUND=\"$cand\"; KIND=svg; break 2 ;; \
+                   *.xpm|*.XPM) FOUND=\"$cand\"; KIND=xpm; break 2 ;; \
+                 esac; \
+               fi; \
+             done; \
+           done; \
+         fi; \
+         if [ -z \"$FOUND\" ] && command -v find >/dev/null 2>&1; then \
+           FOUND=$(find /usr/share/icons /usr/local/share/icons /usr/share/pixmaps /var/lib/flatpak/exports/share/icons /root/.local/share/icons \\( -type f -o -type l \\) \\( -iname \"$STEM.png\" -o -iname \"$ICON.png\" \\) 2>/dev/null | head -n 1); \
+           if [ -n \"$FOUND\" ]; then KIND=png; else \
+             FOUND=$(find /usr/share/icons /usr/local/share/icons /usr/share/pixmaps /var/lib/flatpak/exports/share/icons /root/.local/share/icons \\( -type f -o -type l \\) \\( -iname \"$STEM.svg\" -o -iname \"$ICON.svg\" \\) 2>/dev/null | head -n 1); \
+             if [ -n \"$FOUND\" ]; then KIND=svg; fi; \
+           fi; \
+         fi; \
+         OUT_PNG=''; TMP_PNG=''; \
+         if [ \"$KIND\" = png ] && [ -f \"$FOUND\" ]; then \
+           OUT_PNG=\"$FOUND\"; \
+         elif [ \"$KIND\" = svg ] && [ -f \"$FOUND\" ]; then \
+           TMP_PNG=\"/tmp/.cowsh-icon-$$.png\"; \
+           if command -v rsvg-convert >/dev/null 2>&1; then \
+             rsvg-convert -w 512 -h 512 \"$FOUND\" -o \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           elif command -v magick >/dev/null 2>&1; then \
+             magick -background none \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           elif command -v convert >/dev/null 2>&1; then \
+             convert -background none \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           elif command -v python3 >/dev/null 2>&1; then \
+             python3 -c 'import sys; import gi; gi.require_version(\"GdkPixbuf\",\"2.0\"); from gi.repository import GdkPixbuf; pb=GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1],512,512,True); pb.savev(sys.argv[2],\"png\",[],[])' \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           fi; \
+         elif [ \"$KIND\" = xpm ] && [ -f \"$FOUND\" ]; then \
+           TMP_PNG=\"/tmp/.cowsh-icon-$$.png\"; \
+           if command -v magick >/dev/null 2>&1; then \
+             magick \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           elif command -v convert >/dev/null 2>&1; then \
+             convert \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           fi; \
+         fi; \
+         if [ -n \"$OUT_PNG\" ] && [ -f \"$OUT_PNG\" ]; then \
+           SZ=$(wc -c < \"$OUT_PNG\" 2>/dev/null || echo 9999999); \
+           if [ \"$SZ\" -le 2097152 ] && command -v base64 >/dev/null 2>&1; then \
              printf '{ICON_B64_BEGIN}\\n'; \
-             base64 \"$FOUND\"; \
+             base64 \"$OUT_PNG\"; \
              printf '\\n{ICON_B64_END}\\n'; \
            fi; \
-         fi"
+         fi; \
+         if [ -n \"$TMP_PNG\" ]; then rm -f \"$TMP_PNG\"; fi"
     )
 }
 
@@ -730,6 +797,14 @@ pub fn install_app_with_icon(
     fs::write(&tmp, render_launcher_script(&spec, cowsh_bin))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     fs::rename(&tmp, &launcher_path)?;
+
+    if has_icon {
+        let _ = Command::new("/usr/bin/touch")
+            .arg(&spec.bundle_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 
     let mut reg = load_registry(store)?;
     reg.insert(spec.slug.clone(), spec.clone());
@@ -1313,6 +1388,12 @@ mod tests {
         let bytes = parse_icon_extract_output(&out).expect("decoded png");
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert!(parse_icon_extract_output("no icon here").is_none());
+
+        let cmd = build_icon_extract_command("org.gnome.Calculator");
+        assert!(cmd.contains("scalable/apps"));
+        assert!(cmd.contains("rsvg-convert"));
+        assert!(cmd.contains("32x32"));
+        assert!(cmd.contains("find /usr/share/icons"));
     }
 
     #[test]
