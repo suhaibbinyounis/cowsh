@@ -116,31 +116,84 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             mcp::run_stdio()?;
             Ok(0)
         }
+        Action::SkillHelp => {
+            println!("{}", skill::skill_help());
+            Ok(0)
+        }
         Action::SkillInstall {
             agents,
             global,
             project_dir,
+            dry_run,
+            force,
+            json,
         } => {
-            skill::install(&agents, global, project_dir.as_deref())?;
-            Ok(0)
+            let code = skill::install(
+                &agents,
+                global,
+                project_dir.as_deref(),
+                dry_run,
+                force,
+                json,
+            )?;
+            Ok(code)
+        }
+        Action::SkillUpdate {
+            agents,
+            global,
+            all_scopes,
+            project_dir,
+            dry_run,
+            force,
+            json,
+        } => {
+            let code = skill::update(
+                &agents,
+                global,
+                all_scopes,
+                project_dir.as_deref(),
+                dry_run,
+                force,
+                json,
+            )?;
+            Ok(code)
         }
         Action::SkillList {
             global,
+            all_scopes,
             project_dir,
+            json,
         } => {
-            skill::list(global, project_dir.as_deref())?;
+            skill::list(global, all_scopes, project_dir.as_deref(), json)?;
             Ok(0)
         }
         Action::SkillRemove {
             agents,
             global,
             project_dir,
+            dry_run,
+            force,
+            json,
         } => {
-            skill::remove(&agents, global, project_dir.as_deref())?;
-            Ok(0)
+            let code = skill::remove(
+                &agents,
+                global,
+                project_dir.as_deref(),
+                dry_run,
+                force,
+                json,
+            )?;
+            Ok(code)
         }
-        Action::SkillPrint => {
-            skill::print();
+        Action::SkillPrint { reference, all } => {
+            let target = if all {
+                skill::SkillPrintTarget::All
+            } else if reference {
+                skill::SkillPrintTarget::Reference
+            } else {
+                skill::SkillPrintTarget::Skill
+            };
+            skill::print(target);
             Ok(0)
         }
         Action::CacheInfo => {

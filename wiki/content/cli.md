@@ -28,7 +28,7 @@ related:
 | `cowsh diff <base> <clone>` | Diff a session's CoW disk against its parent snapshot |
 | `cowsh pool <subcmd>` | Manage the pre-warmed worker pool (`start`, `stop`, `status`, `exec`) |
 | `cowsh mcp` | Start the stdio MCP server for AI coding agents (stateless + stateful sessions) |
-| `cowsh skill <subcmd>` | Install, list, remove, or print the open Agent Skill (`SKILL.md`) for Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode, Copilot & OpenClaw (`install`, `list`, `remove`, `print`) |
+| `cowsh skill <subcmd>` | Install, update, list, remove, or print the open Agent Skill (`SKILL.md` + `references/cli-and-mcp.md`) for Claude Code, Codex, Cursor, Gemini CLI, Antigravity, Windsurf, OpenCode, Copilot & OpenClaw (`install`, `update`, `list`, `remove`, `print`, `--dry-run`, `--json`, `--force`, `--all`, `--ref`) |
 | `cowsh doctor` | Verify Apple Silicon hypervisor, entitlements, kernel bundle, and pool |
 | `cowsh update` | Update `cowsh` to the latest release |
 | `cowsh uninstall` | Stop pools/IDE sessions and remove `cowsh` binaries, `~/.cowsh`, `.app` launchers, `~/.ssh/config` hooks, and temp files (`--keep-data` / `--data-only`) |

@@ -214,21 +214,42 @@ pub enum Action {
         path: PathBuf,
     },
     Mcp,
+    SkillHelp,
     SkillInstall {
         agents: Vec<String>,
         global: bool,
         project_dir: Option<PathBuf>,
+        dry_run: bool,
+        force: bool,
+        json: bool,
+    },
+    SkillUpdate {
+        agents: Vec<String>,
+        global: bool,
+        all_scopes: bool,
+        project_dir: Option<PathBuf>,
+        dry_run: bool,
+        force: bool,
+        json: bool,
     },
     SkillList {
         global: bool,
+        all_scopes: bool,
         project_dir: Option<PathBuf>,
+        json: bool,
     },
     SkillRemove {
         agents: Vec<String>,
         global: bool,
         project_dir: Option<PathBuf>,
+        dry_run: bool,
+        force: bool,
+        json: bool,
     },
-    SkillPrint,
+    SkillPrint {
+        reference: bool,
+        all: bool,
+    },
     Diff {
         base: String,
         clone: PathBuf,
@@ -1222,24 +1243,62 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     }
 }
 
+fn push_agent_list(raw: &str, out: &mut Vec<String>) {
+    for part in raw.split(',') {
+        let t = part.trim();
+        if !t.is_empty() {
+            out.push(t.to_owned());
+        }
+    }
+}
+
+fn validate_skill_scope(
+    global: bool,
+    all_scopes: bool,
+    project_dir: Option<&PathBuf>,
+) -> Result<(), String> {
+    if global && all_scopes {
+        return Err("cannot combine `--global` with `--all`".into());
+    }
+    if global && project_dir.is_some() {
+        return Err("cannot combine `--global` with `--dir`/`--project`".into());
+    }
+    Ok(())
+}
+
 fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     match args.next().as_deref() {
         Some("install" | "add") => {
             let mut agents: Vec<String> = Vec::new();
             let mut global = false;
             let mut project_dir: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut force = false;
+            let mut json = false;
             while let Some(arg) = args.next() {
+                if let Some(raw) = arg.strip_prefix("--agent=") {
+                    push_agent_list(raw, &mut agents);
+                    continue;
+                }
+                if let Some(raw) = arg
+                    .strip_prefix("--dir=")
+                    .or_else(|| arg.strip_prefix("--project="))
+                {
+                    if raw.is_empty() {
+                        return Err("missing path for `--dir`/`--project`".into());
+                    }
+                    project_dir = Some(PathBuf::from(raw));
+                    continue;
+                }
                 match arg.as_str() {
-                    "-h" | "--help" => return Ok(Action::Help),
+                    "-h" | "--help" => return Ok(Action::SkillHelp),
                     "-g" | "--global" => global = true,
+                    "--dry-run" => dry_run = true,
+                    "-f" | "--force" => force = true,
+                    "--json" => json = true,
                     "-a" | "--agent" => {
                         let raw = args.next().ok_or("missing value for `--agent`")?;
-                        for part in raw.split(',') {
-                            let t = part.trim();
-                            if !t.is_empty() {
-                                agents.push(t.to_owned());
-                            }
-                        }
+                        push_agent_list(&raw, &mut agents);
                     }
                     "--dir" | "--project" => {
                         project_dir = Some(PathBuf::from(
@@ -1249,29 +1308,96 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                     _ if arg.starts_with('-') => {
                         return Err(format!("unknown option `{arg}` for `skill install`"));
                     }
-                    _ => {
-                        for part in arg.split(',') {
-                            let t = part.trim();
-                            if !t.is_empty() {
-                                agents.push(t.to_owned());
-                            }
-                        }
-                    }
+                    _ => push_agent_list(&arg, &mut agents),
                 }
             }
+            validate_skill_scope(global, false, project_dir.as_ref())?;
             Ok(Action::SkillInstall {
                 agents,
                 global,
                 project_dir,
+                dry_run,
+                force,
+                json,
+            })
+        }
+        Some("update" | "upgrade") => {
+            let mut agents: Vec<String> = Vec::new();
+            let mut global = false;
+            let mut all_scopes = false;
+            let mut project_dir: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut force = false;
+            let mut json = false;
+            while let Some(arg) = args.next() {
+                if let Some(raw) = arg.strip_prefix("--agent=") {
+                    push_agent_list(raw, &mut agents);
+                    continue;
+                }
+                if let Some(raw) = arg
+                    .strip_prefix("--dir=")
+                    .or_else(|| arg.strip_prefix("--project="))
+                {
+                    if raw.is_empty() {
+                        return Err("missing path for `--dir`/`--project`".into());
+                    }
+                    project_dir = Some(PathBuf::from(raw));
+                    continue;
+                }
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::SkillHelp),
+                    "-g" | "--global" => global = true,
+                    "--all" => all_scopes = true,
+                    "--dry-run" => dry_run = true,
+                    "-f" | "--force" => force = true,
+                    "--json" => json = true,
+                    "-a" | "--agent" => {
+                        let raw = args.next().ok_or("missing value for `--agent`")?;
+                        push_agent_list(&raw, &mut agents);
+                    }
+                    "--dir" | "--project" => {
+                        project_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing path for `--dir`/`--project`")?,
+                        ));
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `skill update`"));
+                    }
+                    _ => push_agent_list(&arg, &mut agents),
+                }
+            }
+            validate_skill_scope(global, all_scopes, project_dir.as_ref())?;
+            Ok(Action::SkillUpdate {
+                agents,
+                global,
+                all_scopes,
+                project_dir,
+                dry_run,
+                force,
+                json,
             })
         }
         Some("list" | "ls") => {
             let mut global = false;
+            let mut all_scopes = false;
             let mut project_dir: Option<PathBuf> = None;
+            let mut json = false;
             while let Some(arg) = args.next() {
+                if let Some(raw) = arg
+                    .strip_prefix("--dir=")
+                    .or_else(|| arg.strip_prefix("--project="))
+                {
+                    if raw.is_empty() {
+                        return Err("missing path for `--dir`/`--project`".into());
+                    }
+                    project_dir = Some(PathBuf::from(raw));
+                    continue;
+                }
                 match arg.as_str() {
-                    "-h" | "--help" => return Ok(Action::Help),
+                    "-h" | "--help" => return Ok(Action::SkillHelp),
                     "-g" | "--global" => global = true,
+                    "--all" => all_scopes = true,
+                    "--json" => json = true,
                     "--dir" | "--project" => {
                         project_dir = Some(PathBuf::from(
                             args.next().ok_or("missing path for `--dir`/`--project`")?,
@@ -1280,27 +1406,45 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                     _ => return Err(format!("unknown option `{arg}` for `skill list`")),
                 }
             }
+            validate_skill_scope(global, all_scopes, project_dir.as_ref())?;
             Ok(Action::SkillList {
                 global,
+                all_scopes,
                 project_dir,
+                json,
             })
         }
         Some("remove" | "rm") => {
             let mut agents: Vec<String> = Vec::new();
             let mut global = false;
             let mut project_dir: Option<PathBuf> = None;
+            let mut dry_run = false;
+            let mut force = false;
+            let mut json = false;
             while let Some(arg) = args.next() {
+                if let Some(raw) = arg.strip_prefix("--agent=") {
+                    push_agent_list(raw, &mut agents);
+                    continue;
+                }
+                if let Some(raw) = arg
+                    .strip_prefix("--dir=")
+                    .or_else(|| arg.strip_prefix("--project="))
+                {
+                    if raw.is_empty() {
+                        return Err("missing path for `--dir`/`--project`".into());
+                    }
+                    project_dir = Some(PathBuf::from(raw));
+                    continue;
+                }
                 match arg.as_str() {
-                    "-h" | "--help" => return Ok(Action::Help),
+                    "-h" | "--help" => return Ok(Action::SkillHelp),
                     "-g" | "--global" => global = true,
+                    "--dry-run" => dry_run = true,
+                    "-f" | "--force" => force = true,
+                    "--json" => json = true,
                     "-a" | "--agent" => {
                         let raw = args.next().ok_or("missing value for `--agent`")?;
-                        for part in raw.split(',') {
-                            let t = part.trim();
-                            if !t.is_empty() {
-                                agents.push(t.to_owned());
-                            }
-                        }
+                        push_agent_list(&raw, &mut agents);
                     }
                     "--dir" | "--project" => {
                         project_dir = Some(PathBuf::from(
@@ -1310,26 +1454,40 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                     _ if arg.starts_with('-') => {
                         return Err(format!("unknown option `{arg}` for `skill remove`"));
                     }
-                    _ => {
-                        for part in arg.split(',') {
-                            let t = part.trim();
-                            if !t.is_empty() {
-                                agents.push(t.to_owned());
-                            }
-                        }
-                    }
+                    _ => push_agent_list(&arg, &mut agents),
                 }
             }
+            validate_skill_scope(global, false, project_dir.as_ref())?;
             Ok(Action::SkillRemove {
                 agents,
                 global,
                 project_dir,
+                dry_run,
+                force,
+                json,
             })
         }
-        Some("print" | "show") => no_extra(args, Action::SkillPrint),
-        Some("-h" | "--help") => Ok(Action::Help),
+        Some("print" | "show") => {
+            let mut reference = false;
+            let mut all = false;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::SkillHelp),
+                    "--ref" | "--reference" => reference = true,
+                    "--all" => all = true,
+                    other => return Err(format!("unknown option `{other}` for `skill print`")),
+                }
+            }
+            if reference && all {
+                return Err("cannot combine `--ref` with `--all`".into());
+            }
+            Ok(Action::SkillPrint { reference, all })
+        }
+        Some("-h" | "--help" | "help") => Ok(Action::SkillHelp),
         Some(cmd) => Err(format!("unknown skill command `{cmd}`")),
-        None => Err("expected `install`, `list`, `remove`, or `print` after `skill`".into()),
+        None => {
+            Err("expected `install`, `update`, `list`, `remove`, or `print` after `skill`".into())
+        }
     }
 }
 
@@ -2339,7 +2497,7 @@ USAGE:
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
-    cowsh skill install|list|remove|print [-a|--agent AGENT|all] [-g|--global] [--dir PATH]
+    cowsh skill install|update|list|remove|print [-a|--agent AGENT|all] [-g|--global | --all] [--dir PATH] [--dry-run] [--force] [--json] [--ref]
     cowsh doctor
     cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]   (or `cowsh --update`)
     cowsh uninstall [-y|--yes] [--keep-data | --data-only]            (or `cowsh --uninstall`)
@@ -2785,26 +2943,71 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(matches!(parse_vec(&["mcp"]).unwrap(), Action::Mcp));
-        match parse_vec(&["skill", "install", "-g", "-a", "claude-code,cursor"]).unwrap() {
+        match parse_vec(&[
+            "skill",
+            "install",
+            "-g",
+            "-a",
+            "claude-code,cursor",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap()
+        {
             Action::SkillInstall {
                 agents,
                 global,
                 project_dir,
+                dry_run,
+                force,
+                json,
             } => {
                 assert_eq!(agents, vec!["claude-code", "cursor"]);
                 assert!(global);
                 assert!(project_dir.is_none());
+                assert!(dry_run);
+                assert!(!force);
+                assert!(json);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+        assert!(parse_vec(&["skill", "install", "--global", "--dir", "/tmp"]).is_err());
+        assert!(parse_vec(&["skill", "list", "--global", "--all"]).is_err());
         assert!(matches!(
-            parse_vec(&["skills", "list", "--global"]).unwrap(),
-            Action::SkillList { global: true, .. }
+            parse_vec(&["skill", "--help"]).unwrap(),
+            Action::SkillHelp
+        ));
+        assert!(matches!(
+            parse_vec(&["skill", "update", "--all", "--dry-run"]).unwrap(),
+            Action::SkillUpdate {
+                all_scopes: true,
+                dry_run: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_vec(&["skills", "list", "--global", "--json"]).unwrap(),
+            Action::SkillList {
+                global: true,
+                json: true,
+                ..
+            }
         ));
         assert!(matches!(
             parse_vec(&["skill", "print"]).unwrap(),
-            Action::SkillPrint
+            Action::SkillPrint {
+                reference: false,
+                all: false
+            }
         ));
+        assert!(matches!(
+            parse_vec(&["skill", "print", "--ref"]).unwrap(),
+            Action::SkillPrint {
+                reference: true,
+                all: false
+            }
+        ));
+        assert!(parse_vec(&["skill", "print", "--ref", "--all"]).is_err());
 
         assert!(matches!(
             parse_vec(&["distro", "list"]).unwrap(),

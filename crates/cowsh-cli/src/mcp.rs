@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cowsh_sdk::{ColdOptions, Cowsh, ExecOptions, MatrixConfig};
+use cowsh_sdk::{
+    ColdOptions, Cowsh, ExecOptions, HostMount, MatrixConfig, MatrixCopySpec, NetPolicy,
+    validate_host_mount,
+};
 use serde_json::{Value, json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -21,6 +24,9 @@ struct McpSession {
     disk_path: PathBuf,
     ram_size: usize,
     vcpu_count: u32,
+    default_mount: Option<HostMount>,
+    default_net: bool,
+    default_net_allow: Vec<String>,
 }
 
 #[derive(Default)]
@@ -124,7 +130,7 @@ fn handle_line(sdk: &Cowsh, sessions: &mut SessionManager, line: &str) -> Option
                     "name": "cowsh",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "cowsh runs isolated ARM64 Linux microVMs on macOS with Copy-on-Write snapshots. Use cowsh_exec for one-shot ephemeral commands (network is off by default; pass net or net_allow only when needed, and mount host directories with :ro when read-only). Use cowsh_session_start/exec/diff/close for multi-step stateful work on disk-backed snapshots. Use cowsh_matrix to test one command concurrently across multiple Linux distros."
+                "instructions": "cowsh runs isolated ARM64 Linux microVMs on macOS with Copy-on-Write snapshots. Use cowsh_exec for one-shot ephemeral commands (network is off by default; pass net or net_allow only when needed, and mount host directories via HOST:GUEST:ro when read-only). Use cowsh_session_start/exec/diff/close for multi-step stateful work on disk-backed snapshots (session mount/net/net_allow defaults are inherited by cowsh_session_exec). Use cowsh_matrix to test one command concurrently across multiple Linux distros (supports copy HOST:GUEST and excludes, plus net)."
             }
         }),
         "ping" => json!({
@@ -200,6 +206,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional UTF-8 stdin payload passed to the command."
                     },
+                    "mount": {
+                        "type": "string",
+                        "description": "Optional live VirtIO-fs host directory mount in HOST_DIR:GUEST_PATH[:ro|rw] format (bypasses the warm worker pool)."
+                    },
                     "workdir": {
                         "type": "string",
                         "description": "Absolute guest working directory to cd into before running the command."
@@ -207,7 +217,7 @@ fn tool_definitions() -> Value {
                     "env": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional KEY=VALUE environment variables exported in the guest."
+                        "description": "Optional KEY=VALUE environment variables exported in the guest (also accepts a JSON object mapping keys to string values)."
                     }
                 },
                 "required": ["command"]
@@ -261,6 +271,15 @@ fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "Enable user-space NAT networking (default: false)."
                     },
+                    "copy": {
+                        "type": "string",
+                        "description": "Optional host file or directory copied into each guest in HOST_PATH:GUEST_PATH format."
+                    },
+                    "excludes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional glob patterns excluded when packing `copy`."
+                    },
                     "timeout_secs": {
                         "type": "number",
                         "description": "Per-target timeout in seconds (default: 30, max: 300)."
@@ -272,7 +291,7 @@ fn tool_definitions() -> Value {
                     "env": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional KEY=VALUE environment variables exported in each guest."
+                        "description": "Optional KEY=VALUE environment variables exported in each guest (also accepts a JSON object)."
                     }
                 },
                 "required": ["targets", "command"]
@@ -287,6 +306,19 @@ fn tool_definitions() -> Value {
                     "snapshot": {
                         "type": "string",
                         "description": "Disk-backed snapshot name to clone (defaults to the active default snapshot)."
+                    },
+                    "mount": {
+                        "type": "string",
+                        "description": "Optional default VirtIO-fs host directory mount (HOST_DIR:GUEST_PATH[:ro|rw]) inherited by cowsh_session_exec calls."
+                    },
+                    "net": {
+                        "type": "boolean",
+                        "description": "Optional default NAT networking setting inherited by cowsh_session_exec calls (default: false)."
+                    },
+                    "net_allow": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional default egress allowlist rules inherited by cowsh_session_exec calls (implies net=true)."
                     }
                 }
             }
@@ -322,6 +354,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional UTF-8 stdin payload passed to the command."
                     },
+                    "mount": {
+                        "type": "string",
+                        "description": "Optional VirtIO-fs mount override (HOST_DIR:GUEST_PATH[:ro|rw]). Defaults to the session's mount; pass null to disable for this call."
+                    },
                     "workdir": {
                         "type": "string",
                         "description": "Absolute guest working directory to cd into before running the command."
@@ -329,7 +365,7 @@ fn tool_definitions() -> Value {
                     "env": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional KEY=VALUE environment variables exported in the guest."
+                        "description": "Optional KEY=VALUE environment variables exported in the guest (also accepts a JSON object)."
                     }
                 },
                 "required": ["session_id", "command"]
@@ -399,13 +435,10 @@ fn handle_tool_call(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| sdk.store().active_default_snapshot());
-            let timeout_secs = args
-                .get("timeout_secs")
-                .and_then(Value::as_f64)
-                .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
-                .clamp(0.1, 300.0);
+            let timeout_secs = parse_timeout_arg(args.get("timeout_secs"))?;
             let net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
             let net_allow = parse_string_array_arg(args.get("net_allow"), "net_allow")?;
+            let mount = parse_mount_arg(args.get("mount"))?;
             let stdin = args
                 .get("stdin")
                 .and_then(Value::as_str)
@@ -421,7 +454,7 @@ fn handle_tool_call(
                 net: net || !net_allow.is_empty(),
                 net_allow,
                 publish: Vec::new(),
-                mount: None,
+                mount,
                 timeout: Some(Duration::from_secs_f64(timeout_secs)),
                 env,
                 rows: 24,
@@ -538,11 +571,11 @@ fn handle_tool_call(
                 .get("command")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing required string `command`".to_owned()))?;
-            let timeout_secs = args
-                .get("timeout_secs")
-                .and_then(Value::as_f64)
-                .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
-                .clamp(0.1, 300.0);
+            let timeout_secs = parse_timeout_arg(args.get("timeout_secs"))?;
+            let copy = parse_copy_arg(args.get("copy"))?;
+            let excludes = parse_string_array_arg(args.get("excludes"), "excludes")?;
+            let workdir = parse_workdir_arg(args.get("workdir"))?;
+            let env = parse_env_arg(args.get("env"))?;
             let mut cfg = MatrixConfig::new(targets, command);
             cfg.jobs = args
                 .get("jobs")
@@ -555,19 +588,11 @@ fn handle_tool_call(
                 .unwrap_or(false);
             cfg.net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
             cfg.timeout = Some(Duration::from_secs_f64(timeout_secs));
-            cfg.workdir = args
-                .get("workdir")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if let Some(env_arr) = args.get("env").and_then(Value::as_array) {
-                cfg.env = env_arr
-                    .iter()
-                    .map(|v| {
-                        v.as_str().map(str::to_owned).ok_or_else(|| {
-                            (-32602, "each entry in `env` must be a string".to_owned())
-                        })
-                    })
-                    .collect::<Result<Vec<String>, _>>()?;
+            cfg.copy = copy;
+            cfg.excludes = excludes;
+            cfg.workdir = workdir.map(str::to_owned);
+            if let Some(entries) = env {
+                cfg.env = entries;
             }
 
             let exe = match std::env::current_exe() {
@@ -614,6 +639,24 @@ fn handle_tool_call(
             }
         }
         "cowsh_session_start" => {
+            let default_mount = parse_mount_arg(args.get("mount"))?;
+            if let Some(ref mount) = default_mount
+                && let Err(err) = validate_host_mount(mount)
+            {
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": format!("invalid session mount: {err}") }],
+                    "isError": true
+                }));
+            }
+            let default_net_allow = parse_string_array_arg(args.get("net_allow"), "net_allow")?;
+            if let Err(err) = NetPolicy::from_allowlist(&default_net_allow) {
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": format!("invalid session net_allow: {err}") }],
+                    "isError": true
+                }));
+            }
+            let default_net = args.get("net").and_then(Value::as_bool).unwrap_or(false)
+                || !default_net_allow.is_empty();
             let snapshot = args
                 .get("snapshot")
                 .and_then(Value::as_str)
@@ -676,6 +719,14 @@ fn handle_tool_call(
                 "ram_mib": manifest.ram_size / (1024 * 1024),
                 "vcpu_count": manifest.vcpu_count,
                 "disk_path": disk_path.display().to_string(),
+                "net": default_net,
+                "net_allow": default_net_allow,
+                "mount": default_mount.as_ref().map(|m| format!(
+                    "{}:{}:{}",
+                    m.host_path.display(),
+                    m.guest_path,
+                    if m.read_only { "ro" } else { "rw" }
+                )),
             });
             sessions.sessions.insert(
                 session_id,
@@ -684,6 +735,9 @@ fn handle_tool_call(
                     disk_path,
                     ram_size: manifest.ram_size as usize,
                     vcpu_count: manifest.vcpu_count,
+                    default_mount,
+                    default_net,
+                    default_net_allow,
                 },
             );
             Ok(json!({
@@ -709,13 +763,27 @@ fn handle_tool_call(
                     "isError": true
                 }));
             };
-            let timeout_secs = args
-                .get("timeout_secs")
-                .and_then(Value::as_f64)
-                .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS)
-                .clamp(0.1, 300.0);
-            let net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
-            let net_allow = parse_string_array_arg(args.get("net_allow"), "net_allow")?;
+            let timeout_secs = parse_timeout_arg(args.get("timeout_secs"))?;
+            let net_allow = match args.get("net_allow") {
+                None => session.default_net_allow.clone(),
+                Some(Value::Null) => Vec::new(),
+                Some(v) => parse_string_array_arg(Some(v), "net_allow")?,
+            };
+            let net = match args.get("net") {
+                None => session.default_net || !net_allow.is_empty(),
+                Some(Value::Null) => !net_allow.is_empty(),
+                Some(v) => {
+                    let enabled = v
+                        .as_bool()
+                        .ok_or_else(|| (-32602, "`net` must be a boolean".to_owned()))?;
+                    enabled || !net_allow.is_empty()
+                }
+            };
+            let mount = match args.get("mount") {
+                None => session.default_mount.clone(),
+                Some(Value::Null) => None,
+                Some(v) => parse_mount_arg(Some(v))?,
+            };
             let stdin = args
                 .get("stdin")
                 .and_then(Value::as_str)
@@ -726,9 +794,10 @@ fn handle_tool_call(
 
             let opts = ColdOptions {
                 disk: Some(session.disk_path.clone()),
+                mount,
                 ram_size: session.ram_size,
                 vcpu_count: session.vcpu_count,
-                net: net || !net_allow.is_empty(),
+                net,
                 net_allow,
                 stdin,
                 timeout: Some(Duration::from_secs_f64(timeout_secs)),
@@ -849,6 +918,109 @@ fn handle_tool_call(
             }
         }
         other => Err((-32602, format!("unknown tool: {other}"))),
+    }
+}
+
+fn parse_timeout_arg(value: Option<&Value>) -> Result<f64, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(DEFAULT_MCP_TIMEOUT_SECS),
+        Some(v) => {
+            let secs = v.as_f64().ok_or_else(|| {
+                (
+                    -32602,
+                    "`timeout_secs` must be a positive number".to_owned(),
+                )
+            })?;
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err((
+                    -32602,
+                    "`timeout_secs` must be a finite positive number".to_owned(),
+                ));
+            }
+            Ok(secs.clamp(0.1, 300.0))
+        }
+    }
+}
+
+fn parse_mount_arg(value: Option<&Value>) -> Result<Option<HostMount>, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                (
+                    -32602,
+                    "`mount` must be a string in HOST_DIR:GUEST_PATH[:ro|rw] format".to_owned(),
+                )
+            })?;
+            let parts: Vec<&str> = raw.split(':').collect();
+            if !(2..=3).contains(&parts.len()) {
+                return Err((
+                    -32602,
+                    format!("invalid `mount` spec `{raw}`; expected HOST_DIR:GUEST_PATH[:ro|rw]"),
+                ));
+            }
+            let host = parts[0].trim();
+            let guest = parts[1].trim();
+            if host.is_empty() {
+                return Err((-32602, format!("empty host path in `mount`: `{raw}`")));
+            }
+            if !guest.starts_with('/') || guest.contains('\0') {
+                return Err((
+                    -32602,
+                    format!("guest mount path `{guest}` must be an absolute Linux path"),
+                ));
+            }
+            let read_only = match parts.get(2).copied() {
+                None | Some("rw") => false,
+                Some("ro") => true,
+                Some(mode) => {
+                    return Err((
+                        -32602,
+                        format!("invalid mount mode `{mode}`; expected `ro` or `rw`"),
+                    ));
+                }
+            };
+            Ok(Some(HostMount {
+                host_path: PathBuf::from(host),
+                guest_path: guest.to_owned(),
+                read_only,
+            }))
+        }
+    }
+}
+
+fn parse_copy_arg(value: Option<&Value>) -> Result<Option<MatrixCopySpec>, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                (
+                    -32602,
+                    "`copy` must be a string in HOST_PATH:GUEST_PATH format".to_owned(),
+                )
+            })?;
+            let Some((host, guest)) = raw.split_once(':') else {
+                return Err((
+                    -32602,
+                    format!("invalid `copy` spec `{raw}`; expected HOST_PATH:GUEST_PATH"),
+                ));
+            };
+            let host = host.trim();
+            let guest = guest.trim();
+            if host.is_empty() {
+                return Err((-32602, format!("empty host path in `copy`: `{raw}`")));
+            }
+            if !guest.starts_with('/') || guest.contains('\0') {
+                return Err((
+                    -32602,
+                    format!("guest copy path `{guest}` must be an absolute Linux path"),
+                ));
+            }
+            Ok(Some(MatrixCopySpec {
+                host_path: PathBuf::from(host),
+                guest_path: guest.to_owned(),
+            }))
+        }
     }
 }
 
@@ -1056,9 +1228,43 @@ mod tests {
     fn mcp_exec_schema_and_arg_helpers_support_workdir_env_and_net_allow() {
         let defs = tool_definitions();
         let exec_props = &defs[0]["inputSchema"]["properties"];
+        assert_eq!(exec_props["mount"]["type"], "string");
         assert_eq!(exec_props["workdir"]["type"], "string");
         assert_eq!(exec_props["env"]["type"], "array");
         assert_eq!(exec_props["net_allow"]["type"], "array");
+
+        let matrix_props = &defs[3]["inputSchema"]["properties"];
+        assert_eq!(matrix_props["copy"]["type"], "string");
+        assert_eq!(matrix_props["excludes"]["type"], "array");
+
+        let session_start_props = &defs[4]["inputSchema"]["properties"];
+        assert_eq!(session_start_props["mount"]["type"], "string");
+        assert_eq!(session_start_props["net"]["type"], "boolean");
+        assert_eq!(session_start_props["net_allow"]["type"], "array");
+
+        let session_exec_props = &defs[5]["inputSchema"]["properties"];
+        assert_eq!(session_exec_props["mount"]["type"], "string");
+
+        assert_eq!(parse_timeout_arg(None).unwrap(), DEFAULT_MCP_TIMEOUT_SECS);
+        assert_eq!(parse_timeout_arg(Some(&json!(0.01))).unwrap(), 0.1);
+        assert_eq!(parse_timeout_arg(Some(&json!(999.0))).unwrap(), 300.0);
+        assert!(parse_timeout_arg(Some(&json!(0.0))).is_err());
+        assert!(parse_timeout_arg(Some(&json!(-5.0))).is_err());
+        assert!(parse_timeout_arg(Some(&json!("30"))).is_err());
+
+        let m = parse_mount_arg(Some(&json!("/tmp/src:/work:ro")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.host_path, PathBuf::from("/tmp/src"));
+        assert_eq!(m.guest_path, "/work");
+        assert!(m.read_only);
+        assert!(parse_mount_arg(Some(&json!("/tmp/src:relative"))).is_err());
+        assert!(parse_mount_arg(Some(&json!("/tmp/src:/work:bogus"))).is_err());
+
+        let c = parse_copy_arg(Some(&json!(".:/work"))).unwrap().unwrap();
+        assert_eq!(c.host_path, PathBuf::from("."));
+        assert_eq!(c.guest_path, "/work");
+        assert!(parse_copy_arg(Some(&json!("."))).is_err());
 
         assert_eq!(
             apply_workdir("pwd", Some("/app/it's here")),
