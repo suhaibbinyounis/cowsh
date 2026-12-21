@@ -1,7 +1,7 @@
 ---
 title: Troubleshooting & Common Issues
 subtitle: How to fix outdated snapshots after upgrades, debug Linux GUI app launches, resolve hypervisor entitlements, reclaim APFS disk space, and reset the worker pool.
-applies_to: cowsh v0.10.2+
+applies_to: cowsh v0.10.3+
 platform: Apple Silicon macOS 15+
 keywords: [troubleshooting, outdated snapshot, incompatible snapshot, cowsh freeze --force, cowsh doctor, launch.log, Qt wayland, HV_DENIED, entitlements, disk full, fstrim, worker pool]
 related:

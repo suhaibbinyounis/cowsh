@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/
 To pin a specific release version:
 
 ```bash
-COWSH_VERSION=v0.10.2 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
+COWSH_VERSION=v0.10.3 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
 ```
 
 ## Build & Install `Cowsh.app` (Native macOS App)

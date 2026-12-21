@@ -1,6 +1,6 @@
 {
   "name": "cowsh",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "Zero-dependency TypeScript/Node SDK for cowsh Copy-on-Write ARM64 Linux microVMs on Apple Silicon",
   "type": "module",
   "main": "./dist/index.js",
