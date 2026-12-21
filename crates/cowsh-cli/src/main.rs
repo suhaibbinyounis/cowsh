@@ -1404,9 +1404,16 @@ fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::
         if dir.join("manifest.json").is_file() {
             return Ok(());
         }
+        let hint = if oci::lookup_distro_preset(name).is_some() {
+            format!("run `cowsh distro create {name}` (or `cowsh freeze {name}`) first")
+        } else {
+            format!(
+                "run `cowsh freeze {name}` first (or `cowsh distro create <distro>` for a built-in Linux distro)"
+            )
+        };
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("snapshot `{name}` does not exist; run `cowsh freeze {name}` first"),
+            format!("snapshot `{name}` does not exist; {hint}"),
         )
         .into());
     }

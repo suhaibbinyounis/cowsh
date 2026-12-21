@@ -173,7 +173,7 @@ fn handle_line(sdk: &Cowsh, sessions: &mut SessionManager, line: &str) -> Option
     Some(response.to_string())
 }
 
-fn tool_definitions() -> Value {
+pub(crate) fn tool_definitions() -> Value {
     json!([
         {
             "name": "cowsh_exec",
@@ -191,7 +191,7 @@ fn tool_definitions() -> Value {
                     },
                     "timeout_secs": {
                         "type": "number",
-                        "description": "Execution timeout in seconds (default: 30, max: 300)."
+                        "description": "Finite positive execution timeout in seconds (default: 30, clamped to 0.1..=300)."
                     },
                     "net": {
                         "type": "boolean",
@@ -215,9 +215,11 @@ fn tool_definitions() -> Value {
                         "description": "Absolute guest working directory to cd into before running the command."
                     },
                     "env": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional KEY=VALUE environment variables exported in the guest (also accepts a JSON object mapping keys to string values)."
+                        "oneOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "object", "additionalProperties": { "type": "string" } }
+                        ],
+                        "description": "Optional KEY=VALUE environment variables exported in the guest (array of KEY=VALUE strings or JSON object mapping keys to string values)."
                     }
                 },
                 "required": ["command"]
@@ -282,16 +284,18 @@ fn tool_definitions() -> Value {
                     },
                     "timeout_secs": {
                         "type": "number",
-                        "description": "Per-target timeout in seconds (default: 30, max: 300)."
+                        "description": "Per-target finite positive timeout in seconds (default: 30, clamped to 0.1..=300)."
                     },
                     "workdir": {
                         "type": "string",
                         "description": "Absolute guest working directory to cd into before running the command."
                     },
                     "env": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional KEY=VALUE environment variables exported in each guest (also accepts a JSON object)."
+                        "oneOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "object", "additionalProperties": { "type": "string" } }
+                        ],
+                        "description": "Optional KEY=VALUE environment variables exported in each guest (array of KEY=VALUE strings or JSON object)."
                     }
                 },
                 "required": ["targets", "command"]
@@ -339,23 +343,23 @@ fn tool_definitions() -> Value {
                     },
                     "timeout_secs": {
                         "type": "number",
-                        "description": "Execution timeout in seconds (default: 30, max: 300)."
+                        "description": "Finite positive execution timeout in seconds (default: 30, clamped to 0.1..=300)."
                     },
                     "net": {
                         "type": "boolean",
-                        "description": "Enable user-space NAT networking (default: false)."
+                        "description": "Optional NAT networking override. Defaults to the session's net setting (false if unset); pass false with net_allow: [] to disable."
                     },
                     "net_allow": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional egress allowlist rules (domains, IPs, or CIDRs; blocks private LAN/metadata and implies net=true)."
+                        "description": "Optional egress allowlist override (domains, IPs, or CIDRs; blocks private LAN/metadata and implies net=true). Defaults to the session's net_allow; pass [] or null to clear."
                     },
                     "stdin": {
                         "type": "string",
                         "description": "Optional UTF-8 stdin payload passed to the command."
                     },
                     "mount": {
-                        "type": "string",
+                        "type": ["string", "null"],
                         "description": "Optional VirtIO-fs mount override (HOST_DIR:GUEST_PATH[:ro|rw]). Defaults to the session's mount; pass null to disable for this call."
                     },
                     "workdir": {
@@ -363,9 +367,11 @@ fn tool_definitions() -> Value {
                         "description": "Absolute guest working directory to cd into before running the command."
                     },
                     "env": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional KEY=VALUE environment variables exported in the guest (also accepts a JSON object)."
+                        "oneOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "object", "additionalProperties": { "type": "string" } }
+                        ],
+                        "description": "Optional KEY=VALUE environment variables exported in the guest (array of KEY=VALUE strings or JSON object)."
                     }
                 },
                 "required": ["session_id", "command"]
@@ -685,7 +691,7 @@ fn handle_tool_call(
                 return Ok(json!({
                     "content": [{
                         "type": "text",
-                        "text": format!("snapshot `{snapshot}` does not have a base.ext4 disk; use a distro or disk-backed snapshot for stateful sessions")
+                        "text": format!("snapshot `{snapshot}` does not have a base.ext4 disk; check `disk_mib != null` in `cowsh_list_snapshots` or create a distro snapshot first with `cowsh distro create <preset>` (e.g. `alpine`, `ubuntu`, `debian`)")
                     }],
                     "isError": true
                 }));
@@ -1230,12 +1236,14 @@ mod tests {
         let exec_props = &defs[0]["inputSchema"]["properties"];
         assert_eq!(exec_props["mount"]["type"], "string");
         assert_eq!(exec_props["workdir"]["type"], "string");
-        assert_eq!(exec_props["env"]["type"], "array");
+        assert_eq!(exec_props["env"]["oneOf"][0]["type"], "array");
+        assert_eq!(exec_props["env"]["oneOf"][1]["type"], "object");
         assert_eq!(exec_props["net_allow"]["type"], "array");
 
         let matrix_props = &defs[3]["inputSchema"]["properties"];
         assert_eq!(matrix_props["copy"]["type"], "string");
         assert_eq!(matrix_props["excludes"]["type"], "array");
+        assert_eq!(matrix_props["env"]["oneOf"][1]["type"], "object");
 
         let session_start_props = &defs[4]["inputSchema"]["properties"];
         assert_eq!(session_start_props["mount"]["type"], "string");
@@ -1243,7 +1251,11 @@ mod tests {
         assert_eq!(session_start_props["net_allow"]["type"], "array");
 
         let session_exec_props = &defs[5]["inputSchema"]["properties"];
-        assert_eq!(session_exec_props["mount"]["type"], "string");
+        assert_eq!(
+            session_exec_props["mount"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(session_exec_props["env"]["oneOf"][0]["type"], "array");
 
         assert_eq!(parse_timeout_arg(None).unwrap(), DEFAULT_MCP_TIMEOUT_SECS);
         assert_eq!(parse_timeout_arg(Some(&json!(0.01))).unwrap(), 0.1);

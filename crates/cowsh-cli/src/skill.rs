@@ -1018,6 +1018,11 @@ pub fn discover_installed(
                 )
             };
 
+            let agents = if repo_source {
+                vec!["repository source"]
+            } else {
+                agents
+            };
             InstalledSkillEntry {
                 path,
                 agents,
@@ -1499,6 +1504,7 @@ mod tests {
         assert_eq!(found_repo.len(), 1);
         assert_eq!(found_repo[0].status, SkillStatus::Source);
         assert!(found_repo[0].is_repo_source);
+        assert_eq!(found_repo[0].agents, vec!["repository source"]);
 
         let rm_repo = remove_from_detailed(&[], false, &home, &repo, false, false).unwrap();
         assert_eq!(rm_repo.len(), 1);
@@ -1584,5 +1590,41 @@ mod tests {
             repo_ref_md, CLI_AND_MCP_REF_MD,
             "skills/cowsh/references/cli-and-mcp.md and crates/cowsh-cli/assets/skill/references/cli-and-mcp.md are out of sync"
         );
+    }
+
+    #[test]
+    fn skill_docs_stay_in_sync_with_mcp_schema_and_distro_presets() {
+        let defs = crate::mcp::tool_definitions();
+        let tools = defs.as_array().expect("tool_definitions must be an array");
+        assert!(!tools.is_empty());
+
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name must be string");
+            assert!(
+                SKILL_MD.contains(name),
+                "MCP tool `{name}` missing from SKILL.md"
+            );
+            assert!(
+                CLI_AND_MCP_REF_MD.contains(name),
+                "MCP tool `{name}` missing from references/cli-and-mcp.md"
+            );
+            if let Some(props) = tool["inputSchema"]["properties"].as_object() {
+                for prop in props.keys() {
+                    let needle = format!("`{prop}`");
+                    assert!(
+                        CLI_AND_MCP_REF_MD.contains(&needle),
+                        "MCP tool `{name}` property {needle} missing from references/cli-and-mcp.md"
+                    );
+                }
+            }
+        }
+
+        for preset in cowsh_sdk::oci::DISTRO_PRESETS {
+            let needle = format!("`{}`", preset.name);
+            assert!(
+                CLI_AND_MCP_REF_MD.contains(&needle),
+                "distro preset {needle} missing from references/cli-and-mcp.md"
+            );
+        }
     }
 }
