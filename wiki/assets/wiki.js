@@ -48,11 +48,11 @@
 
   // 2. Hero install tab switcher
   var INSTALL_CMDS = {
-    dmg: "Open Cowsh-darwin-arm64.dmg → drag Cowsh.app to Applications (no Rust needed)",
     cargo: "cargo install cowsh",
     brew: "brew install suhaibbinyounis/tap/cowsh",
     script:
       "curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash",
+    dmg: "Unsigned .dmg (macOS Gatekeeper warning — run: xattr -cr /Applications/Cowsh.app)",
   };
 
   var installBox = document.querySelector("[data-install-tabs]");

@@ -43,7 +43,10 @@ Build reproducible environments from `Cowfile` or `Dockerfile` (`cowsh build`), 
 
 ## Native macOS App (`Cowsh.app`)
 
-Prefer a visual interface with zero terminal setup? Download **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) (bundles the signed `cowsh` engine — no Rust, Cargo, or Homebrew required), drag `Cowsh.app` to `Applications`, and manage live telemetry, warm pools, 12 Linux distros, the Linux App Store, Shims, IDE bridges, `Cowfile` builds, and parallel matrix runs from a native SwiftUI Control Center and menu bar app.
+Prefer a visual interface? `Cowsh.app` is a native SwiftUI Control Center and menu bar app for managing live telemetry, warm pools, 12 Linux distros, the Linux App Store, Shims, IDE bridges, `Cowfile` builds, and parallel matrix runs.
+
+- **Build locally (recommended, zero macOS warning):** `git clone` the repo and run `make build && ./macos/build.sh --install`.
+- **Prebuilt `.dmg` (no Rust/Homebrew required):** Download **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) and drag `Cowsh.app` to `Applications`. *Note: because `Cowsh.app` is open-source and ad-hoc signed (not Apple-notarized), macOS Gatekeeper will show an "Apple could not verify Cowsh.app" alert on first launch — allow it once via **System Settings → Privacy & Security → Open Anyway** or `xattr -cr /Applications/Cowsh.app`.*
 
 ![Cowsh Control Center Overview showing live CPU, RAM, APFS disk footprint, and warm pools](./assets/app-overview.png)
 

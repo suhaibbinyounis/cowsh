@@ -13,35 +13,21 @@ related:
 - **OS:** macOS 15.0 or newer with `Hypervisor.framework` (`sysctl -n kern.hv_support` returns `1`)
 - **Filesystem:** APFS (standard on macOS) for instant `fclonefileat(2)` Copy-on-Write disk clones
 
-## Download macOS Installer (`.dmg`, Zero Setup)
-
-For the fastest setup without installing Rust, Cargo, or Homebrew, download **`Cowsh-darwin-arm64.dmg`** (and its matching **`Cowsh-darwin-arm64.dmg.sha256`** checksum) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases).
-
-Open the `.dmg`, drag **Cowsh.app** into **Applications**, and launch it. `Cowsh.app` bundles the signed `cowsh` ARM64 microVM engine (`com.apple.security.hypervisor`) inside the app bundle so you can spin up Linux distros, install Linux GUI apps, run warm pools, and open Linux shells immediately.
-
-> [!NOTE]
-> Verify the download anytime with `shasum -a 256 -c Cowsh-darwin-arm64.dmg.sha256`.
->
-> **First launch on macOS 15+ (Gatekeeper):** Because `Cowsh.app` is open-source and ad-hoc signed (not yet Apple-notarized), macOS may show *"Apple could not verify Cowsh.app is free of malware"*. To allow it once:
->
-> 1. Click **Done**, open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to `Cowsh.app` (confirm with Touch ID or your password).
-> 2. **Or via Terminal:** run `xattr -cr /Applications/Cowsh.app` once after dragging it to Applications, then open `Cowsh.app` normally.
-
-## Install via Cargo
+## Install via Cargo (Recommended — Zero Gatekeeper Warning)
 
 ```bash
 cargo install cowsh
 ```
 
-On first run, `cowsh` automatically signs its binary with `com.apple.security.hypervisor` using macOS ad-hoc `codesign` and fetches the signed ARM64 Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/base/`.
+Compiles locally from crates.io with zero macOS Gatekeeper prompts. On first run, `cowsh` automatically signs its binary with `com.apple.security.hypervisor` using macOS ad-hoc `codesign` and fetches the signed ARM64 Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/base/`.
 
-## Install via Homebrew
+## Install via Homebrew (Zero Gatekeeper Warning)
 
 ```bash
 brew install suhaibbinyounis/tap/cowsh
 ```
 
-## Install via Shell Script
+## Install via Shell Script (Zero Gatekeeper Warning)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
@@ -53,19 +39,31 @@ To pin a specific release version:
 COWSH_VERSION=v0.10.2 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
 ```
 
-## Build `Cowsh.app` & `.dmg` from Source
+## Native macOS App (`Cowsh.app`) & `.dmg` Installer
 
-If you prefer building the native macOS app or `.dmg` installer locally:
+### Option 1: Build Locally from Source (Recommended — Zero Gatekeeper Warning)
+
+Building on your own Mac avoids Apple's Gatekeeper warning completely:
 
 ```bash
-# Build signed Cowsh.app (bundles target/release/cowsh automatically)
+git clone https://github.com/suhaibbinyounis/cowsh.git
+cd cowsh
 make build
-make macos-app
 ./macos/build.sh --install
-
-# Or build both Cowsh.app and dist/Cowsh-darwin-arm64.dmg + .sha256
-make macos-dmg
 ```
+
+### Option 2: Prebuilt `.dmg` Installer (No Rust / Homebrew Required)
+
+If you do not want to install Rust or Homebrew, you can download the self-contained **`Cowsh-darwin-arm64.dmg`** (and **`Cowsh-darwin-arm64.dmg.sha256`**) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), open it, and drag **Cowsh.app** into **Applications**. It bundles the signed `cowsh` engine inside the app bundle.
+
+> [!WARNING]
+> **Expected macOS Gatekeeper Alert on Prebuilt `.dmg`:** Because `cowsh` is a free open-source project and is **not notarized with a paid Apple Developer license**, macOS 15+ will block the first launch with *"Apple could not verify Cowsh.app is free of malware"*.
+>
+> To open it after verifying the SHA-256 checksum (`shasum -a 256 -c Cowsh-darwin-arm64.dmg.sha256`), do **either** of the following once:
+> 1. **System Settings:** Click **Done**, open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** next to `Cowsh.app`.
+> 2. **Terminal:** Run `xattr -cr /Applications/Cowsh.app` once, then open `Cowsh.app` normally.
+>
+> If you prefer not to bypass Gatekeeper, install via **Cargo**, **Homebrew**, the **Shell Script**, or **Build from Source** above.
 
 ## Verify Your Setup
 

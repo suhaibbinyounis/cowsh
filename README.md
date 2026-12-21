@@ -88,19 +88,10 @@ No separate Linux computer. No full VM desktop window to live inside. **No Docke
 
 Requires Apple Silicon (`arm64`) and macOS 15+.
 
-### Direct macOS Installer (`.dmg` — Zero Setup, No Rust Required)
-
-Download **`Cowsh-darwin-arm64.dmg`** (with **`Cowsh-darwin-arm64.dmg.sha256`**) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), drag **Cowsh.app** to **Applications**, and launch it. The app bundles the signed `cowsh` ARM64 microVM engine inside `Cowsh.app` so you can run Linux distros and GUI apps immediately without installing Rust, Cargo, or Homebrew.
-
-> **First launch on macOS 15+ (Gatekeeper):** Because `Cowsh.app` is open-source and ad-hoc signed (not yet Apple-notarized), macOS may display *"Apple could not verify Cowsh.app"*. Click **Done**, then open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** — or clear the quarantine attribute in Terminal once:
-> ```bash
-> xattr -cr /Applications/Cowsh.app
-> ```
-
-### CLI Install (Cargo, Homebrew, or Shell Script)
+### Recommended: Cargo, Homebrew, or Shell Script (Zero Gatekeeper Warning)
 
 ```bash
-# Cargo (crates.io)
+# Cargo (crates.io — builds locally)
 cargo install cowsh
 
 # Homebrew
@@ -111,6 +102,12 @@ curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/
 ```
 
 On first launch, `cowsh` applies its macOS `com.apple.security.hypervisor` ad-hoc signature automatically and downloads the signed ARM64 Linux `6.12.11` kernel and initramfs bundle.
+
+### Optional: Native macOS App (`Cowsh.app` / `.dmg`)
+
+- **Build locally (recommended, zero Gatekeeper warning):** `git clone` this repo and run `make build && ./macos/build.sh --install`.
+- **Prebuilt `.dmg` (no Rust/Homebrew required):** Download **`Cowsh-darwin-arm64.dmg`** (with **`Cowsh-darwin-arm64.dmg.sha256`**) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) and drag **Cowsh.app** to **Applications**.
+  > **Note on macOS 15+ Gatekeeper:** Because `Cowsh.app` is free open-source software without a paid Apple Developer notarization certificate, macOS will show *"Apple could not verify Cowsh.app is free of malware"* when opening the prebuilt `.dmg`. Allow it once via **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr /Applications/Cowsh.app` in Terminal after dragging it to Applications.
 
 Verify your environment anytime (or remove everything cleanly later with `cowsh uninstall`):
 

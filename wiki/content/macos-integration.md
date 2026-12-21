@@ -85,7 +85,10 @@ cowsh ide down --all
 
 ## Native macOS Control Center & Menu Bar App (`Cowsh.app`)
 
-`Cowsh.app` is a self-contained native SwiftUI macOS companion app (menu bar popover + full Control Center window) that bundles the signed `cowsh` engine so macOS users can run Linux distros and GUI apps with zero Rust, Cargo, or Homebrew setup. Download **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) and drag `Cowsh.app` to `Applications`.
+`Cowsh.app` is a self-contained native SwiftUI macOS companion app (menu bar popover + full Control Center window) that bundles the signed `cowsh` engine. You can build it locally with zero Gatekeeper warnings (`make build && ./macos/build.sh --install`), or download the prebuilt **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) and drag `Cowsh.app` to `Applications`.
+
+> [!WARNING]
+> Because the prebuilt `.dmg` is open-source and ad-hoc signed (not Apple-notarized), macOS 15+ Gatekeeper will warn *"Apple could not verify Cowsh.app"* on first launch. Allow it once via **System Settings → Privacy & Security → Open Anyway** or run `xattr -cr /Applications/Cowsh.app` (or build locally from source for zero warnings).
 
 - **Live Performance & Cleanup:** Real-time CPU (% of total Mac capacity and core count), RAM footprint, APFS disk usage, running process list with one-click kill, warm pool worker controls, and one-click memory/cache cleanup.
 - **Snapshots & 12 Built-In Distros:** Visual distro cards for all 12 built-in Linux presets plus custom ARM64 OCI images with RAM/disk/vCPU sliders, snapshot verification and one-click repair, branching (`--from-snapshot`), disk resizing, kept-clone diff/commit/discard, and a custom **Open Shell With...** launcher (`--mount`, `:ro`, `--net`, `--net-allow`, `--persist`, `-p`).
