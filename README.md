@@ -61,7 +61,7 @@ No separate Linux computer. No full VM desktop window to live inside. **No Docke
 | **`cowsh`** | ***How do I use Linux directly from my Mac?*** | **Linux apps become Mac apps; commands and workflows run in fast, dedicated Linux microVMs.** |
 
 - **Linux apps become part of the Mac workflow:** Click a Linux app in `/Applications` or launch it from Spotlight. You do not boot a desktop VM or open VNC.
-- **Each execution gets its own real ARM64 Linux VM:** Powered by Apple's `Hypervisor.framework` with snapshot-restored Copy-on-Write memory (`2.3 ms` to `13.8 ms`), idling at **0.0% CPU** and **~26.5 MiB host RSS** for a 4 GiB Ubuntu VM.
+- **Each execution gets its own real ARM64 Linux VM:** Powered by Apple's `Hypervisor.framework` with snapshot-restored Copy-on-Write memory (`1.5 ms` pooled to `6.9 ms` daemonless), idling at **0.0% CPU** and **~3.1 MiB** per standby pool worker.
 - **Disposable or persistent by choice:** Discard changes automatically on exit, retain per-app state, branch from live snapshots, or build reusable environments with `Cowfile`.
 - **Connects Linux to macOS instead of isolating you inside a guest desktop:** Live `virtio-fs` mounts, `PATH` shims, IDE integration, native Cocoa windows, and audio forwarding all share one engine.
 - **Programmable from day one:** The CLI, Rust/Python/TypeScript SDKs, and MCP server all expose the exact same execution engine. *(Note: hardware virtualization provides a strong OS-level isolation boundary per run, though `cowsh` has not yet undergone an independent security audit for arbitrary hostile workloads.)*
@@ -81,7 +81,7 @@ No separate Linux computer. No full VM desktop window to live inside. **No Docke
 | **Run tests across multiple Linux distros in parallel** | `cowsh matrix -d alpine,debian,ubuntu -- "pytest"` | [Matrix & MCP](wiki/content/matrix-and-mcp.md) |
 | **Inspect exact disk diffs and commit atomically** | `cowsh diff <clone>` / `cowsh snapshot commit` | [Disks, Diffs & Networking](wiki/content/storage-and-networking.md) |
 | **Give AI agents hardware-isolated Linux sandboxes** | `cowsh mcp` | [Matrix & MCP](wiki/content/matrix-and-mcp.md) |
-| **Embed 2.3 ms microVMs in Rust, Python, or TypeScript** | `cowsh-sdk = "0.10"` | [Rust SDK](wiki/content/sdk.md) |
+| **Embed 1.5 ms microVMs in Rust, Python, or TypeScript** | `cowsh-sdk = "0.10"` | [Rust SDK](wiki/content/sdk.md) |
 | **Fix outdated snapshots, GUI logs, or entitlements** | `cowsh doctor` / `cowsh freeze --force` | [Troubleshooting & FAQ](wiki/content/troubleshooting.md) |
 
 ## Install
@@ -202,17 +202,17 @@ cowsh -s alpine -p 8080:8000 -c "python3 -m http.server 8000"
 ## Benchmarks
 
 <!-- BENCHMARKS:START -->
-Measured on Apple M4 (`macOS 27.2.1`, ARM64 Linux `6.12.11`, `128 MiB` RAM, `-c true`, `n=100` interleaved runs, `benchmarks/latest-interleaved.csv`):
+Measured on Apple M4 (`cowsh 0.10.3`, `macOS 27.3`, ARM64 Linux `6.12.11`, `128 MiB` RAM, `-c true`, `n=100` interleaved runs, [`benchmarks/resource-baseline-2026-12-21.md`](benchmarks/resource-baseline-2026-12-21.md)):
 
 | Mode | Median | p95 | p99 | Speedup vs Cold |
 | --- | ---: | ---: | ---: | ---: |
-| **Pooled Direct (`PoolClient`)** | **2.3 ms** | 2.9 ms | 5.8 ms | **31.5x** |
-| **Pooled CLI (`cowsh -s default -c true`)** | **6.7 ms** | 7.0 ms | 7.1 ms | **11.0x** |
-| **Daemonless CoW Thaw (`COWSH_NO_POOL=1`)** | **12.8 ms** | 14.6 ms | 14.8 ms | **5.8x** |
-| **Cold Boot (`cowsh --cold -c true`)** | **74.0 ms** | 77.6 ms | 80.7 ms | 1.0x |
+| **Pooled Direct (`PoolClient`)** | **1.5 ms** | 1.8 ms | 1.9 ms | **35.4x** |
+| **Pooled CLI (`cowsh -s default -c true`)** | **4.0 ms** | 4.5 ms | 4.7 ms | **13.6x** |
+| **Daemonless CoW Thaw (`COWSH_NO_POOL=1`)** | **6.9 ms** | 7.5 ms | 7.6 ms | **7.9x** |
+| **Cold Boot (`cowsh --cold -c true`)** | **54.6 ms** | 60.4 ms | 60.7 ms | 1.0x |
 <!-- BENCHMARKS:END -->
 
-Initial snapshot freeze (`cowsh freeze`) completes in **216 ms** with a `29 MiB` sparse `base.mem` on disk. Reproduce locally with `./scripts/bench.sh`.
+Initial default snapshot freeze (`cowsh freeze`) completes in **120 ms**; sustained warm-pool throughput peaks at **928.7 ops/s** (`8 × 8`, 0 failures across 2,400 requests) at **~3.1 MiB** idle RAM per standby worker. Reproduce locally with `cowsh bench -n 100 --pool`.
 
 ## Under the Hood: Our Stack & How GUI Apps Work
 

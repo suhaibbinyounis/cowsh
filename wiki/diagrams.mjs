@@ -20,25 +20,25 @@ export function renderDiagram(name, rootPrefix = "./") {
 function renderStatsHero() {
   const stats = [
     {
-      value: "2.3 ms",
+      value: "1.5 ms",
       label: "Pooled Direct",
-      detail: "31.5x faster than cold boot via PoolClient",
+      detail: "35.4x faster than cold boot via PoolClient",
       accent: "cyan",
     },
     {
-      value: "6.7 ms",
+      value: "4.0 ms",
       label: "Pooled CLI",
-      detail: "11.0x faster end-to-end cowsh -c true",
+      detail: "13.6x faster end-to-end cowsh -c true",
       accent: "cyan",
     },
     {
-      value: "12.8 ms",
+      value: "6.9 ms",
       label: "CoW Thaw",
       detail: "Daemonless snapshot restore on Apple Silicon",
       accent: "emerald",
     },
     {
-      value: "74.0 ms",
+      value: "54.6 ms",
       label: "Cold Boot",
       detail: "Full ARM64 Linux 6.12.11 kernel boot",
       accent: "muted",
@@ -74,7 +74,7 @@ function renderFeatureGrid(rootPrefix) {
       title: "Instant Snapshots",
       desc: "Freeze a live ARM64 Linux VM once and restore clean isolated copies in milliseconds with mmap Copy-on-Write memory.",
       href: `${rootPrefix}worker-pool/`,
-      tag: "2.3 ms to 12.8 ms",
+      tag: "1.5 ms to 6.9 ms",
     },
     {
       title: "Distros & Cowfile",
@@ -199,16 +199,16 @@ function renderPoolDiagram() {
         <p class="flow-desc">Worker executes once and exits (never reused). Coordinator spawns a fresh replacement worker in the background.</p>
       </div>
     </div>
-    <figcaption>Strict one-shot worker invariant: zero cross-command state leakage with sub-7 ms CLI latency.</figcaption>
+    <figcaption>Strict one-shot worker invariant: zero cross-command state leakage with 4.0 ms CLI latency.</figcaption>
   </figure>`;
 }
 
 function renderBenchmarksDiagram() {
   const rows = [
-    { label: "Pooled Direct (PoolClient)", median: 2.3, p95: 2.9, p99: 5.8, speedup: "31.5x", pct: 4, cls: "bar-cyan" },
-    { label: "Pooled CLI (cowsh -s default -c true)", median: 6.7, p95: 7.0, p99: 7.1, speedup: "11.0x", pct: 10, cls: "bar-cyan" },
-    { label: "Daemonless CoW Thaw (COWSH_NO_POOL=1)", median: 12.8, p95: 14.6, p99: 14.8, speedup: "5.8x", pct: 18, cls: "bar-emerald" },
-    { label: "Cold Boot (cowsh --cold -c true)", median: 74.0, p95: 77.6, p99: 80.7, speedup: "1.0x", pct: 100, cls: "bar-muted" },
+    { label: "Pooled Direct (PoolClient)", median: 1.5, p95: 1.8, p99: 1.9, speedup: "35.4x", pct: 3, cls: "bar-cyan" },
+    { label: "Pooled CLI (cowsh -s default -c true)", median: 4.0, p95: 4.5, p99: 4.7, speedup: "13.6x", pct: 8, cls: "bar-cyan" },
+    { label: "Daemonless CoW Thaw (COWSH_NO_POOL=1)", median: 6.9, p95: 7.5, p99: 7.6, speedup: "7.9x", pct: 13, cls: "bar-emerald" },
+    { label: "Cold Boot (cowsh --cold -c true)", median: 54.6, p95: 60.4, p99: 60.7, speedup: "1.0x", pct: 100, cls: "bar-muted" },
   ];
 
   const bars = rows
@@ -227,6 +227,6 @@ function renderBenchmarksDiagram() {
 
   return `<figure class="diagram-card" aria-label="Apple M4 startup latency chart">
     <div class="bench-chart">${bars}</div>
-    <figcaption>Apple M4 (macOS 27.2.1, Linux 6.12.11, 128 MiB RAM, n=100 interleaved runs, <code>benchmarks/latest-interleaved.csv</code>).</figcaption>
+    <figcaption>Apple M4 (cowsh 0.10.3, macOS 27.3, Linux 6.12.11, 128 MiB RAM, n=100 interleaved runs, <code>benchmarks/resource-baseline-2026-12-21.md</code>).</figcaption>
   </figure>`;
 }

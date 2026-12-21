@@ -9,7 +9,7 @@ related:
 
 ## How the Worker Pool Works
 
-`cowsh` works out of the box with zero background daemons (`12.8 ms` daemonless CoW thaw). When you want sub-7 ms CLI execution or `2.3 ms` embedded SDK dispatch, start the optional pre-warmed worker pool:
+`cowsh` works out of the box with zero background daemons (`6.9 ms` daemonless CoW thaw). When you want `4.0 ms` CLI execution or `1.5 ms` embedded SDK dispatch, start the optional pre-warmed worker pool:
 
 ```bash
 cowsh pool start
@@ -35,23 +35,24 @@ printf "uname -r\nid\npwd\n" | cowsh -s default --batch
 
 ## Benchmarks
 
-All numbers below were measured on an **Apple M4** (`macOS 27.2.1`, ARM64 Linux `6.12.11`, `128 MiB` guest RAM, `-c true`, `n=100` interleaved iterations, recorded in `benchmarks/latest-interleaved.csv`).
+All numbers below were measured on an **Apple M4** (`cowsh 0.10.3`, `macOS 27.3`, ARM64 Linux `6.12.11`, `128 MiB` guest RAM, `-c true`, `n=100` interleaved iterations, recorded in `benchmarks/resource-baseline-2026-12-21.md`).
 
 {{diagram:benchmarks}}
 
 | Mode | Median | p95 | p99 | Speedup vs Cold |
 | --- | ---: | ---: | ---: | ---: |
-| **Pooled Direct (`PoolClient`)** | **2.3 ms** | 2.9 ms | 5.8 ms | **31.5x** |
-| **Pooled CLI (`cowsh -s default -c true`)** | **6.7 ms** | 7.0 ms | 7.1 ms | **11.0x** |
-| **Daemonless CoW Thaw (`COWSH_NO_POOL=1`)** | **12.8 ms** | 14.6 ms | 14.8 ms | **5.8x** |
-| **Cold Boot (`cowsh --cold -c true`)** | **74.0 ms** | 77.6 ms | 80.7 ms | 1.0x |
+| **Pooled Direct (`PoolClient`)** | **1.5 ms** | 1.8 ms | 1.9 ms | **35.4x** |
+| **Pooled CLI (`cowsh -s default -c true`)** | **4.0 ms** | 4.5 ms | 4.7 ms | **13.6x** |
+| **Daemonless CoW Thaw (`COWSH_NO_POOL=1`)** | **6.9 ms** | 7.5 ms | 7.6 ms | **7.9x** |
+| **Cold Boot (`cowsh --cold -c true`)** | **54.6 ms** | 60.4 ms | 60.7 ms | 1.0x |
 
-Initial snapshot creation (`cowsh freeze`) completes in **216 ms** and writes a sparse `base.mem` consuming **29 MiB** on disk for a `128 MiB` guest.
+Initial default snapshot creation (`cowsh freeze`) completes in **120 ms**. Standby pool workers consume **~3.1 MiB** idle physical RAM each (`13.78 MiB` total for size 4, `26.60 MiB` for size 8), and sustained concurrency peaks at **928.7 ops/s** (`8 × 8`, 0 failures across 2,400 requests).
 
 ### Reproduce Locally
 
 ```bash
-./scripts/bench.sh
+cowsh bench -n 100 --pool
+cowsh bench --pool-matrix
 ```
 
 ## Startup Tracing

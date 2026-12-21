@@ -73,7 +73,7 @@ See all app screenshots and details in [Mounts, Shims, IDE & Cowsh.app](./macos-
 | **`cowsh`** | ***How do I use Linux directly from my Mac?*** | **Linux apps open like Mac apps; commands and workflows run in fast, dedicated ARM64 Linux microVMs.** |
 
 - **Linux apps become part of macOS:** Installed apps live in `/Applications` and launch from Spotlight rather than inside a remote desktop window.
-- **Each execution gets its own real Linux VM:** Hardware-virtualized on Apple's `Hypervisor.framework` with snapshot-restored Copy-on-Write memory (`2.3 ms` to `13.8 ms`), idling at `0.0%` CPU and `~26.5 MiB` host RSS for a 4 GiB Ubuntu VM.
+- **Each execution gets its own real Linux VM:** Hardware-virtualized on Apple's `Hypervisor.framework` with snapshot-restored Copy-on-Write memory (`1.5 ms` pooled to `6.9 ms` daemonless), idling at `0.0%` CPU and `~3.1 MiB` per standby pool worker.
 - **Disposable or persistent by choice:** Run clean one-off environments, keep per-app state, branch from live snapshots, or build cached environments with `Cowfile`.
 - **Connects Linux to macOS:** Live `virtio-fs` mounts, `PATH` shims, IDE Remote-SSH, native Cocoa windows, and `AudioToolbox` sound forwarding are built in with zero XQuartz, zero PulseAudio, and zero root.
 

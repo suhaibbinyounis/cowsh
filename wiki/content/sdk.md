@@ -69,7 +69,7 @@ fn main() -> std::io::Result<()> {
 
 ### Automatic Pool Dispatch & Fallback
 
-`Cowsh::exec` uses the warm worker pool automatically whenever `opts.use_pool` is `true`, `opts.keep_disk` is `false`, `opts.publish` is empty, `opts.net_allow` is empty, and `opts.mount` is `None` (including when `opts.net` is `true`). If no pool is running or all workers are busy, it transparently falls back to an in-process daemonless CoW thaw (`12.8 ms` median on M4).
+`Cowsh::exec` uses the warm worker pool automatically whenever `opts.use_pool` is `true`, `opts.keep_disk` is `false`, `opts.publish` is empty, `opts.net_allow` is empty, and `opts.mount` is `None` (including when `opts.net` is `true`). If no pool is running or all workers are busy, it transparently falls back to an in-process daemonless CoW thaw (`6.9 ms` median on M4).
 
 ### `ExecOptions` & `ExecOutput`
 
