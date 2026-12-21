@@ -20,7 +20,12 @@ For the fastest setup without installing Rust, Cargo, or Homebrew, download **`C
 Open the `.dmg`, drag **Cowsh.app** into **Applications**, and launch it. `Cowsh.app` bundles the signed `cowsh` ARM64 microVM engine (`com.apple.security.hypervisor`) inside the app bundle so you can spin up Linux distros, install Linux GUI apps, run warm pools, and open Linux shells immediately.
 
 > [!NOTE]
-> Verify the download anytime with `shasum -a 256 -c Cowsh-darwin-arm64.dmg.sha256`. Because `Cowsh.app` is open-source and ad-hoc signed, macOS Gatekeeper may ask you to confirm on first launch (right-click **Cowsh.app** → **Open**, or allow in **System Settings → Privacy & Security**).
+> Verify the download anytime with `shasum -a 256 -c Cowsh-darwin-arm64.dmg.sha256`.
+>
+> **First launch on macOS 15+ (Gatekeeper):** Because `Cowsh.app` is open-source and ad-hoc signed (not yet Apple-notarized), macOS may show *"Apple could not verify Cowsh.app is free of malware"*. To allow it once:
+>
+> 1. Click **Done**, open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to `Cowsh.app` (confirm with Touch ID or your password).
+> 2. **Or via Terminal:** run `xattr -cr /Applications/Cowsh.app` once after dragging it to Applications, then open `Cowsh.app` normally.
 
 ## Install via Cargo
 
@@ -45,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/
 To pin a specific release version:
 
 ```bash
-COWSH_VERSION=v0.10.1 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
+COWSH_VERSION=v0.10.2 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
 ```
 
 ## Build `Cowsh.app` & `.dmg` from Source

@@ -238,19 +238,21 @@ function renderHomeHero(rootPrefix) {
     <p class="hero-lead">Install Linux desktop apps straight into /Applications and open them from Spotlight. Run real Linux terminals and fresh, isolated environments in milliseconds. No separate Linux computer, no Docker Desktop, no XQuartz, no root.</p>
     <div class="hero-install" data-install-tabs>
       <div class="install-tabs" role="tablist" aria-label="Installation method">
-        <button type="button" role="tab" class="install-tab active" aria-selected="true" data-tab="cargo">Cargo</button>
+        <button type="button" role="tab" class="install-tab active" aria-selected="true" data-tab="dmg">macOS App (.dmg)</button>
+        <button type="button" role="tab" class="install-tab" aria-selected="false" data-tab="cargo">Cargo</button>
         <button type="button" role="tab" class="install-tab" aria-selected="false" data-tab="brew">Homebrew</button>
         <button type="button" role="tab" class="install-tab" aria-selected="false" data-tab="script">Shell Script</button>
       </div>
       <div class="install-cmd-row">
-        <code class="install-cmd" data-install-cmd>cargo install cowsh</code>
-        <button type="button" class="copy-btn install-copy" data-copy-install>Copy</button>
+        <code class="install-cmd" data-install-cmd>Open Cowsh-darwin-arm64.dmg → drag Cowsh.app to Applications (no Rust needed)</code>
+        <button type="button" class="copy-btn install-copy" data-copy-install style="display:none">Copy</button>
+        <a class="copy-btn install-copy" data-dmg-link href="${escapeHtml(SITE.repoUrl)}/releases" target="_blank" rel="noopener noreferrer">Download .dmg</a>
       </div>
     </div>
     <div class="hero-actions">
-      <a class="btn-primary" href="${escapeHtml(SITE.repoUrl)}/releases" target="_blank" rel="noopener noreferrer">Download Cowsh.dmg</a>
+      <a class="btn-primary" href="${escapeHtml(SITE.repoUrl)}/releases" target="_blank" rel="noopener noreferrer">Download Cowsh.dmg (v${escapeHtml(SITE.version)})</a>
+      <a class="btn-secondary" href="${pageUrl("install", rootPrefix)}">Install &amp; .dmg Instructions</a>
       <a class="btn-secondary" href="${pageUrl("linux-apps", rootPrefix)}">Linux Apps on Mac</a>
-      <a class="btn-secondary" href="${pageUrl("install", rootPrefix)}">All Install Options</a>
       <a class="btn-ghost" href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>
   </section>`;

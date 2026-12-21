@@ -48,6 +48,7 @@
 
   // 2. Hero install tab switcher
   var INSTALL_CMDS = {
+    dmg: "Open Cowsh-darwin-arm64.dmg → drag Cowsh.app to Applications (no Rust needed)",
     cargo: "cargo install cowsh",
     brew: "brew install suhaibbinyounis/tap/cowsh",
     script:
@@ -59,6 +60,7 @@
     var cmdEl = installBox.querySelector("[data-install-cmd]");
     var tabs = installBox.querySelectorAll("[data-tab]");
     var copyInstallBtn = installBox.querySelector("[data-copy-install]");
+    var dmgLink = installBox.querySelector("[data-dmg-link]");
 
     tabs.forEach(function (tab) {
       tab.addEventListener("click", function () {
@@ -70,6 +72,9 @@
           t.setAttribute("aria-selected", active ? "true" : "false");
         });
         if (cmdEl) cmdEl.textContent = INSTALL_CMDS[key];
+        var isDmg = key === "dmg";
+        if (copyInstallBtn) copyInstallBtn.style.display = isDmg ? "none" : "";
+        if (dmgLink) dmgLink.style.display = isDmg ? "" : "none";
       });
     });
 

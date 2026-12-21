@@ -1,7 +1,7 @@
 ---
 title: Troubleshooting & Common Issues
 subtitle: How to fix outdated snapshots after upgrades, debug Linux GUI app launches, resolve hypervisor entitlements, reclaim APFS disk space, and reset the worker pool.
-applies_to: cowsh v0.10.1+
+applies_to: cowsh v0.10.2+
 platform: Apple Silicon macOS 15+
 keywords: [troubleshooting, outdated snapshot, incompatible snapshot, cowsh freeze --force, cowsh doctor, launch.log, Qt wayland, HV_DENIED, entitlements, disk full, fstrim, worker pool]
 related:
@@ -26,7 +26,7 @@ cowsh: snapshot was created by cowsh 0.9.1 (current VMM is 0.10.0); rebuild with
 ```
 
 > [!NOTE]
-> Patch releases in the same `major.minor` series (such as `0.10.0` to `0.10.1`) remain fully compatible with existing snapshots. You do not need to rebuild snapshots for patch upgrades.
+> Patch releases in the same `major.minor` series (such as `0.10.0` to `0.10.2`) remain fully compatible with existing snapshots. You do not need to rebuild snapshots for patch upgrades.
 
 ### How `cowsh` handles upgrades automatically
 
@@ -174,7 +174,7 @@ cowsh disk resize ubuntu 24G
 
 ### Reclaiming disk space after deleting files or uninstalling packages
 
-Since `v0.10.1`, `virtio-blk` supports `VIRTIO_BLK_F_DISCARD` (`TRIM`) and `VIRTIO_BLK_F_WRITE_ZEROES` backed by macOS APFS `fcntl(F_PUNCHHOLE)`.
+Since `v0.10.2`, `virtio-blk` supports `VIRTIO_BLK_F_DISCARD` (`TRIM`) and `VIRTIO_BLK_F_WRITE_ZEROES` backed by macOS APFS `fcntl(F_PUNCHHOLE)`.
 
 - Inside a persistent disk session, running `fstrim -v /` punches sparse holes in the underlying `.ext4` image and returns freed 4 KiB blocks to macOS APFS immediately.
 - To clear downloaded OCI layer blobs from `~/.cowsh/oci-cache`:
