@@ -38,6 +38,8 @@ related:
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-s, --snapshot <name>` | `default` | Target snapshot name |
+| `-d, --distro <name>` | none | Alias for `-s <name>` (run a frozen Linux distro snapshot) |
+| `--auto-create` | `false` | Auto-create a missing built-in distro snapshot on first run (e.g. `cowsh -d alpine --auto-create`) |
 | `-c, --command <cmd>` | interactive | Execute a non-interactive shell command |
 | `--cold` | `false` | Bypass snapshot thaw and cold-boot the kernel |
 | `-m, --memory <MiB>` | `128` | Guest RAM in MiB (`1` to `16384`) |

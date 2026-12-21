@@ -648,6 +648,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             snapshot: name,
             command,
             cold,
+            auto_create,
             disk,
             volume,
             mount,
@@ -665,6 +666,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             name.as_deref(),
             command,
             cold,
+            auto_create,
             disk,
             volume,
             mount,
@@ -1027,6 +1029,7 @@ fn run_guest(
     name: Option<&str>,
     command: Option<String>,
     cold: bool,
+    auto_create: bool,
     disk: Option<PathBuf>,
     volume: Option<VolumeMount>,
     mount: Option<VolumeMount>,
@@ -1115,6 +1118,24 @@ fn run_guest(
     };
 
     if !effective_cold {
+        if auto_create
+            && name != "default"
+            && !store.snapshot(name)?.join("manifest.json").is_file()
+            && oci::lookup_distro_preset(name).is_some()
+        {
+            eprintln!("Auto-creating missing distro snapshot `{name}`...");
+            let status = Command::new(std::env::current_exe()?)
+                .env("COWSH_HOME", store.root())
+                .env("COWSH_BOOTSTRAP", "1")
+                .args(["distro", "create", name])
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "failed to auto-create distro snapshot `{name}` ({status})"
+                ))
+                .into());
+            }
+        }
         ensure_snapshot(name, &store)?;
     }
     let interactive = effective_command.is_none();
@@ -1405,7 +1426,9 @@ fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::
             return Ok(());
         }
         let hint = if oci::lookup_distro_preset(name).is_some() {
-            format!("run `cowsh distro create {name}` (or `cowsh freeze {name}`) first")
+            format!(
+                "pass `--auto-create` or run `cowsh distro create {name}` (or `cowsh freeze {name}`) first"
+            )
         } else {
             format!(
                 "run `cowsh freeze {name}` first (or `cowsh distro create <distro>` for a built-in Linux distro)"
@@ -1660,6 +1683,7 @@ fn pool_exec(
         return run_guest(
             Some(snapshot),
             Some(cmd_str),
+            false,
             false,
             None,
             None,
@@ -2543,9 +2567,16 @@ fn distro_create(
     let snap_name = custom_name.unwrap_or(&default_name);
     let ram_mb = memory_mb.unwrap_or(default_ram);
     let disk_mb = disk_size_mb.unwrap_or(default_disk);
-    println!(
-        "Creating distro snapshot `{snap_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {cpus} vCPU)..."
-    );
+    let quiet_stdout = std::env::var_os("COWSH_BOOTSTRAP").is_some();
+    if quiet_stdout {
+        eprintln!(
+            "Creating distro snapshot `{snap_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {cpus} vCPU)..."
+        );
+    } else {
+        println!(
+            "Creating distro snapshot `{snap_name}` from `{image_ref}` ({ram_mb} MiB RAM, {disk_mb} MiB sparse ext4, {cpus} vCPU)..."
+        );
+    }
     freeze(
         snap_name,
         None,
@@ -2564,9 +2595,15 @@ fn distro_create(
         Vec::new(),
         None,
     )?;
-    println!(
-        "Ready! Launch with: cowsh -d {snap_name}  (or set as default: cowsh distro use {snap_name})"
-    );
+    if quiet_stdout {
+        eprintln!(
+            "Ready! Launch with: cowsh -d {snap_name}  (or set as default: cowsh distro use {snap_name})"
+        );
+    } else {
+        println!(
+            "Ready! Launch with: cowsh -d {snap_name}  (or set as default: cowsh distro use {snap_name})"
+        );
+    }
     Ok(())
 }
 
@@ -2620,6 +2657,7 @@ fn matrix_command(
                 eprintln!("Auto-creating missing distro snapshot `{target}`...");
                 let status = Command::new(&executable)
                     .env("COWSH_HOME", store.root())
+                    .env("COWSH_BOOTSTRAP", "1")
                     .args(["distro", "create", target])
                     .status()?;
                 if !status.success() {
@@ -3380,6 +3418,7 @@ fn shim_exec(
         spec.snapshot.as_deref(),
         Some(guest_cmd),
         false,
+        false,
         None,
         None,
         Some(VolumeMount {
@@ -3463,6 +3502,7 @@ fn ide_up(
         return run_guest(
             Some(&snap_name),
             Some(guest_cmd),
+            false,
             false,
             None,
             None,
@@ -4040,6 +4080,7 @@ fn app_launch(
         Some(&spec.snapshot),
         Some(plan.command),
         false,
+        false,
         None,
         None,
         mount,
@@ -4208,6 +4249,7 @@ fn app_repair(
         let code = run_guest(
             Some(snap),
             Some(repair_cmd.clone()),
+            false,
             false,
             None,
             None,
@@ -4430,6 +4472,7 @@ fn pkg_install(
         Some(&snap_name),
         Some(install_cmd),
         false,
+        false,
         None,
         None,
         None,
@@ -4596,6 +4639,7 @@ fn pkg_remove(
         Some(&snap_name),
         Some(remove_cmd),
         false,
+        false,
         None,
         None,
         None,
@@ -4658,6 +4702,7 @@ fn pkg_search(
     run_guest(
         Some(&snap_name),
         Some(cmd),
+        false,
         false,
         None,
         None,

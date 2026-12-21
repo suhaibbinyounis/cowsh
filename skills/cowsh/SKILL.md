@@ -32,8 +32,8 @@ If using the **CLI directly** (or when MCP is not attached), use the commands be
 # Ephemeral one-shot command (no network, clean VM every time)
 cowsh -c "uname -a"
 
-# Run against a Linux distro snapshot (auto-created with `cowsh distro create <name>`)
-cowsh -d ubuntu -c "python3 --version"
+# Run against a Linux distro snapshot (--auto-create pulls & freezes missing built-in presets on first run)
+cowsh -d ubuntu --auto-create -c "python3 --version"
 
 # Live-mount current macOS folder into Linux (read-write or read-only :ro)
 cowsh -d ubuntu --mount "$PWD:/work:ro" -c "cd /work && ls -la"
@@ -69,7 +69,7 @@ cowsh app launch <slug> --x11 -v   # Force Xwayland fallback with verbose diagno
 - Keep `--net` off unless network access is required; prefer `--net-allow <domains>` over unrestricted `--net` on single commands and sessions (`cowsh matrix` supports `--net` only).
 - Prefer `:ro` on `--mount` when inspecting or testing host repositories without modifying host files (`mount` format is `HOST_DIR:GUEST_PATH[:ro|rw]`).
 - On `cowsh matrix`, pass targets via `-d`/`--distro` or `-s`/`--snapshot` and use `--copy HOST_PATH:GUEST_PATH` (not bare `--copy .`).
-- The built-in `default` snapshot is minimal BusyBox (`sh`, `wget` without HTTPS TLS cert validation; no `bash`/`curl`/`python3`, and no `base.ext4` disk). For HTTPS, Python/Bash, package managers, or stateful `cowsh_session_*` sessions (`disk_mib != null` in `cowsh_list_snapshots`), use a distro snapshot (`cowsh distro create alpine` / `ubuntu` / `debian`).
+- The built-in `default` snapshot is minimal BusyBox (`sh`, `wget` without HTTPS TLS cert validation; no `bash`/`curl`/`python3`, and no `base.ext4` disk). For HTTPS, Python/Bash, package managers, or stateful `cowsh_session_*` sessions (`disk_mib != null` in `cowsh_list_snapshots`), use a distro snapshot (`cowsh -d alpine --auto-create` or `cowsh distro create alpine` / `ubuntu` / `debian`).
 - Never pass secrets directly in `--persist` snapshots unless intended to be saved to disk.
 
 For the full command and MCP schema reference, see `references/cli-and-mcp.md` (or run `cowsh skill print --ref`).

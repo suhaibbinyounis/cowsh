@@ -40,6 +40,7 @@ pub enum Action {
         snapshot: Option<String>,
         command: Option<String>,
         cold: bool,
+        auto_create: bool,
         disk: Option<PathBuf>,
         volume: Option<VolumeMount>,
         mount: Option<VolumeMount>,
@@ -359,6 +360,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             snapshot: None,
             command: None,
             cold: false,
+            auto_create: false,
             disk: None,
             volume: None,
             mount: None,
@@ -411,6 +413,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut snapshot = None;
     let mut command = None;
     let mut cold = false;
+    let mut auto_create = false;
     let mut disk = None;
     let mut volume = None;
     let mut mount = None;
@@ -489,6 +492,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                 }
             }
             "--cold" => cold = true,
+            "--auto-create" => auto_create = true,
             "--update" => {
                 return Err(
                     "pass `cowsh update` or `cowsh --update` as the primary command".into(),
@@ -514,6 +518,9 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     if persist && cold {
         return Err("`--persist` applies to thawed disk-backed snapshots, not `--cold`".into());
     }
+    if auto_create && cold {
+        return Err("`--auto-create` applies to distro snapshots, not `--cold`".into());
+    }
     if disk.is_some() && !cold {
         return Err(
             "`--disk` requires `--cold`, or bake the disk into a snapshot via `cowsh freeze <name> --disk PATH`"
@@ -533,6 +540,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         snapshot,
         command,
         cold,
+        auto_create,
         disk,
         volume,
         mount,
@@ -2471,7 +2479,7 @@ pub fn help() -> &'static str {
     r#"cowsh — Copy-on-Write Linux microVM shell for Apple Silicon
 
 USAGE:
-    cowsh [OPTIONS] [-d DISTRO] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
+    cowsh [OPTIONS] [-d DISTRO] [--auto-create] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
     cowsh build [-f COWFILE] [-t NAME] [--build-arg K=V] [--no-cache] [--force] [-m MB] [--cpus N] [--disk-size MB] [--net | --no-net] [-T SECS] [PATH]
     cowsh matrix [-d|--distro LIST] [--copy HOST:GUEST] [-w DIR] [-e KEY=VAL] [-j N] [--auto-create] [--fail-fast] [--net] [-T SECS] [-v] [--json] (-c CMD | -- CMD...)
     cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|use NAME|--reset|default [NAME|--reset]|rm NAME
@@ -2506,6 +2514,7 @@ USAGE:
 OPTIONS:
     -s, --snapshot NAME   Snapshot to run (default: active default snapshot, initially `default`)
     -d, --distro NAME     Alias for `-s NAME` (run a frozen Linux distro snapshot)
+    --auto-create         Auto-create a missing built-in distro snapshot on first run (e.g. `cowsh -d alpine --auto-create`)
     -c COMMAND            Run a command instead of an interactive shell
     --mount H:G[:ro]      Live-mount host directory H at guest path G over VirtIO-fs (zero-copy, works on thaw & --cold)
     -v, --volume H:G[:ro] Sync host directory H into guest path G via ext4 snapshot (writes sync back on exit unless :ro)
@@ -3091,6 +3100,18 @@ mod tests {
         assert!(parse_vec(&["snapshot", "default", "ubuntu", "--reset"]).is_err());
         assert!(parse_vec(&["--persist", "--keep-disk", "-c", "true"]).is_err());
         assert!(parse_vec(&["--persist", "--cold", "-c", "true"]).is_err());
+        match parse_vec(&["-d", "alpine", "--auto-create", "-c", "true"]).unwrap() {
+            Action::Run {
+                snapshot,
+                auto_create,
+                ..
+            } => {
+                assert_eq!(snapshot.as_deref(), Some("alpine"));
+                assert!(auto_create);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["-d", "alpine", "--auto-create", "--cold", "-c", "true"]).is_err());
     }
 
     #[test]

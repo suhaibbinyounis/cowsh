@@ -37,6 +37,9 @@ cowsh distro create ubuntu
 
 # Run commands inside the frozen snapshot in milliseconds
 cowsh -s alpine -c "cat /etc/os-release"
+
+# Or auto-create and run in one command on first use
+cowsh -d alpine --auto-create -c "cat /etc/os-release"
 ```
 
 ### Any ARM64 OCI Image & Private Registries
