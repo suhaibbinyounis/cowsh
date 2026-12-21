@@ -4,11 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Embedded open Agent Skill (`SKILL.md`) following the Vercel `skills` / agentskills.io standard.
-pub const SKILL_MD: &str = include_str!("../../../skills/cowsh/SKILL.md");
+pub const SKILL_MD: &str = include_str!("../assets/skill/SKILL.md");
 
 /// Embedded CLI & MCP quick reference bundled alongside `SKILL.md`.
-pub const CLI_AND_MCP_REF_MD: &str =
-    include_str!("../../../skills/cowsh/references/cli-and-mcp.md");
+pub const CLI_AND_MCP_REF_MD: &str = include_str!("../assets/skill/references/cli-and-mcp.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentTarget {
