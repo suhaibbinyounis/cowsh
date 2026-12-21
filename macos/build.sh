@@ -171,10 +171,16 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
     echo "Built: $OUT_DMG"
 fi
 
+# Exclude dist/ from Spotlight so local builds never appear as duplicate Cowsh.app entries
+touch "$ROOT/dist/.metadata_never_index"
+
 if [[ "$INSTALL" -eq 1 ]]; then
     TARGET="/Applications/Cowsh.app"
     rm -rf "$TARGET"
     ditto "$OUT_APP" "$TARGET"
+    if [[ "$MAKE_DMG" -eq 0 ]]; then
+        rm -rf "$OUT_APP"
+    fi
     echo "Installed: $TARGET"
     if [[ "$OPEN_AFTER" -eq 1 ]]; then
         open "$TARGET"

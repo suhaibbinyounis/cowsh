@@ -19,15 +19,18 @@ related:
 cargo install cowsh
 ```
 
-Compiles locally from crates.io with zero macOS Gatekeeper prompts. On first run, `cowsh` automatically signs its binary with `com.apple.security.hypervisor` using macOS ad-hoc `codesign` and fetches the signed ARM64 Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/base/`.
+Compiles the **CLI binary** locally from crates.io with zero macOS Gatekeeper prompts. On first run, `cowsh` automatically signs its binary with `com.apple.security.hypervisor` using macOS ad-hoc `codesign` and fetches the signed ARM64 Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/base/`.
 
-## Install via Homebrew (Zero Gatekeeper Warning)
+> [!NOTE]
+> `cargo install cowsh`, Homebrew, and the shell script install the **`cowsh` CLI only** (package registries do not ship the SwiftUI `Cowsh.app` desktop app). To install **`Cowsh.app`** without any Gatekeeper warning, follow **Build `Cowsh.app` Locally from Source** below.
+
+## Install via Homebrew (CLI Only — Zero Gatekeeper Warning)
 
 ```bash
 brew install suhaibbinyounis/tap/cowsh
 ```
 
-## Install via Shell Script (Zero Gatekeeper Warning)
+## Install via Shell Script (CLI Only — Zero Gatekeeper Warning)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
@@ -39,22 +42,43 @@ To pin a specific release version:
 COWSH_VERSION=v0.10.2 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
 ```
 
-## Native macOS App (`Cowsh.app`) & `.dmg` Installer
+## Build & Install `Cowsh.app` (Native macOS App)
 
-### Option 1: Build Locally from Source (Recommended — Zero Gatekeeper Warning)
+### Option 1: Build `Cowsh.app` Locally from Source (Recommended — Zero Gatekeeper Warning)
 
-Building on your own Mac avoids Apple's Gatekeeper warning completely:
+Building `Cowsh.app` on your own Mac takes ~15 seconds and produces a natively signed app in `/Applications/Cowsh.app` with **zero Gatekeeper prompts** (no Apple notarization bypass needed).
+
+**Prerequisites:**
+- **Xcode Command Line Tools** (provides `swiftc` and `codesign`): if not already installed, run `xcode-select --install`.
+- **Rust toolchain** (only needed if you also want to compile the `cowsh` CLI from source): install via [rustup.rs](https://rustup.rs/) if needed.
+
+**Full build (CLI + `Cowsh.app`):**
 
 ```bash
+# 1. Clone the repository
 git clone https://github.com/suhaibbinyounis/cowsh.git
 cd cowsh
+
+# 2. Build and sign the Rust CLI binary
 make build
-./macos/build.sh --install
+
+# 3. Build Cowsh.app, bundle the signed CLI, install to /Applications, and launch it
+./macos/build.sh --install --open
 ```
 
-### Option 2: Prebuilt `.dmg` Installer (No Rust / Homebrew Required)
+**Already installed the `cowsh` CLI via Cargo or Homebrew?** You can skip `make build` — `./macos/build.sh` automatically detects, bundles, and signs your installed `cowsh` binary (or pass `--cli-bin /path/to/cowsh`):
 
-If you do not want to install Rust or Homebrew, you can download the self-contained **`Cowsh-darwin-arm64.dmg`** (and **`Cowsh-darwin-arm64.dmg.sha256`**) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), open it, and drag **Cowsh.app** into **Applications**. It bundles the signed `cowsh` engine inside the app bundle.
+```bash
+git clone --depth 1 https://github.com/suhaibbinyounis/cowsh.git
+cd cowsh
+./macos/build.sh --install --open
+```
+
+`./macos/build.sh --install` installs directly to `/Applications/Cowsh.app`, excludes `dist/` from Spotlight, and removes the temporary `dist/Cowsh.app` copy so Spotlight never shows duplicates.
+
+### Option 2: Prebuilt `.dmg` Installer (No Xcode CLT or Rust Required)
+
+If you do not want to build locally, you can download the self-contained **`Cowsh-darwin-arm64.dmg`** (and **`Cowsh-darwin-arm64.dmg.sha256`**) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), open it, and drag **Cowsh.app** into **Applications**. It bundles the signed `cowsh` engine inside the app bundle.
 
 > [!WARNING]
 > **Expected macOS Gatekeeper Alert on Prebuilt `.dmg`:** Because `cowsh` is a free open-source project and is **not notarized with a paid Apple Developer license**, macOS 15+ will block the first launch with *"Apple could not verify Cowsh.app is free of malware"*.
@@ -63,7 +87,7 @@ If you do not want to install Rust or Homebrew, you can download the self-contai
 > 1. **System Settings:** Click **Done**, open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** next to `Cowsh.app`.
 > 2. **Terminal:** Run `xattr -cr /Applications/Cowsh.app` once, then open `Cowsh.app` normally.
 >
-> If you prefer not to bypass Gatekeeper, install via **Cargo**, **Homebrew**, the **Shell Script**, or **Build from Source** above.
+> To avoid Gatekeeper completely, use **Option 1: Build `Cowsh.app` Locally from Source** above.
 
 ## Verify Your Setup
 

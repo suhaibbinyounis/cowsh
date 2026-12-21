@@ -118,10 +118,14 @@ cowsh ide down --all
   </figure>
 </div>
 
-Build and install from the repository:
+Build and install `Cowsh.app` locally (recommended — zero Gatekeeper warning; requires Xcode Command Line Tools via `xcode-select --install`):
 
 ```bash
-make macos-dmg          # Builds dist/Cowsh.app + dist/Cowsh-darwin-arm64.dmg
-./macos/build.sh --install
+git clone https://github.com/suhaibbinyounis/cowsh.git
+cd cowsh
+make build                      # skip if cowsh CLI is already installed via Cargo/Homebrew
+./macos/build.sh --install --open
 ```
+
+See the full step-by-step guide (including the optional `.dmg` installer) in [Install & Setup](./install.md).
 
