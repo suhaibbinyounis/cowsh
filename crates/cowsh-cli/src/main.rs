@@ -224,7 +224,33 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             app_list()?;
             Ok(0)
         }
-        Action::AppLaunch { slug, args } => app_launch(&slug, &args, process_start),
+        Action::AppLaunch {
+            slug,
+            args,
+            backend,
+            no_sandbox,
+            software_gl,
+            verbose,
+        } => app_launch(
+            &slug,
+            &args,
+            cowsh_sdk::AppLaunchOptions {
+                backend,
+                no_sandbox,
+                software_gl,
+                verbose,
+            },
+            process_start,
+        ),
+        Action::AppDoctor { slug } => {
+            app_doctor(&slug)?;
+            Ok(0)
+        }
+        Action::AppLogs { slug, lines, clear } => {
+            app_logs(&slug, lines, clear)?;
+            Ok(0)
+        }
+        Action::AppRepair { slug, all } => app_repair(slug.as_deref(), all, process_start),
         Action::AppReset { slug } => {
             app_reset(&slug)?;
             Ok(0)
@@ -3718,6 +3744,7 @@ fn app_sync(
             comment: entry.comment,
             snapshot: snap_name.clone(),
             exec: entry.exec,
+            workdir: entry.workdir,
             terminal: entry.terminal,
             gui: !entry.terminal,
             net: true,
@@ -3822,6 +3849,7 @@ fn app_add(
         comment: None,
         snapshot: snap_name,
         exec: command,
+        workdir: None,
         terminal,
         gui,
         net,
@@ -3892,6 +3920,7 @@ fn app_list() -> io::Result<()> {
 fn app_launch(
     slug: &str,
     args: &[String],
+    opts: cowsh_sdk::AppLaunchOptions,
     process_start: Instant,
 ) -> Result<u8, Box<dyn std::error::Error>> {
     let store = Store::open()?;
@@ -3907,13 +3936,19 @@ fn app_launch(
     } else {
         None
     };
-    let plan = cowsh_sdk::app::build_app_launch_plan(&store, &spec, host_home.as_deref(), args)?;
+    let plan = cowsh_sdk::app::build_app_launch_plan_with_options(
+        &store,
+        &spec,
+        host_home.as_deref(),
+        args,
+        &opts,
+    )?;
     let mount = plan.mount.map(|m| VolumeMount {
         host_path: m.host_path,
         guest_path: m.guest_path,
         read_only: m.read_only,
     });
-    run_guest(
+    let code = run_guest(
         Some(&spec.snapshot),
         Some(plan.command),
         false,
@@ -3931,7 +3966,190 @@ fn app_launch(
         None,
         false,
         process_start,
-    )
+    )?;
+    if code != 0 && spec.gui {
+        eprintln!("\ncowsh: `{}` exited with status {code}.", spec.slug);
+        if let Ok(Some(log_tail)) = cowsh_sdk::app::read_app_log(&store, &spec.slug, 40) {
+            for hint in cowsh_sdk::app::analyze_app_failure_hints(&log_tail, &spec.slug) {
+                eprintln!("  hint: {hint}");
+            }
+        }
+        eprintln!("  diagnose: cowsh app doctor {}", spec.slug);
+        eprintln!("  repair:   cowsh app repair {}", spec.slug);
+        eprintln!("  try X11:  cowsh app launch {} --x11", spec.slug);
+        eprintln!("  logs:     cowsh app logs {}", spec.slug);
+    }
+    Ok(code)
+}
+
+fn app_doctor(slug: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let spec = cowsh_sdk::app::resolve_app(&store, slug)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("app `{slug}` is not registered; see `cowsh app list`"),
+        )
+    })?;
+    ensure_disk_snapshot_compat(&store, &spec.snapshot)?;
+    println!("App: {} ({})", spec.name, spec.slug);
+    println!("Snapshot: {}", spec.snapshot);
+    println!("Bundle: {}", spec.bundle_path.display());
+    println!(
+        "Mode: {}, state: {}",
+        if spec.terminal {
+            "terminal"
+        } else if spec.gui {
+            "gui"
+        } else {
+            "headless"
+        },
+        if spec.persist {
+            "persistent"
+        } else {
+            "ephemeral"
+        }
+    );
+    if let Some(ref wd) = spec.workdir {
+        println!("Workdir: {wd}");
+    }
+    let sdk = Cowsh::with_home(store.root());
+    let out = sdk.exec(
+        &spec.snapshot,
+        &cowsh_sdk::app::build_app_doctor_command(&spec),
+        &cowsh_sdk::ExecOptions::default(),
+    )?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    if let Some(log_tail) = cowsh_sdk::app::read_app_log(&store, &spec.slug, 30)? {
+        let hints = cowsh_sdk::app::analyze_app_failure_hints(&log_tail, &spec.slug);
+        if !hints.is_empty() {
+            println!("=== Hints from launch.log ===");
+            for hint in hints {
+                println!("  - {hint}");
+            }
+        }
+    }
+    println!("\nNext steps:");
+    println!(
+        "  cowsh app repair {}            (install missing GUI runtime deps)",
+        spec.slug
+    );
+    println!(
+        "  cowsh app launch {} --x11 -v   (test Xwayland fallback with verbose output)",
+        spec.slug
+    );
+    println!(
+        "  cowsh app logs {}              (inspect recent launch.log)",
+        spec.slug
+    );
+    Ok(())
+}
+
+fn app_logs(slug: &str, lines: usize, clear: bool) -> io::Result<()> {
+    let store = Store::open()?;
+    let spec = cowsh_sdk::app::resolve_app(&store, slug)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("app `{slug}` is not registered; see `cowsh app list`"),
+        )
+    })?;
+    if clear {
+        let removed = cowsh_sdk::app::clear_app_log(&store, &spec.slug)?;
+        if removed {
+            println!("Cleared launch log for `{}`", spec.slug);
+        } else {
+            println!("No launch log existed for `{}`", spec.slug);
+        }
+        return Ok(());
+    }
+    match cowsh_sdk::app::read_app_log(&store, &spec.slug, lines)? {
+        Some(content) if !content.trim().is_empty() => {
+            let path = cowsh_sdk::app::app_log_path(&store, &spec.slug)?;
+            println!("=== {} (last {lines} lines) ===", path.display());
+            println!("{content}");
+        }
+        _ => {
+            println!(
+                "No launch log recorded for `{}` yet. Launch from Spotlight/Applications or run `cowsh app launch {} -v`.",
+                spec.slug, spec.slug
+            );
+        }
+    }
+    Ok(())
+}
+
+fn app_repair(
+    slug: Option<&str>,
+    all: bool,
+    process_start: Instant,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let store = Store::open()?;
+    let mut snapshots: Vec<String> = Vec::new();
+    if all {
+        for app in cowsh_sdk::app::list_apps(&store)? {
+            if !snapshots.contains(&app.snapshot) {
+                snapshots.push(app.snapshot);
+            }
+        }
+        if snapshots.is_empty() {
+            println!("No registered apps to repair.");
+            return Ok(0);
+        }
+    } else if let Some(slug) = slug {
+        let spec = cowsh_sdk::app::resolve_app(&store, slug)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("app `{slug}` is not registered; see `cowsh app list`"),
+            )
+        })?;
+        snapshots.push(spec.snapshot);
+    }
+
+    let repair_cmd = cowsh_sdk::app::build_gui_runtime_repair_command().to_owned();
+    for snap in &snapshots {
+        ensure_disk_snapshot_compat(&store, snap)?;
+        println!(
+            "Repairing GUI runtime dependencies (Xwayland, D-Bus, Mesa software GL, fonts, machine-id) in snapshot `{snap}`..."
+        );
+        let code = run_guest(
+            Some(snap),
+            Some(repair_cmd.clone()),
+            false,
+            None,
+            None,
+            None,
+            false,
+            true,
+            128,
+            1,
+            true,
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+            process_start,
+        )?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+
+    // Refresh existing macOS .app launcher scripts so they pick up the latest crash alert & logging.
+    let cowsh_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cowsh"));
+    for app in cowsh_sdk::app::list_apps(&store)? {
+        if snapshots.contains(&app.snapshot) {
+            let _ = cowsh_sdk::app::install_app(&store, app, &cowsh_bin);
+        }
+    }
+    println!("GUI runtime repair complete.");
+    Ok(0)
 }
 
 fn app_reset(slug: &str) -> io::Result<()> {
@@ -3989,27 +4207,28 @@ fn app_remove(slug: Option<&str>, all: bool) -> io::Result<()> {
 fn build_pkg_install_command(manager: PkgManager, packages: &[String]) -> String {
     let quoted: Vec<String> = packages.iter().map(|p| shell_single_quote(p)).collect();
     let pkg_list = quoted.join(" ");
+    let machine_id_init = "(if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true; mkdir -p /var/lib/dbus 2>/dev/null || true; ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi)";
     match manager {
         PkgManager::Apt => format!(
             "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y {pkg_list} \
-            && (apt-get install -y --no-install-recommends ca-certificates fonts-noto-core fonts-noto-color-emoji librsvg2-bin >/dev/null 2>&1 || true) \
+            && {machine_id_init} \
+            && (apt-get install -y --no-install-recommends xwayland dbus-x11 ca-certificates fonts-noto-core fonts-noto-color-emoji hicolor-icon-theme xdg-utils libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 librsvg2-bin >/dev/null 2>&1 || true) \
             && (if dpkg-query -W -f='${{Status}}\\n' 'libqt5gui5*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qtwayland5 >/dev/null 2>&1 || true; fi) \
-            && (if dpkg-query -W -f='${{Status}}\\n' 'libqt6gui6*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qt6-wayland >/dev/null 2>&1 || true; fi) \
-            && (if dpkg-query -W -f='${{Status}}\\n' 'libsdl2-*' 'libgl1*' 'libglx*' 'libopengl0*' 'libegl*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgles2 >/dev/null 2>&1 || true; fi)"
+            && (if dpkg-query -W -f='${{Status}}\\n' 'libqt6gui6*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qt6-wayland >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Apk => format!(
             "apk update && apk add --no-cache {pkg_list} \
-            && (apk add --no-cache ca-certificates bash font-noto font-noto-indic font-noto-arabic font-noto-emoji rsvg-convert >/dev/null 2>&1 || true) \
+            && {machine_id_init} \
+            && (apk add --no-cache xwayland dbus dbus-x11 ca-certificates bash font-noto font-noto-indic font-noto-arabic font-noto-emoji hicolor-icon-theme xdg-utils mesa-dri-gallium mesa-egl mesa-gles rsvg-convert >/dev/null 2>&1 || true) \
             && (if apk info -e qt5-qtbase-x11 >/dev/null 2>&1 || apk info -e qt5-qtbase >/dev/null 2>&1; then apk add --no-cache qt5-qtwayland >/dev/null 2>&1 || true; fi) \
-            && (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland >/dev/null 2>&1 || true; fi) \
-            && (if apk info -e sdl2 >/dev/null 2>&1 || apk info -e mesa-gl >/dev/null 2>&1; then apk add --no-cache mesa-egl mesa-gles mesa-dri-gallium >/dev/null 2>&1 || true; fi)"
+            && (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Dnf => format!(
             "dnf install -y {pkg_list} \
-            && (dnf install -y google-noto-sans-fonts google-noto-emoji-color-fonts librsvg2-tools >/dev/null 2>&1 || true) \
+            && {machine_id_init} \
+            && (dnf install -y xorg-x11-server-Xwayland dbus-x11 ca-certificates google-noto-sans-fonts google-noto-emoji-color-fonts hicolor-icon-theme xdg-utils mesa-dri-drivers mesa-libEGL mesa-libGLES librsvg2-tools >/dev/null 2>&1 || true) \
             && (if rpm -q qt5-qtbase-gui >/dev/null 2>&1; then dnf install -y qt5-qtwayland >/dev/null 2>&1 || true; fi) \
-            && (if rpm -q qt6-qtbase-gui >/dev/null 2>&1; then dnf install -y qt6-qtwayland >/dev/null 2>&1 || true; fi) \
-            && (if rpm -q SDL2 >/dev/null 2>&1 || rpm -q mesa-libGL >/dev/null 2>&1; then dnf install -y mesa-libEGL mesa-libGLES mesa-dri-drivers >/dev/null 2>&1 || true; fi)"
+            && (if rpm -q qt6-qtbase-gui >/dev/null 2>&1; then dnf install -y qt6-qtwayland >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Flatpak => format!(
             "if ! command -v flatpak >/dev/null 2>&1; then \
@@ -4205,6 +4424,7 @@ fn pkg_install(
             comment: entry.comment,
             snapshot: snap_name.clone(),
             exec: entry.exec,
+            workdir: entry.workdir,
             terminal: entry.terminal,
             gui: !entry.terminal,
             net: true,
@@ -4237,6 +4457,19 @@ fn pkg_install(
                 first.slug
             );
         }
+        println!("\nIf an app fails to open:");
+        println!(
+            "  cowsh app doctor {}          (check missing libs & GUI runtime)",
+            first.slug
+        );
+        println!(
+            "  cowsh app repair {}          (install Xwayland, D-Bus, Mesa GL)",
+            first.slug
+        );
+        println!(
+            "  cowsh app launch {} --x11    (force Xwayland fallback)",
+            first.slug
+        );
     }
     Ok(0)
 }

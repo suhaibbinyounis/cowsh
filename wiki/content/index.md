@@ -48,9 +48,16 @@ Prefer a visual interface? `Cowsh.app` is a native SwiftUI Control Center and me
 - **Build locally (recommended, zero macOS warning):** `git clone` the repo and run `make build && ./macos/build.sh --install`.
 - **Prebuilt `.dmg` (no Rust/Homebrew required):** Download **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) and drag `Cowsh.app` to `Applications`. *Note: because `Cowsh.app` is open-source and ad-hoc signed (not Apple-notarized), macOS Gatekeeper will show an "Apple could not verify Cowsh.app" alert on first launch — allow it once via **System Settings → Privacy & Security → Open Anyway** or `xattr -cr /Applications/Cowsh.app`.*
 
-![Cowsh Control Center Overview showing live CPU, RAM, APFS disk footprint, and warm pools](./assets/app-overview.png)
-
-![Cowsh Snapshots and 12 built-in ARM64 Linux distros gallery](./assets/app-snapshots.png)
+<div class="screenshot-grid">
+  <figure class="screenshot-card">
+    <img src="./assets/app-overview.png" alt="Cowsh Control Center Overview showing live CPU, RAM, APFS disk footprint, and warm pools" loading="lazy" decoding="async">
+    <figcaption><strong>Control Center Overview</strong>Live CPU, RAM, APFS disk footprint, and warm pool controls.</figcaption>
+  </figure>
+  <figure class="screenshot-card">
+    <img src="./assets/app-snapshots.png" alt="Cowsh Snapshots and 12 built-in ARM64 Linux distros gallery" loading="lazy" decoding="async">
+    <figcaption><strong>Snapshots &amp; 12 Linux Distros</strong>Visual ARM64 distro presets, OCI images, branching, and repair.</figcaption>
+  </figure>
+</div>
 
 See all app screenshots and details in [Mounts, Shims, IDE & Cowsh.app](./macos-integration.md) or [Install & Setup](./install.md).
 

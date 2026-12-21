@@ -62,30 +62,31 @@ cowsh snapshot rm <name>
 
 ### App fails to open or closes immediately from Spotlight / Finder
 
-When launched from Finder or Spotlight (no TTY attached), `cowsh` writes the guest app's stdout and stderr to `~/.cowsh/apps/<slug>/launch.log`:
+When launched from Finder or Spotlight (no TTY attached), `cowsh` writes stdout/stderr to `~/.cowsh/apps/<slug>/launch.log` and displays a native macOS alert with the error tail if the app exits immediately. Run the built-in diagnostics and auto-repair tools:
 
 ```bash
-# Inspect the app's launch log
-cat ~/.cowsh/apps/<slug>/launch.log
+# 1. Inspect executable, missing shared libraries, Xwayland, D-Bus, Mesa GL, and log hints
+cowsh app doctor <slug>
 
-# Or launch from your terminal to watch live output directly
-cowsh app launch <slug>
+# 2. Install missing GUI runtime dependencies (Xwayland, dbus-x11, Mesa GL, Qt Wayland, fonts, machine-id)
+cowsh app repair <slug>
+# Or repair every snapshot used by your installed apps:
+cowsh app repair --all
+
+# 3. View or clear the recorded launch log
+cowsh app logs <slug>
+cowsh app logs <slug> --clear
+
+# 4. Retry with explicit runtime overrides + verbose output
+cowsh app launch <slug> --x11 -v
+cowsh app launch <slug> --no-sandbox --software-gl -v
 ```
+
+You can also click the **`…`** menu on any installed app card inside **`Cowsh.app`** to run **Diagnose**, **Repair GUI Runtime**, **View Launch Log**, or **Launch with X11 / --no-sandbox** without opening a terminal.
 
 ### Qt error: `Could not find the Qt platform plugin "wayland"`
 
-`cowsh` automatically installs Qt5/Qt6 Wayland plugins when installing Qt apps (`v0.10.0+`). If you installed an app on an older snapshot or installed Qt manually inside a shell, install the Wayland plugin package for your distro:
-
-```bash
-# Debian / Ubuntu
-cowsh apt install qtwayland5 qt6-wayland
-
-# Alpine
-cowsh apk install qt5-qtwayland qt6-qtwayland
-
-# Fedora
-cowsh dnf install qt5-qtwayland qt6-qtwayland
-```
+`cowsh` automatically enables `QT_QPA_PLATFORM='wayland;xcb'` and installs Qt5/Qt6 Wayland plugins + `Xwayland` during `cowsh apt|apk|dnf install`. On older snapshots or manually installed Qt apps, run `cowsh app repair <slug>` (or install `qtwayland5`/`qt6-wayland` for Debian/Ubuntu, `qt5-qtwayland`/`qt6-qtwayland` for Alpine/Fedora).
 
 ### Corrupted app profile or stuck settings
 

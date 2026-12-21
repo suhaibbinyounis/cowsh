@@ -150,8 +150,12 @@ cowsh apk install firefox --ephemeral
 open "/Applications/KolourPaint.app"
 cowsh app launch kolourpaint
 
-# List installed apps, wipe saved per-app state, or uninstall cleanly
+# List installed apps, diagnose/repair GUI issues, view logs, or uninstall cleanly
 cowsh app list
+cowsh app doctor firefox
+cowsh app repair firefox            # installs Xwayland, D-Bus, Mesa GL, Qt Wayland, fonts & machine-id
+cowsh app logs firefox              # view ~/.cowsh/apps/<slug>/launch.log
+cowsh app launch firefox --x11      # force Xwayland (--wayland, --no-sandbox, --software-gl, -v)
 cowsh app reset firefox
 cowsh apt remove kolourpaint
 ```

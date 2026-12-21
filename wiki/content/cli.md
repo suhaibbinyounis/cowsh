@@ -23,7 +23,7 @@ related:
 | `cowsh shim <subcmd>` | Create transparent macOS `PATH` shims for Linux tools (`add`, `list`, `rm`, `path`) |
 | `cowsh ide <subcmd>` | Launch Remote-SSH IDE bridges with live `virtio-fs` mounts (`up`, `list`, `down`, `ssh-config`) |
 | `cowsh apt\|apk\|dnf\|flatpak <subcmd>` | One-command Linux app installer (`install`, `remove`, `search`) with auto-provisioned snapshots, real `.icns` icons in `/Applications`, and `--persist` / `--ephemeral` state |
-| `cowsh app <subcmd>` | Manage Spotlight-indexable macOS `.app` launchers for Linux GUI & terminal apps (`sync`, `add`, `list`, `launch`, `reset`, `rm`) |
+| `cowsh app <subcmd>` | Manage Spotlight-indexable macOS `.app` launchers for Linux GUI & terminal apps (`sync`, `add`, `list`, `launch`, `doctor`, `logs`, `repair`, `reset`, `rm`) |
 | `cowsh disk <subcmd>` | Manage sparse `ext4` disks (`create`, `import`, `resize`, `discard`) |
 | `cowsh diff <base> <clone>` | Diff a session's CoW disk against its parent snapshot |
 | `cowsh pool <subcmd>` | Manage the pre-warmed worker pool (`start`, `stop`, `status`, `exec`) |

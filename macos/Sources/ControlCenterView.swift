@@ -26,6 +26,8 @@ private final class ControlCenterViewState: ObservableObject {
     @Published var shellOptionsSnapshot: String? = nil
     @Published var showShellOptionsSheet = false
     @Published var snapshotToInspect: SnapshotInfo? = nil
+    @Published var appToDiagnose: LinuxAppInfo? = nil
+    @Published var appDiagnosticsInitialMode: String = "doctor"
     @Published var showAddShimSheet = false
     @Published var showStartIdeSheet = false
     @Published var showAddCustomAppSheet = false
@@ -317,6 +319,9 @@ struct ControlCenterView: View {
         }
         .sheet(isPresented: $ui.showAddCustomAppSheet) {
             AddCustomAppSheet(store: store)
+        }
+        .sheet(item: $ui.appToDiagnose) { app in
+            AppDiagnosticsSheet(store: store, app: app, initialMode: ui.appDiagnosticsInitialMode)
         }
         .alert("Remove Snapshot?", isPresented: Binding(
             get: { ui.snapshotToDelete != nil },
@@ -1327,11 +1332,53 @@ struct ControlCenterView: View {
                                     .controlSize(.small)
                                 }
 
-                                Button("Reset") {
-                                    Task { await store.resetApp(app.slug) }
+                                Menu {
+                                    Button {
+                                        Task { await store.launchApp(app, extraArgs: ["--x11"]) }
+                                    } label: {
+                                        Label("Launch with X11 (Xwayland)", systemImage: "display")
+                                    }
+                                    Button {
+                                        Task { await store.launchApp(app, extraArgs: ["--no-sandbox"]) }
+                                    } label: {
+                                        Label("Launch with --no-sandbox", systemImage: "shield.slash")
+                                    }
+                                    Button {
+                                        Task { await store.launchApp(app, extraArgs: ["--x11", "--software-gl"]) }
+                                    } label: {
+                                        Label("Launch with X11 + Software GL", systemImage: "cpu")
+                                    }
+                                    Divider()
+                                    Button {
+                                        ui.appDiagnosticsInitialMode = "doctor"
+                                        ui.appToDiagnose = app
+                                    } label: {
+                                        Label("Diagnose App…", systemImage: "stethoscope")
+                                    }
+                                    Button {
+                                        ui.appDiagnosticsInitialMode = "logs"
+                                        ui.appToDiagnose = app
+                                    } label: {
+                                        Label("View Launch Log…", systemImage: "doc.text.magnifyingglass")
+                                    }
+                                    Button {
+                                        Task { await store.repairApp(app) }
+                                    } label: {
+                                        Label("Repair GUI Runtime", systemImage: "wrench.and.screwdriver")
+                                    }
+                                    Divider()
+                                    Button {
+                                        Task { await store.resetApp(app.slug) }
+                                    } label: {
+                                        Label("Reset Saved State", systemImage: "arrow.counterclockwise")
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis.circle")
                                 }
-                                .buttonStyle(.bordered)
+                                .menuStyle(.borderedButton)
                                 .controlSize(.small)
+                                .fixedSize()
+                                .help("Launch options, diagnostics, logs & repair for \(app.name)")
 
                                 Button(role: .destructive) {
                                     Task { await store.removeApp(app.slug) }
@@ -2611,5 +2658,134 @@ struct QuickFixRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+    }
+}
+
+@MainActor
+private final class AppDiagnosticsState: ObservableObject {
+    @Published var mode: String
+    @Published var output: String = "Running diagnostics…"
+    @Published var isLoading: Bool = true
+
+    init(initialMode: String) {
+        self.mode = initialMode
+    }
+}
+
+private struct AppDiagnosticsSheet: View {
+    @ObservedObject var store: CowshStore
+    let app: LinuxAppInfo
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var state: AppDiagnosticsState
+
+    init(store: CowshStore, app: LinuxAppInfo, initialMode: String) {
+        self.store = store
+        self.app = app
+        _state = StateObject(wrappedValue: AppDiagnosticsState(initialMode: initialMode))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                AppBundleIconView(bundlePath: app.bundlePath, isGui: app.isGui, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(app.name) Diagnostics")
+                        .font(.title3.weight(.semibold))
+                    Text("slug: \(app.slug) · snapshot: \(app.snapshot)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("", selection: $state.mode) {
+                    Text("Doctor").tag("doctor")
+                    Text("Launch Log").tag("logs")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+            }
+
+            ScrollView {
+                if state.isLoading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(state.mode == "doctor" ? "Checking executable, shared libraries, Xwayland, D-Bus, and Mesa GL…" : "Reading launch.log…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                } else {
+                    Text(state.output)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 280, maxHeight: 380)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        await store.repairApp(app)
+                        await reload()
+                    }
+                } label: {
+                    Label("Repair GUI Runtime", systemImage: "wrench.and.screwdriver")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isLoading)
+
+                Button {
+                    Task { await store.launchApp(app, extraArgs: ["--x11"]) }
+                } label: {
+                    Label("Launch with X11", systemImage: "display")
+                }
+                .buttonStyle(.bordered)
+
+                if state.mode == "logs" {
+                    Button("Clear Log") {
+                        Task {
+                            await store.clearAppLog(app)
+                            await reload()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await reload() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .disabled(state.isLoading)
+
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 640)
+        .task {
+            await reload()
+        }
+        .onChange(of: state.mode) { _ in
+            Task { await reload() }
+        }
+    }
+
+    private func reload() async {
+        state.isLoading = true
+        if state.mode == "doctor" {
+            state.output = await store.diagnoseApp(app)
+        } else {
+            state.output = await store.readAppLog(app)
+        }
+        state.isLoading = false
     }
 }

@@ -2665,7 +2665,25 @@ fn try_start_xwayland(chroot_rootfs: bool) -> (Option<Child>, Option<String>) {
         }
     }
     match cmd.spawn() {
-        Ok(child) => (Some(child), Some(":0".to_owned())),
+        Ok(mut child) => {
+            let sock_path = if chroot_rootfs {
+                Path::new("/mnt/tmp/.X11-unix/X0")
+            } else {
+                Path::new("/tmp/.X11-unix/X0")
+            };
+            // Wait up to 500ms for Xwayland to create its X0 socket so X11-only apps
+            // launched immediately afterward do not hit "Cannot open display :0".
+            for _ in 0..50 {
+                if sock_path.exists() {
+                    break;
+                }
+                if let Ok(Some(_)) = child.try_wait() {
+                    return (None, None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (Some(child), Some(":0".to_owned()))
+        }
         Err(_) => (None, None),
     }
 }

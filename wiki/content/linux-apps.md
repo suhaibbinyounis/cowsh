@@ -81,13 +81,19 @@ cowsh apk remove firefox remmina
 # Sync .desktop apps already installed inside a snapshot, or add a custom command
 cowsh app sync debian --prune
 cowsh app add "weston-terminal" --name "Linux Terminal" -d debian
+
+# Diagnose, repair missing GUI runtime deps, view logs, or override launch backend
+cowsh app doctor firefox
+cowsh app repair firefox            # or: cowsh app repair --all
+cowsh app logs firefox -n 80        # or: cowsh app logs firefox --clear
+cowsh app launch firefox --x11      # force Xwayland (--wayland, --no-sandbox, --software-gl, -v)
 ```
 
 > [!NOTE]
 > **Safe `/Applications` cleanup:** Every `cowsh`-generated `.app` bundle embeds a `# cowsh-app v1` marker in `Contents/MacOS/launcher`. `cowsh app rm`, `cowsh <pm> remove`, and `cowsh uninstall` strictly verify that marker and never modify or delete non-`cowsh` applications in `/Applications`.
 
 > [!TIP]
-> **Debugging a launch issue:** When an app is opened from Finder or Spotlight (non-TTY), `cowsh` captures stdout and stderr in `~/.cowsh/apps/<slug>/launch.log`. You can also run `cowsh app launch <slug>` in a terminal to see live output directly.
+> **Built-in GUI compatibility & crash alerts:** `cowsh` automatically configures Wayland-to-X11 fallback (`GDK_BACKEND=wayland,x11`, `QT_QPA_PLATFORM='wayland;xcb'`, `SDL_VIDEODRIVER=wayland,x11`), Mesa software GL (`llvmpipe`/`cairo`/WebKit/Qt/Electron), D-Bus (`dbus-run-session`), `/etc/machine-id`, `.desktop` `Path=` working directories, Chromium/Electron `--no-sandbox`, and VLC root fallback. If an app launched from Spotlight or Finder exits immediately with an error, macOS shows a crash dialog with the log tail and recovery commands — or open the `…` menu on any app card in **`Cowsh.app`** for one-click **Diagnose**, **Repair GUI Runtime**, **View Launch Log**, or **Launch with X11**.
 
 ## One-Off `--gui` Sessions
 

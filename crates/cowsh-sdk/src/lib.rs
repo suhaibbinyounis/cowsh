@@ -9,7 +9,7 @@ pub mod pool;
 pub mod shim;
 pub mod store;
 
-pub use app::{AppSpec, DEFAULT_APP_GUEST_HOME, DesktopEntry};
+pub use app::{AppBackend, AppLaunchOptions, AppSpec, DEFAULT_APP_GUEST_HOME, DesktopEntry};
 pub use cowfile::{BuildStep, Cowfile, CowfileRuntime, CowfileStage, ResolvedBase};
 pub use gui::GuiHost;
 pub use ide::{DEFAULT_IDE_GUEST_DIR, DEFAULT_IDE_GUEST_PORT, IdeSession};

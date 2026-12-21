@@ -631,6 +631,116 @@ kbd {
   font-weight: 600;
 }
 
+.article-body img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 22px auto;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+  background: var(--surface);
+  cursor: zoom-in;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.article-body img:hover {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2);
+}
+
+.screenshot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  margin: 22px 0 26px;
+}
+
+.screenshot-card {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.screenshot-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.15);
+  border-color: var(--accent, var(--border));
+}
+
+.screenshot-card img {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.screenshot-card img:hover {
+  box-shadow: none;
+}
+
+.screenshot-card figcaption {
+  padding: 11px 14px;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.screenshot-card figcaption strong {
+  display: block;
+  color: var(--text-strong);
+  font-size: 0.88rem;
+  margin-bottom: 2px;
+}
+
+.img-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(10, 12, 16, 0.86);
+  backdrop-filter: blur(6px);
+  cursor: zoom-out;
+}
+
+.img-lightbox[hidden] {
+  display: none;
+}
+
+.img-lightbox img {
+  max-width: min(1280px, 94vw);
+  max-height: 82vh;
+  width: auto;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.img-lightbox-caption {
+  margin-top: 12px;
+  max-width: 780px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
 .heading-anchor {
   margin-left: 8px;
   font-weight: 400;
@@ -1514,7 +1624,8 @@ tbody tr:hover {
   }
   .feature-grid,
   .portal-grid,
-  .page-pager {
+  .page-pager,
+  .screenshot-grid {
     grid-template-columns: 1fr;
   }
   .flow-steps {

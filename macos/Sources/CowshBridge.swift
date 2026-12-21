@@ -1792,20 +1792,22 @@ final class CowshStore: ObservableObject {
 
     // MARK: - Linux Apps Controls
 
-    func launchApp(_ app: LinuxAppInfo) async {
+    func launchApp(_ app: LinuxAppInfo, extraArgs: [String] = []) async {
         guard let binary = cowshPath else {
             showToast("cowsh binary not found", isError: true)
             return
         }
 
-        let entry = CommandLogEntry(command: "cowsh app launch \(app.slug)", output: "Launching \(app.name)...", exitCode: nil, isRunning: true)
+        let cliArgs = ["app", "launch", app.slug] + extraArgs
+        let displayCmd = "cowsh " + cliArgs.joined(separator: " ")
+        let entry = CommandLogEntry(command: displayCmd, output: "Launching \(app.name)...", exitCode: nil, isRunning: true)
         logs.insert(entry, at: 0)
         showToast("Launching \(app.name)...")
 
         // Launch detached so Control Center stays responsive, while capturing any early crash/exit errors
         Task {
             let started = Date()
-            let res = await ProcessRunner.run(executable: binary, arguments: ["app", "launch", app.slug])
+            let res = await ProcessRunner.run(executable: binary, arguments: cliArgs)
             let elapsed = Date().timeIntervalSince(started)
 
             if let idx = logs.firstIndex(where: { $0.id == entry.id }) {
@@ -1819,11 +1821,7 @@ final class CowshStore: ObservableObject {
                     .split(separator: "\n")
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .first(where: { !$0.isEmpty }) ?? "Exited with code \(res.exitCode)"
-                if firstErrorLine.lowercased().contains("not supposed to be run as root") {
-                    showToast("\(app.name) refuses to run as root in Linux. Try mpv or native macOS version.", isError: true)
-                } else {
-                    showToast("\(app.name) failed to open: \(firstErrorLine)", isError: true)
-                }
+                showToast("\(app.name) failed to open: \(firstErrorLine). Try Diagnose or Repair.", isError: true)
             }
             await refreshTelemetry()
         }
@@ -1832,6 +1830,45 @@ final class CowshStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             await refreshTelemetry()
         }
+    }
+
+    func diagnoseApp(_ app: LinuxAppInfo) async -> String {
+        guard let binary = cowshPath else {
+            return "cowsh binary not found."
+        }
+        let res = await ProcessRunner.run(executable: binary, arguments: ["app", "doctor", app.slug])
+        let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.isEmpty ? "Diagnostics exited with status \(res.exitCode)." : out
+    }
+
+    func repairApp(_ app: LinuxAppInfo) async {
+        let res = await runCowsh(
+            key: "app:repair:\(app.slug)",
+            title: "Repairing GUI runtime for \(app.name)",
+            kind: .appAction,
+            arguments: ["app", "repair", app.slug]
+        )
+        if res?.exitCode == 0 {
+            showToast("Repaired GUI runtime for \(app.name)")
+        }
+    }
+
+    func readAppLog(_ app: LinuxAppInfo, lines: Int = 120) async -> String {
+        guard let binary = cowshPath else {
+            return "cowsh binary not found."
+        }
+        let res = await ProcessRunner.run(
+            executable: binary,
+            arguments: ["app", "logs", app.slug, "--lines", "\(lines)"]
+        )
+        let out = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.isEmpty ? "No launch log recorded yet." : out
+    }
+
+    func clearAppLog(_ app: LinuxAppInfo) async {
+        guard let binary = cowshPath else { return }
+        _ = await ProcessRunner.run(executable: binary, arguments: ["app", "logs", app.slug, "--clear"])
+        showToast("Cleared launch log for \(app.name)")
     }
 
     func resetApp(_ slug: String) async {

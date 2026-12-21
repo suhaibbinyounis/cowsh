@@ -99,13 +99,24 @@ cowsh ide down --all
 
 ### Screenshots
 
-![Cowsh Control Center Overview — Live telemetry, memory cleanup, and warm pools](../assets/app-overview.png)
-
-![Cowsh Snapshots & 12 Built-In ARM64 Linux Distros](../assets/app-snapshots.png)
-
-![Cowsh Linux App Store — Search, ARM64 compatibility check, and featured apps](../assets/app-store.png)
-
-![Cowsh Build & Matrix — Parallel multi-distro test runner, Cowfile builder, and MCP setup](../assets/app-powertools.png)
+<div class="screenshot-grid">
+  <figure class="screenshot-card">
+    <img src="../assets/app-overview.png" alt="Cowsh Control Center Overview — Live telemetry, memory cleanup, and warm pools" loading="lazy" decoding="async">
+    <figcaption><strong>Control Center Overview</strong>Live telemetry, memory cleanup, running VMs, and warm pools.</figcaption>
+  </figure>
+  <figure class="screenshot-card">
+    <img src="../assets/app-snapshots.png" alt="Cowsh Snapshots & 12 Built-In ARM64 Linux Distros" loading="lazy" decoding="async">
+    <figcaption><strong>Snapshots &amp; 12 Built-In Distros</strong>Create, inspect, branch, resize, and repair ARM64 Linux snapshots.</figcaption>
+  </figure>
+  <figure class="screenshot-card">
+    <img src="../assets/app-store.png" alt="Cowsh Linux App Store — Search, ARM64 compatibility check, and featured apps" loading="lazy" decoding="async">
+    <figcaption><strong>Linux App Store</strong>Search apt/apk/dnf/flatpak, pre-check ARM64 support, diagnose, and repair apps.</figcaption>
+  </figure>
+  <figure class="screenshot-card">
+    <img src="../assets/app-powertools.png" alt="Cowsh Build & Matrix — Parallel multi-distro test runner, Cowfile builder, and MCP setup" loading="lazy" decoding="async">
+    <figcaption><strong>Build, Matrix &amp; MCP</strong>Run multi-distro test matrices, build Cowfiles, and configure MCP clients.</figcaption>
+  </figure>
+</div>
 
 Build and install from the repository:
 

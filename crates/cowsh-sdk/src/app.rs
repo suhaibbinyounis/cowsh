@@ -31,6 +31,27 @@ const DESKTOP_SCAN_END: &str = "___COWSH_DESKTOP_END___";
 const ICON_B64_BEGIN: &str = "___COWSH_ICON_B64_BEGIN___";
 const ICON_B64_END: &str = "___COWSH_ICON_B64_END___";
 
+/// Display server backend preference when launching a Linux GUI app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppBackend {
+    /// Prefer Wayland with automatic fallback to Xwayland/X11.
+    #[default]
+    Auto,
+    /// Force native Wayland.
+    Wayland,
+    /// Force X11 via Xwayland (`DISPLAY=:0`, unsetting `WAYLAND_DISPLAY`).
+    X11,
+}
+
+/// Optional runtime overrides for `cowsh app launch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppLaunchOptions {
+    pub backend: AppBackend,
+    pub no_sandbox: bool,
+    pub software_gl: bool,
+    pub verbose: bool,
+}
+
 /// Parsed FreeDesktop `.desktop` application entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopEntry {
@@ -40,6 +61,8 @@ pub struct DesktopEntry {
     #[serde(default)]
     pub comment: Option<String>,
     pub exec: String,
+    #[serde(default)]
+    pub workdir: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
@@ -57,6 +80,8 @@ pub struct AppSpec {
     pub comment: Option<String>,
     pub snapshot: String,
     pub exec: String,
+    #[serde(default)]
+    pub workdir: Option<String>,
     #[serde(default)]
     pub terminal: bool,
     #[serde(default = "default_true")]
@@ -133,6 +158,38 @@ fn fallback_user_apps_dir() -> io::Result<PathBuf> {
 pub fn app_state_home(store: &Store, slug: &str) -> io::Result<PathBuf> {
     validate_app_slug(slug)?;
     Ok(store.apps_dir().join(slug).join("home"))
+}
+
+/// Host path to a registered app's launch log (`$COWSH_HOME/apps/<slug>/launch.log`).
+pub fn app_log_path(store: &Store, slug: &str) -> io::Result<PathBuf> {
+    validate_app_slug(slug)?;
+    Ok(store.apps_dir().join(slug).join("launch.log"))
+}
+
+/// Reads up to the last `max_lines` lines from an app's `launch.log`.
+/// Returns `Ok(None)` if no log file exists yet.
+pub fn read_app_log(store: &Store, slug: &str, max_lines: usize) -> io::Result<Option<String>> {
+    let path = app_log_path(store, slug)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&path)?;
+    if max_lines == 0 {
+        return Ok(Some(content));
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Ok(Some(lines[start..].join("\n")))
+}
+
+/// Removes an app's `launch.log` if present. Returns `true` if a file was removed.
+pub fn clear_app_log(store: &Store, slug: &str) -> io::Result<bool> {
+    let path = app_log_path(store, slug)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    fs::remove_file(&path)?;
+    Ok(true)
 }
 
 /// Clears a registered app's persistent state directory (`$COWSH_HOME/apps/<slug>`).
@@ -260,6 +317,7 @@ pub fn parse_desktop_entry(filename: &str, content: &str) -> Option<DesktopEntry
     let mut name: Option<String> = None;
     let mut comment: Option<String> = None;
     let mut exec: Option<String> = None;
+    let mut workdir: Option<String> = None;
     let mut icon: Option<String> = None;
     let mut terminal = false;
     let mut no_display = false;
@@ -288,6 +346,7 @@ pub fn parse_desktop_entry(filename: &str, content: &str) -> Option<DesktopEntry
             "Name" if name.is_none() => name = Some(val.to_owned()),
             "Comment" if comment.is_none() => comment = Some(val.to_owned()),
             "Exec" => exec = Some(val.to_owned()),
+            "Path" if !val.is_empty() => workdir = Some(val.to_owned()),
             "Icon" => icon = Some(val.to_owned()),
             "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
             "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
@@ -326,6 +385,7 @@ pub fn parse_desktop_entry(filename: &str, content: &str) -> Option<DesktopEntry
         name,
         comment,
         exec: cleaned_exec,
+        workdir,
         icon,
         terminal,
         categories,
@@ -741,12 +801,33 @@ fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
                -e 'end run' \"'$COWSH_BIN' app launch {slug_quoted}\"\n"
         )
     } else {
+        let name_quoted = shell_single_quote(&spec.name);
+        let snap_quoted = shell_single_quote(&spec.snapshot);
         format!(
             "{header}\
              if [ ! -t 2 ]; then\n\
                LOG_DIR=\"${{COWSH_HOME:-$HOME/.cowsh}}/apps/{slug}\"\n\
+               LOG_FILE=\"$LOG_DIR/launch.log\"\n\
                mkdir -p \"$LOG_DIR\" 2>/dev/null || true\n\
-               exec >>\"$LOG_DIR/launch.log\" 2>&1\n\
+               printf '\\n=== [%s] launch %s (snapshot: %s) ===\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\" {name_quoted} {snap_quoted} >>\"$LOG_FILE\" 2>/dev/null || true\n\
+               START_TS=\"$(date +%s 2>/dev/null || echo 0)\"\n\
+               \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\" >>\"$LOG_FILE\" 2>&1\n\
+               RC=$?\n\
+               END_TS=\"$(date +%s 2>/dev/null || echo 0)\"\n\
+               ELAPSED=$((END_TS - START_TS))\n\
+               if [ \"$RC\" -ne 0 ] && [ \"$ELAPSED\" -lt 10 ]; then\n\
+                 TAIL=\"$(tail -n 12 \"$LOG_FILE\" 2>/dev/null | tr '\\r' ' ')\"\n\
+                 /usr/bin/osascript -e 'on run argv' \\\n\
+                   -e 'set appName to item 1 of argv' \\\n\
+                   -e 'set slug to item 2 of argv' \\\n\
+                   -e 'set rc to item 3 of argv' \\\n\
+                   -e 'set tailText to item 4 of argv' \\\n\
+                   -e 'set msg to appName & \" exited immediately (code \" & rc & \").\" & return & return & \"Try in Terminal:\" & return & \"  cowsh app doctor \" & slug & return & \"  cowsh app repair \" & slug & return & \"  cowsh app launch \" & slug & \" --x11\"' \\\n\
+                   -e 'if length of tailText > 0 then set msg to msg & return & return & \"Recent log:\" & return & tailText' \\\n\
+                   -e 'display dialog msg with title \"cowsh: \" & appName & \" failed to start\" buttons {{\"OK\"}} default button \"OK\" with icon caution' \\\n\
+                   -e 'end run' {name_quoted} {slug_quoted} \"$RC\" \"$TAIL\" >/dev/null 2>&1 || true\n\
+               fi\n\
+               exit \"$RC\"\n\
              fi\n\
              exec \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\"\n",
             slug = spec.slug
@@ -1085,14 +1166,89 @@ pub fn build_app_guest_command(
     cmd
 }
 
+fn exec_basename(exec: &str) -> Option<String> {
+    for tok in exec.split_whitespace() {
+        let trimmed = tok.trim_matches(|c| c == '"' || c == '\'');
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip leading `env` or `KEY=VAL` assignments in .desktop Exec lines.
+        if trimmed == "env" || (trimmed.contains('=') && !trimmed.starts_with('/')) {
+            continue;
+        }
+        let base = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed);
+        return Some(base.to_ascii_lowercase());
+    }
+    None
+}
+
+fn is_chromium_or_electron(bin: &str) -> bool {
+    matches!(
+        bin,
+        "chromium"
+            | "chromium-browser"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+            | "brave"
+            | "brave-browser"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "code"
+            | "code-insiders"
+            | "codium"
+            | "cursor"
+            | "obsidian"
+            | "discord"
+            | "slack"
+            | "spotify"
+            | "signal-desktop"
+            | "element-desktop"
+            | "electron"
+            | "vivaldi"
+            | "vivaldi-stable"
+            | "opera"
+            | "atom"
+            | "postman"
+            | "insomnia"
+            | "notion"
+    )
+}
+
+fn is_vlc_binary(bin: &str) -> bool {
+    matches!(bin, "vlc" | "cvlc" | "qvlc" | "svlc" | "nvlc" | "rvlc")
+}
+
 /// Builds the complete launch plan (guest shell command + VirtIO-fs mount) for `spec`,
-/// automatically configuring Wayland env vars, host timezone, and per-app persistent
-/// `$HOME` when `spec.persist` is enabled.
+/// automatically configuring Wayland/X11 fallback env vars, software GL, D-Bus, machine-id,
+/// root-safe Chromium/VLC workarounds, host timezone, and per-app persistent `$HOME`.
 pub fn build_app_launch_plan(
     store: &Store,
     spec: &AppSpec,
     host_home: Option<&Path>,
     raw_args: &[String],
+) -> io::Result<AppLaunchPlan> {
+    build_app_launch_plan_with_options(
+        store,
+        spec,
+        host_home,
+        raw_args,
+        &AppLaunchOptions::default(),
+    )
+}
+
+/// Builds the complete launch plan for `spec` with explicit runtime overrides (`--x11`,
+/// `--wayland`, `--no-sandbox`, `--software-gl`, `--verbose`).
+pub fn build_app_launch_plan_with_options(
+    store: &Store,
+    spec: &AppSpec,
+    host_home: Option<&Path>,
+    raw_args: &[String],
+    opts: &AppLaunchOptions,
 ) -> io::Result<AppLaunchPlan> {
     let mut mount: Option<HostMount> = None;
     let mut guest_app_home: Option<String> = None;
@@ -1124,8 +1280,37 @@ pub fn build_app_launch_plan(
 
     let mut setup_parts = vec!["export PATH=\"$PATH:/usr/local/games:/usr/games\"".to_owned()];
     if spec.gui {
+        match opts.backend {
+            AppBackend::Auto => {
+                setup_parts.push(
+                    "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland,x11 QT_QPA_PLATFORM='wayland;xcb' SDL_VIDEODRIVER=wayland,x11 ELECTRON_OZONE_PLATFORM_HINT=auto XDG_SESSION_TYPE=wayland".to_owned(),
+                );
+            }
+            AppBackend::Wayland => {
+                setup_parts.push(
+                    "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland XDG_SESSION_TYPE=wayland".to_owned(),
+                );
+            }
+            AppBackend::X11 => {
+                setup_parts.push(
+                    "unset WAYLAND_DISPLAY MOZ_ENABLE_WAYLAND; export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb SDL_VIDEODRIVER=x11 ELECTRON_OZONE_PLATFORM_HINT=x11 XDG_SESSION_TYPE=x11 DISPLAY=\"${DISPLAY:-:0}\"".to_owned(),
+                );
+            }
+        }
+    }
+    if spec.gui || opts.software_gl {
         setup_parts.push(
-            "export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland ELECTRON_OZONE_PLATFORM_HINT=wayland SDL_VIDEODRIVER=wayland XDG_SESSION_TYPE=wayland LIBGL_ALWAYS_SOFTWARE=1".to_owned(),
+            "export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe MESA_LOADER_DRIVER_OVERRIDE=llvmpipe GSK_RENDERER=cairo WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 QT_QUICK_BACKEND=software QT_XCB_GL_INTEGRATION=none ELECTRON_DISABLE_GPU=1 LIBVA_DRIVER_NAME=dummy".to_owned(),
+        );
+    }
+    if spec.gui {
+        // Ensure /etc/machine-id exists for D-Bus, GTK, Chromium, and Qt apps.
+        setup_parts.push(
+            "if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true; if [ -d /var/lib/dbus ] && [ ! -e /var/lib/dbus/machine-id ]; then ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi; fi".to_owned(),
+        );
+        // Wait briefly for Xwayland socket if DISPLAY is advertised so X11 apps don't race startup.
+        setup_parts.push(
+            "if [ -n \"${DISPLAY:-}\" ] && [ ! -S /tmp/.X11-unix/X0 ]; then _i=0; while [ \"$_i\" -lt 10 ] && [ ! -S /tmp/.X11-unix/X0 ]; do sleep 0.05 2>/dev/null || break; _i=$((_i + 1)); done; fi".to_owned(),
         );
     }
     if let Some(tz) = host_iana_timezone() {
@@ -1137,19 +1322,202 @@ pub fn build_app_launch_plan(
             "mkdir -p {q}/.config {q}/.local/share {q}/.cache && export HOME={q} XDG_CONFIG_HOME={q}/.config XDG_DATA_HOME={q}/.local/share XDG_CACHE_HOME={q}/.cache"
         ));
     }
+    if let Some(ref wd) = spec.workdir {
+        let trimmed = wd.trim();
+        if !trimmed.is_empty() {
+            setup_parts.push(format!(
+                "cd {} 2>/dev/null || true",
+                shell_single_quote(trimmed)
+            ));
+        }
+    }
 
-    let exec_cmd = build_app_guest_command(
+    let mut exec_cmd = build_app_guest_command(
         spec,
         if spec.mount_home { host_home } else { None },
         raw_args,
     );
-    let command = if setup_parts.is_empty() {
-        exec_cmd
+    let bin = exec_basename(&spec.exec);
+    let needs_no_sandbox = opts.no_sandbox || bin.as_deref().is_some_and(is_chromium_or_electron);
+    if needs_no_sandbox {
+        for flag in ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] {
+            if !exec_cmd.contains(flag) {
+                exec_cmd.push(' ');
+                exec_cmd.push_str(flag);
+            }
+        }
+    }
+
+    let is_vlc = bin.as_deref().is_some_and(is_vlc_binary);
+    if opts.verbose {
+        let cmd_q = shell_single_quote(&exec_cmd);
+        setup_parts.push(format!(
+            "echo \"[cowsh-app] WAYLAND_DISPLAY=${{WAYLAND_DISPLAY:-}} DISPLAY=${{DISPLAY:-}} GDK_BACKEND=${{GDK_BACKEND:-}} QT_QPA_PLATFORM=${{QT_QPA_PLATFORM:-}} HOME=${{HOME:-}}\" >&2; echo \"[cowsh-app] exec: \"{} >&2",
+            cmd_q
+        ));
+    }
+
+    let final_exec = if is_vlc {
+        let inner = shell_single_quote(&exec_cmd);
+        format!(
+            "if [ \"$(id -u 2>/dev/null || echo 1)\" = 0 ] && command -v su >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then chmod 755 /run/cowsh 2>/dev/null || true; chmod 666 /run/cowsh/wayland-0 2>/dev/null || true; exec su -s /bin/sh nobody -c {inner}; else exec {exec_cmd}; fi"
+        )
+    } else if spec.gui {
+        format!(
+            "if [ -z \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && command -v dbus-run-session >/dev/null 2>&1; then exec dbus-run-session -- {exec_cmd}; else exec {exec_cmd}; fi"
+        )
     } else {
-        format!("{}; exec {exec_cmd}", setup_parts.join("; "))
+        format!("exec {exec_cmd}")
+    };
+
+    let command = if setup_parts.is_empty() {
+        final_exec
+    } else {
+        format!("{}; {final_exec}", setup_parts.join("; "))
     };
 
     Ok(AppLaunchPlan { command, mount })
+}
+
+/// Builds a read-only diagnostic shell command to inspect why a registered app may fail to launch.
+pub fn build_app_doctor_command(spec: &AppSpec) -> String {
+    let bin = exec_basename(&spec.exec).unwrap_or_default();
+    let raw_first = spec
+        .exec
+        .split_whitespace()
+        .find(|t| {
+            let s = t.trim_matches(|c| c == '"' || c == '\'');
+            !s.is_empty() && s != "env" && (!s.contains('=') || s.starts_with('/'))
+        })
+        .unwrap_or("")
+        .trim_matches(|c| c == '"' || c == '\'');
+    let raw_first_q = shell_single_quote(raw_first);
+    let bin_q = shell_single_quote(&bin);
+    let exec_q = shell_single_quote(&spec.exec);
+    format!(
+        "export PATH=\"$PATH:/usr/local/games:/usr/games\"\n\
+         echo '=== Executable ==='\n\
+         echo \"exec: \"{exec_q}\n\
+         BIN_PATH=\"$(command -v {raw_first_q} 2>/dev/null || command -v {bin_q} 2>/dev/null || true)\"\n\
+         if [ -n \"$BIN_PATH\" ]; then\n\
+           echo \"ok: found at $BIN_PATH\"\n\
+           if command -v ldd >/dev/null 2>&1; then\n\
+             MISSING=\"$(ldd \"$BIN_PATH\" 2>/dev/null | grep 'not found' || true)\"\n\
+             if [ -n \"$MISSING\" ]; then\n\
+               echo 'ERROR: missing shared libraries:'\n\
+               printf '%s\\n' \"$MISSING\"\n\
+             else\n\
+               echo 'ok: shared libraries resolved (or script wrapper)'\n\
+             fi\n\
+           fi\n\
+         else\n\
+           echo \"ERROR: executable not found in PATH: \"{raw_first_q}\n\
+         fi\n\
+         echo '=== GUI Runtime ==='\n\
+         if [ -x /usr/bin/Xwayland ]; then echo 'ok: Xwayland installed (/usr/bin/Xwayland)'; else echo 'WARN: Xwayland not installed (X11-only apps will fail; run cowsh app repair)'; fi\n\
+         if command -v dbus-run-session >/dev/null 2>&1; then echo 'ok: dbus-run-session available'; else echo 'WARN: dbus-run-session missing (GTK/Electron/Qt apps may hang or crash; run cowsh app repair)'; fi\n\
+         if [ -s /etc/machine-id ]; then echo 'ok: /etc/machine-id present'; else echo 'WARN: /etc/machine-id missing (auto-bootstrapped on launch or run cowsh app repair)'; fi\n\
+         if find /usr/lib /lib -name 'swrast_dri.so' -o -name 'libEGL_mesa.so*' 2>/dev/null | head -n 1 | grep -q .; then echo 'ok: Mesa software GL libraries present'; else echo 'WARN: Mesa software GL (swrast/EGL) not found (run cowsh app repair)'; fi\n\
+         if find /usr/lib /lib -name '*qwayland*' 2>/dev/null | head -n 1 | grep -q .; then echo 'ok: Qt Wayland plugin present'; else echo 'info: Qt Wayland plugin not installed (Qt apps will fall back to Xwayland if installed)'; fi\n\
+         if command -v fc-list >/dev/null 2>&1; then\n\
+           FC=\"$(fc-list 2>/dev/null | wc -l | tr -d ' ')\"\n\
+           echo \"fonts: $FC installed\"\n\
+         else\n\
+           echo 'info: fontconfig (fc-list) not installed'\n\
+         fi\n\
+         echo \"uid: $(id -u 2>/dev/null || echo unknown)\""
+    )
+}
+
+/// Builds a shell command that installs common missing Linux GUI runtime dependencies
+/// (Xwayland, D-Bus, Mesa software GL, Qt Wayland plugins, fonts, icons, and `/etc/machine-id`)
+/// using whichever package manager (`apt-get`, `apk`, or `dnf`) is present in the snapshot.
+pub fn build_gui_runtime_repair_command() -> &'static str {
+    "if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then \
+       tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true; \
+       mkdir -p /var/lib/dbus 2>/dev/null || true; \
+       ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; \
+     fi && \
+     if command -v apt-get >/dev/null 2>&1; then \
+       export DEBIAN_FRONTEND=noninteractive && apt-get update && \
+       apt-get install -y --no-install-recommends xwayland dbus-x11 ca-certificates fonts-noto-core fonts-noto-color-emoji hicolor-icon-theme xdg-utils libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 librsvg2-bin && \
+       (if dpkg-query -W -f='${Status}\n' 'libqt5gui5*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qtwayland5 || true; fi) && \
+       (if dpkg-query -W -f='${Status}\n' 'libqt6gui6*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qt6-wayland || true; fi); \
+     elif command -v apk >/dev/null 2>&1; then \
+       apk update && \
+       apk add --no-cache xwayland dbus dbus-x11 ca-certificates bash font-noto font-noto-emoji hicolor-icon-theme xdg-utils mesa-dri-gallium mesa-egl mesa-gles rsvg-convert && \
+       (if apk info -e qt5-qtbase-x11 >/dev/null 2>&1 || apk info -e qt5-qtbase >/dev/null 2>&1; then apk add --no-cache qt5-qtwayland || true; fi) && \
+       (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland || true; fi); \
+     elif command -v dnf >/dev/null 2>&1; then \
+       dnf install -y xorg-x11-server-Xwayland dbus-x11 ca-certificates google-noto-sans-fonts google-noto-emoji-color-fonts hicolor-icon-theme xdg-utils mesa-dri-drivers mesa-libEGL mesa-libGLES librsvg2-tools && \
+       (if rpm -q qt5-qtbase-gui >/dev/null 2>&1; then dnf install -y qt5-qtwayland || true; fi) && \
+       (if rpm -q qt6-qtbase-gui >/dev/null 2>&1; then dnf install -y qt6-qtwayland || true; fi); \
+     else \
+       echo 'Unsupported package manager in this snapshot (expected apt-get, apk, or dnf).' >&2; exit 1; \
+     fi"
+}
+
+/// Inspects failure output from a Linux GUI app and returns actionable recovery hints.
+pub fn analyze_app_failure_hints(output: &str, slug: &str) -> Vec<String> {
+    let lower = output.to_ascii_lowercase();
+    let mut hints = Vec::new();
+
+    if lower.contains("cannot open display")
+        || lower.contains("could not connect to display")
+        || lower.contains("unable to init server")
+        || lower.contains("gtk-warning") && lower.contains("cannot open display")
+    {
+        hints.push(format!(
+            "Display/X11 error detected: run `cowsh app repair {slug}` to install Xwayland, or retry with `cowsh app launch {slug} --x11`."
+        ));
+    }
+    if lower.contains("qt.qpa.plugin") || lower.contains("could not find the qt platform plugin") {
+        hints.push(format!(
+            "Qt platform plugin missing: run `cowsh app repair {slug}` (installs qtwayland + Xwayland), or try `cowsh app launch {slug} --x11`."
+        ));
+    }
+    if lower.contains("no-sandbox")
+        || lower.contains("running as root without --no-sandbox")
+        || lower.contains("setuid_sandbox")
+    {
+        hints.push(format!(
+            "Chromium/Electron root sandbox error: retry with `cowsh app launch {slug} --no-sandbox`."
+        ));
+    }
+    if lower.contains("vlc is not supposed to be run as root") {
+        hints.push(format!(
+            "VLC refused root UID 0: make sure `su` and the `nobody` user exist in the snapshot, or run `cowsh app doctor {slug}`."
+        ));
+    }
+    if lower.contains("dbus") || lower.contains("machine-id") || lower.contains("d-bus") {
+        hints.push(format!(
+            "D-Bus / machine-id issue detected: run `cowsh app repair {slug}` to install dbus-x11 and initialize /etc/machine-id."
+        ));
+    }
+    if lower.contains("libgl")
+        || lower.contains("egl")
+        || lower.contains("gbm")
+        || lower.contains("vulkan")
+        || lower.contains("failed to create opengl context")
+    {
+        hints.push(format!(
+            "OpenGL/EGL rendering error detected: run `cowsh app repair {slug}` for Mesa software GL, or retry with `cowsh app launch {slug} --x11 --software-gl`."
+        ));
+    }
+    if lower.contains("error while loading shared libraries") {
+        hints.push(format!(
+            "Missing shared library detected: run `cowsh app doctor {slug}` to see the exact missing `.so` file, then install it in the snapshot."
+        ));
+    }
+    if lower.contains("not found")
+        && (lower.contains("command not found") || lower.contains("exec:"))
+    {
+        hints.push(format!(
+            "App binary not found inside snapshot: run `cowsh app doctor {slug}` to verify the Exec path."
+        ));
+    }
+
+    hints
 }
 
 #[cfg(test)]
@@ -1233,6 +1601,7 @@ mod tests {
             comment: Some("Analog clock".to_owned()),
             snapshot: "debian".to_owned(),
             exec: "/usr/bin/xclock".to_owned(),
+            workdir: None,
             terminal: false,
             gui: true,
             net: true,
@@ -1328,6 +1697,7 @@ mod tests {
             comment: None,
             snapshot: "alpine".to_owned(),
             exec: "firefox --no-remote".to_owned(),
+            workdir: None,
             terminal: false,
             gui: true,
             net: true,
@@ -1406,6 +1776,7 @@ mod tests {
             comment: None,
             snapshot: "alpine".to_owned(),
             exec: "remmina-file-wrapper".to_owned(),
+            workdir: None,
             terminal: false,
             gui: true,
             net: true,
@@ -1434,6 +1805,97 @@ mod tests {
             "org-remmina-remmina"
         );
         assert!(resolve_app(&store, "nonexistent").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_plan_supports_x11_chromium_vlc_workdir_and_dbus() {
+        let root = temp_dir("compat-plan");
+        let store = Store::with_root(root.join("store"));
+        store.ensure().unwrap();
+
+        let chromium = AppSpec {
+            slug: "chromium".to_owned(),
+            name: "Chromium".to_owned(),
+            comment: None,
+            snapshot: "ubuntu".to_owned(),
+            exec: "/usr/bin/chromium".to_owned(),
+            workdir: Some("/tmp/work".to_owned()),
+            terminal: false,
+            gui: true,
+            net: true,
+            persist: false,
+            mount_home: false,
+            guest_home: DEFAULT_APP_GUEST_HOME.to_owned(),
+            bundle_path: root.join("Chromium.app"),
+            desktop_id: None,
+            categories: Vec::new(),
+        };
+        let auto_plan = build_app_launch_plan(&store, &chromium, None, &[]).unwrap();
+        assert!(auto_plan.command.contains("GDK_BACKEND=wayland,x11"));
+        assert!(auto_plan.command.contains("QT_QPA_PLATFORM='wayland;xcb'"));
+        assert!(auto_plan.command.contains("LIBGL_ALWAYS_SOFTWARE=1"));
+        assert!(auto_plan.command.contains("GSK_RENDERER=cairo"));
+        assert!(auto_plan.command.contains("cd '/tmp/work'"));
+        assert!(auto_plan.command.contains("--no-sandbox"));
+        assert!(auto_plan.command.contains("--disable-gpu"));
+        assert!(auto_plan.command.contains("dbus-run-session"));
+
+        let x11_plan = build_app_launch_plan_with_options(
+            &store,
+            &chromium,
+            None,
+            &[],
+            &AppLaunchOptions {
+                backend: AppBackend::X11,
+                no_sandbox: false,
+                software_gl: true,
+                verbose: true,
+            },
+        )
+        .unwrap();
+        assert!(x11_plan.command.contains("unset WAYLAND_DISPLAY"));
+        assert!(x11_plan.command.contains("GDK_BACKEND=x11"));
+        assert!(x11_plan.command.contains("QT_QPA_PLATFORM=xcb"));
+        assert!(x11_plan.command.contains("[cowsh-app]"));
+
+        let vlc = AppSpec {
+            slug: "vlc".to_owned(),
+            name: "VLC".to_owned(),
+            exec: "/usr/bin/vlc".to_owned(),
+            workdir: None,
+            ..chromium.clone()
+        };
+        let vlc_plan = build_app_launch_plan(&store, &vlc, None, &[]).unwrap();
+        assert!(vlc_plan.command.contains("su -s /bin/sh nobody -c"));
+
+        // Log read & clear helpers
+        assert!(read_app_log(&store, "chromium", 20).unwrap().is_none());
+        let log_path = app_log_path(&store, "chromium").unwrap();
+        fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        fs::write(&log_path, "line1\nline2\nline3\n").unwrap();
+        assert_eq!(
+            read_app_log(&store, "chromium", 2).unwrap().as_deref(),
+            Some("line2\nline3")
+        );
+        assert!(clear_app_log(&store, "chromium").unwrap());
+        assert!(read_app_log(&store, "chromium", 20).unwrap().is_none());
+
+        // Doctor & failure hints
+        let doctor_cmd = build_app_doctor_command(&chromium);
+        assert!(doctor_cmd.contains("Xwayland"));
+        assert!(doctor_cmd.contains("dbus-run-session"));
+        let hints = analyze_app_failure_hints(
+            "Gtk-WARNING: cannot open display: :0\nRunning as root without --no-sandbox",
+            "chromium",
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.contains("cowsh app repair chromium"))
+        );
+        assert!(hints.iter().any(|h| h.contains("--no-sandbox")));
 
         let _ = fs::remove_dir_all(&root);
     }

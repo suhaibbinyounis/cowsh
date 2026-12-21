@@ -1041,11 +1041,15 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
     if let Some(ref wl) = wayland {
         command.env("XDG_RUNTIME_DIR", wayland::WAYLAND_RUNTIME_DIR);
         command.env("WAYLAND_DISPLAY", wayland::WAYLAND_SOCKET_NAME);
-        command.env("QT_QPA_PLATFORM", "wayland");
-        command.env("GDK_BACKEND", "wayland");
-        command.env("SDL_VIDEODRIVER", "wayland");
+        command.env("QT_QPA_PLATFORM", "wayland;xcb");
+        command.env("GDK_BACKEND", "wayland,x11");
+        command.env("SDL_VIDEODRIVER", "wayland,x11");
         command.env("MOZ_ENABLE_WAYLAND", "1");
-        command.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        command.env("ELECTRON_OZONE_PLATFORM_HINT", "auto");
+        command.env("LIBGL_ALWAYS_SOFTWARE", "1");
+        command.env("GALLIUM_DRIVER", "llvmpipe");
+        command.env("GSK_RENDERER", "cairo");
+        command.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         if let Some(disp) = wl.x11_display() {
             command.env("DISPLAY", disp);
         }

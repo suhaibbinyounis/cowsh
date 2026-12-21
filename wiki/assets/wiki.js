@@ -326,4 +326,37 @@
       })
       .catch(function () {});
   }
+
+  // 8. Click-to-zoom lightbox for article screenshots
+  var articleImgs = document.querySelectorAll(".article-body img");
+  if (articleImgs.length) {
+    var lb = document.createElement("div");
+    lb.className = "img-lightbox";
+    lb.hidden = true;
+    lb.setAttribute("role", "dialog");
+    lb.setAttribute("aria-modal", "true");
+    var lbImg = document.createElement("img");
+    var lbCap = document.createElement("div");
+    lbCap.className = "img-lightbox-caption";
+    lb.appendChild(lbImg);
+    lb.appendChild(lbCap);
+    document.body.appendChild(lb);
+
+    function closeLightbox() {
+      lb.hidden = true;
+      lbImg.removeAttribute("src");
+    }
+    lb.addEventListener("click", closeLightbox);
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !lb.hidden) closeLightbox();
+    });
+    articleImgs.forEach(function (img) {
+      img.addEventListener("click", function () {
+        lbImg.src = img.currentSrc || img.src;
+        lbImg.alt = img.alt || "";
+        lbCap.textContent = img.alt || "";
+        lb.hidden = false;
+      });
+    });
+  }
 })();

@@ -152,6 +152,22 @@ pub enum Action {
     AppLaunch {
         slug: String,
         args: Vec<String>,
+        backend: cowsh_sdk::AppBackend,
+        no_sandbox: bool,
+        software_gl: bool,
+        verbose: bool,
+    },
+    AppDoctor {
+        slug: String,
+    },
+    AppLogs {
+        slug: String,
+        lines: usize,
+        clear: bool,
+    },
+    AppRepair {
+        slug: Option<String>,
+        all: bool,
     },
     AppReset {
         slug: String,
@@ -1038,20 +1054,116 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         }
         Some("list" | "ls") => no_extra(args, Action::AppList),
         Some("launch" | "run") => {
-            let slug = args
-                .next()
-                .ok_or("missing app slug for `cowsh app launch`")?;
+            let mut slug: Option<String> = None;
             let mut passthrough = Vec::new();
-            if let Some(first) = args.next() {
-                if first != "--" {
-                    passthrough.push(first);
+            let mut backend = cowsh_sdk::AppBackend::Auto;
+            let mut x11_flag = false;
+            let mut wayland_flag = false;
+            let mut no_sandbox = false;
+            let mut software_gl = false;
+            let mut verbose = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--" => {
+                        passthrough.extend(args);
+                        break;
+                    }
+                    "-h" | "--help" if slug.is_none() => return Ok(Action::Help),
+                    "--x11" => {
+                        x11_flag = true;
+                        backend = cowsh_sdk::AppBackend::X11;
+                    }
+                    "--wayland" => {
+                        wayland_flag = true;
+                        backend = cowsh_sdk::AppBackend::Wayland;
+                    }
+                    "--no-sandbox" => no_sandbox = true,
+                    "--software-gl" => software_gl = true,
+                    "-v" | "--verbose" => verbose = true,
+                    _ if slug.is_none() && arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `app launch`"));
+                    }
+                    _ if slug.is_none() => slug = Some(arg),
+                    _ => passthrough.push(arg),
                 }
-                passthrough.extend(args);
             }
+            if x11_flag && wayland_flag {
+                return Err("`--x11` and `--wayland` cannot be used together".into());
+            }
+            let slug = slug.ok_or("missing app slug for `cowsh app launch`")?;
             Ok(Action::AppLaunch {
                 slug,
                 args: passthrough,
+                backend,
+                no_sandbox,
+                software_gl,
+                verbose,
             })
+        }
+        Some("doctor" | "diagnose" | "check") => {
+            let slug = args
+                .next()
+                .ok_or("missing app slug for `cowsh app doctor`")?;
+            if slug == "-h" || slug == "--help" {
+                return Ok(Action::Help);
+            }
+            no_extra(args, Action::AppDoctor { slug })
+        }
+        Some("logs" | "log") => {
+            let mut slug: Option<String> = None;
+            let mut lines: usize = 80;
+            let mut clear = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-n" | "--lines" => {
+                        let raw = args.next().ok_or("missing count for `--lines`")?;
+                        lines = raw
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid `--lines` value `{raw}`"))?;
+                    }
+                    "--clear" => clear = true,
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `app logs`"));
+                    }
+                    _ => {
+                        if slug.is_some() {
+                            return Err(format!("unexpected extra argument `{arg}` for `app logs`"));
+                        }
+                        slug = Some(arg);
+                    }
+                }
+            }
+            let slug = slug.ok_or("missing app slug for `cowsh app logs`")?;
+            Ok(Action::AppLogs { slug, lines, clear })
+        }
+        Some("repair" | "fix") => {
+            let mut slug: Option<String> = None;
+            let mut all = false;
+            for arg in args {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "--all" => all = true,
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `app repair`"));
+                    }
+                    _ => {
+                        if slug.is_some() {
+                            return Err(format!(
+                                "unexpected extra argument `{arg}` for `app repair`"
+                            ));
+                        }
+                        slug = Some(arg);
+                    }
+                }
+            }
+            if all && slug.is_some() {
+                return Err("`app repair --all` cannot be combined with an app slug".into());
+            }
+            if !all && slug.is_none() {
+                return Err("specify an app slug or `--all` after `app repair`".into());
+            }
+            Ok(Action::AppRepair { slug, all })
         }
         Some("reset") => {
             let slug = args
@@ -1087,9 +1199,10 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         }
         Some("-h" | "--help") => Ok(Action::Help),
         Some(cmd) => Err(format!("unknown app command `{cmd}`")),
-        None => {
-            Err("expected `sync`, `add`, `list`, `launch`, `reset`, or `rm` after `app`".into())
-        }
+        None => Err(
+            "expected `sync`, `add`, `list`, `launch`, `doctor`, `logs`, `repair`, `reset`, or `rm` after `app`"
+                .into(),
+        ),
     }
 }
 
@@ -2094,7 +2207,8 @@ USAGE:
     cowsh apt|apk|dnf|flatpak search QUERY [-s|-d SNAPSHOT]
     cowsh app sync [SNAPSHOT] [--persist | --ephemeral] [--dir PATH] [--only LIST] [--include-terminal] [--prune]
     cowsh app add COMMAND [--name NAME] [--as SLUG] [-s|-d SNAPSHOT] [--persist | --ephemeral] [--terminal] [--no-gui] [--no-net] [--dir PATH]
-    cowsh app list|launch SLUG [-- ARGS...]|reset SLUG|rm SLUG|--all
+    cowsh app list|launch SLUG [--x11|--wayland] [--no-sandbox] [--software-gl] [-v|--verbose] [-- ARGS...]
+    cowsh app doctor SLUG | logs SLUG [-n N] [--clear] | repair SLUG|--all | reset SLUG | rm SLUG|--all
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
@@ -2973,12 +3087,81 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         match parse_vec(&["app", "launch", "xclock", "--", "-digital"]).unwrap() {
-            Action::AppLaunch { slug, args } => {
+            Action::AppLaunch {
+                slug,
+                args,
+                backend,
+                no_sandbox,
+                software_gl,
+                verbose,
+            } => {
                 assert_eq!(slug, "xclock");
                 assert_eq!(args, vec!["-digital"]);
+                assert_eq!(backend, cowsh_sdk::AppBackend::Auto);
+                assert!(!no_sandbox);
+                assert!(!software_gl);
+                assert!(!verbose);
             }
             other => panic!("unexpected action: {other:?}"),
         }
+        match parse_vec(&[
+            "app",
+            "launch",
+            "chromium",
+            "--x11",
+            "--no-sandbox",
+            "--software-gl",
+            "-v",
+            "--",
+            "https://example.com",
+        ])
+        .unwrap()
+        {
+            Action::AppLaunch {
+                slug,
+                args,
+                backend,
+                no_sandbox,
+                software_gl,
+                verbose,
+            } => {
+                assert_eq!(slug, "chromium");
+                assert_eq!(args, vec!["https://example.com"]);
+                assert_eq!(backend, cowsh_sdk::AppBackend::X11);
+                assert!(no_sandbox);
+                assert!(software_gl);
+                assert!(verbose);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["app", "launch", "xclock", "--x11", "--wayland"]).is_err());
+        match parse_vec(&["app", "doctor", "firefox"]).unwrap() {
+            Action::AppDoctor { slug } => assert_eq!(slug, "firefox"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["app", "logs", "firefox", "-n", "40"]).unwrap() {
+            Action::AppLogs { slug, lines, clear } => {
+                assert_eq!(slug, "firefox");
+                assert_eq!(lines, 40);
+                assert!(!clear);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["app", "logs", "firefox", "--clear"]).unwrap() {
+            Action::AppLogs { slug, clear, .. } => {
+                assert_eq!(slug, "firefox");
+                assert!(clear);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_vec(&["app", "repair", "--all"]).unwrap() {
+            Action::AppRepair {
+                slug: None,
+                all: true,
+            } => {}
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_vec(&["app", "repair"]).is_err());
         match parse_vec(&["app", "reset", "firefox"]).unwrap() {
             Action::AppReset { slug } => assert_eq!(slug, "firefox"),
             other => panic!("unexpected action: {other:?}"),
