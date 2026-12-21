@@ -18,8 +18,14 @@ related:
 | `ubuntu` | `ubuntu:24.04` | `512 MiB` | `4096 MiB` |
 | `debian` | `debian:12-slim` | `512 MiB` | `4096 MiB` |
 | `fedora` | `fedora:41` | `512 MiB` | `4096 MiB` |
+| `kali` | `kalilinux/kali-rolling:latest` | `512 MiB` | `4096 MiB` |
+| `void` | `ghcr.io/void-linux/void-glibc:latest` | `512 MiB` | `4096 MiB` |
 | `rocky` | `rockylinux:9` | `512 MiB` | `4096 MiB` |
+| `alma` | `almalinux:9` | `512 MiB` | `4096 MiB` |
 | `opensuse` | `opensuse/tumbleweed:latest` | `512 MiB` | `4096 MiB` |
+| `centos` | `quay.io/centos/centos:stream9` | `512 MiB` | `4096 MiB` |
+| `amazon` | `amazonlinux:2023` | `512 MiB` | `4096 MiB` |
+| `oracle` | `oraclelinux:9` | `512 MiB` | `4096 MiB` |
 
 ```bash
 # List built-in presets

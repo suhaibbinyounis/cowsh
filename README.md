@@ -88,6 +88,12 @@ No separate Linux computer. No full VM desktop window to live inside. **No Docke
 
 Requires Apple Silicon (`arm64`) and macOS 15+.
 
+### Direct macOS Installer (`.dmg` — Zero Setup, No Rust Required)
+
+Download **`Cowsh-darwin-arm64.dmg`** (with **`Cowsh-darwin-arm64.dmg.sha256`**) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases), drag **Cowsh.app** to **Applications**, and launch it. The app bundles the signed `cowsh` ARM64 microVM engine inside `Cowsh.app` so you can run Linux distros and GUI apps immediately without installing Rust, Cargo, or Homebrew.
+
+### CLI Install (Cargo, Homebrew, or Shell Script)
+
 ```bash
 # Cargo (crates.io)
 cargo install cowsh
@@ -106,6 +112,21 @@ Verify your environment anytime (or remove everything cleanly later with `cowsh 
 ```bash
 cowsh doctor
 ```
+
+## Native macOS Control Center (`Cowsh.app`)
+
+Manage live telemetry, warm pools, 12 built-in Linux distros, the Linux App Store (with ARM64 compatibility pre-flight checks), host `PATH` shims, Remote-SSH IDE sessions, `Cowfile` builds, parallel `matrix` runs, and one-click MCP setup from a native SwiftUI app and menu bar companion:
+
+<table>
+  <tr>
+    <td><img src="assets/screenshots/app-overview.png" alt="Cowsh Control Center Overview"><br><sub><b>Overview:</b> Live CPU/RAM telemetry, APFS disk cleanup &amp; warm pools</sub></td>
+    <td><img src="assets/screenshots/app-snapshots.png" alt="Cowsh Snapshots and 12 Linux Distros"><br><sub><b>Snapshots &amp; 12 Distros:</b> One-click ARM64 distros, custom OCI, repair &amp; branch</sub></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screenshots/app-store.png" alt="Cowsh Linux App Store"><br><sub><b>Linux App Store:</b> Search apt/apk/dnf/flatpak with ARM64 pre-flight check</sub></td>
+    <td><img src="assets/screenshots/app-powertools.png" alt="Cowsh Build and Matrix PowerTools"><br><sub><b>Build &amp; Matrix:</b> Parallel multi-distro test runner, Cowfile builder &amp; MCP</sub></td>
+  </tr>
+</table>
 
 ## Install Linux Apps on Your Mac
 

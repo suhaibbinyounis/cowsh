@@ -248,8 +248,9 @@ function renderHomeHero(rootPrefix) {
       </div>
     </div>
     <div class="hero-actions">
-      <a class="btn-primary" href="${pageUrl("linux-apps", rootPrefix)}">Linux Apps on Mac</a>
-      <a class="btn-secondary" href="${pageUrl("install", rootPrefix)}">Get Started</a>
+      <a class="btn-primary" href="${escapeHtml(SITE.repoUrl)}/releases" target="_blank" rel="noopener noreferrer">Download Cowsh.dmg</a>
+      <a class="btn-secondary" href="${pageUrl("linux-apps", rootPrefix)}">Linux Apps on Mac</a>
+      <a class="btn-secondary" href="${pageUrl("install", rootPrefix)}">All Install Options</a>
       <a class="btn-ghost" href="${escapeHtml(SITE.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub</a>
     </div>
   </section>`;

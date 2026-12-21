@@ -43,6 +43,14 @@ jobs:
           pathlib.Path("dist/cowsh.rb").write_text(text)
           ' "${TAG}" "${GITHUB_REF_NAME}" "${SHA}"
           ruby -c dist/cowsh.rb
+      - name: Build and package Cowsh.app & DMG installer
+        run: |
+          chmod +x macos/build.sh
+          ./macos/build.sh --dmg --cli-bin target/release/cowsh
+          codesign --verify --deep --strict --verbose=2 dist/Cowsh.app
+          codesign -d --entitlements - dist/Cowsh.app/Contents/Resources/cowsh | grep -q "com.apple.security.hypervisor"
+          ditto -c -k --sequesterRsrc --keepParent dist/Cowsh.app dist/Cowsh.app.zip
+          (cd dist && shasum -a 256 Cowsh.app.zip > Cowsh.app.zip.sha256)
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
@@ -50,6 +58,10 @@ jobs:
           files: |
             dist/cowsh-darwin-arm64.tar.gz
             dist/cowsh-darwin-arm64.tar.gz.sha256
+            dist/Cowsh-darwin-arm64.dmg
+            dist/Cowsh-darwin-arm64.dmg.sha256
+            dist/Cowsh.app.zip
+            dist/Cowsh.app.zip.sha256
             dist/cowsh.rb
       - name: Update Homebrew tap
         env:

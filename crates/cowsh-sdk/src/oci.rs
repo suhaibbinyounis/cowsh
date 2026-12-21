@@ -56,6 +56,20 @@ pub const DISTRO_PRESETS: &[DistroPreset] = &[
         default_disk_mb: 4096,
     },
     DistroPreset {
+        name: "kali",
+        image: "kalilinux/kali-rolling:latest",
+        description: "Kali Linux Rolling (apt, security & pentesting)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "void",
+        image: "ghcr.io/void-linux/void-glibc:latest",
+        description: "Void Linux (xbps, glibc, fast rolling)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
         name: "rocky",
         image: "rockylinux:9",
         description: "Rocky Linux 9 (dnf, RHEL-compatible)",
@@ -63,9 +77,37 @@ pub const DISTRO_PRESETS: &[DistroPreset] = &[
         default_disk_mb: 4096,
     },
     DistroPreset {
+        name: "alma",
+        image: "almalinux:9",
+        description: "AlmaLinux 9 (dnf, RHEL-compatible enterprise)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
         name: "opensuse",
         image: "opensuse/tumbleweed:latest",
         description: "openSUSE Tumbleweed (zypper, rolling)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "centos",
+        image: "quay.io/centos/centos:stream9",
+        description: "CentOS Stream 9 (dnf, upstream RHEL stream)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "amazon",
+        image: "amazonlinux:2023",
+        description: "Amazon Linux 2023 (dnf, AWS cloud-native)",
+        default_ram_mb: 512,
+        default_disk_mb: 4096,
+    },
+    DistroPreset {
+        name: "oracle",
+        image: "oraclelinux:9",
+        description: "Oracle Linux 9 (dnf, enterprise Linux)",
         default_ram_mb: 512,
         default_disk_mb: 4096,
     },
@@ -1091,6 +1133,12 @@ mod tests {
         assert_eq!(ubuntu.image, "ubuntu:24.04");
         assert_eq!(ubuntu.default_disk_mb, 4096);
         assert!(lookup_distro_preset("alpine").is_some());
+        assert!(lookup_distro_preset("kali").is_some());
+        assert!(lookup_distro_preset("void").is_some());
+        assert!(lookup_distro_preset("alma").is_some());
+        assert!(lookup_distro_preset("centos").is_some());
+        assert!(lookup_distro_preset("amazon").is_some());
+        assert!(lookup_distro_preset("oracle").is_some());
         assert!(lookup_distro_preset("nonexistent").is_none());
 
         let root = std::env::temp_dir().join(format!("cowsh-distro-prep-{}", std::process::id()));

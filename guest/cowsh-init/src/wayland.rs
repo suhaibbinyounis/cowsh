@@ -435,6 +435,7 @@ struct WaylandClient {
     in_fds: VecDeque<OwnedFd>,
     out_queue: VecDeque<OutboundChunk>,
     objects: HashMap<u32, ObjectKind>,
+    object_versions: HashMap<u32, u32>,
     pools: HashMap<u32, Rc<RefCell<ShmPool>>>,
     buffers: HashMap<u32, BufferState>,
     surfaces: HashMap<u32, SurfaceState>,
@@ -464,6 +465,7 @@ impl WaylandClient {
             in_fds: VecDeque::new(),
             out_queue: VecDeque::new(),
             objects,
+            object_versions: HashMap::new(),
             pools: HashMap::new(),
             buffers: HashMap::new(),
             surfaces: HashMap::new(),
@@ -484,8 +486,13 @@ impl WaylandClient {
         }
     }
 
+    fn object_version(&self, obj_id: u32) -> u32 {
+        self.object_versions.get(&obj_id).copied().unwrap_or(1)
+    }
+
     fn delete_client_object(&mut self, obj_id: u32) {
         self.objects.remove(&obj_id);
+        self.object_versions.remove(&obj_id);
         if obj_id < SERVER_ID_START {
             self.push_event(1, 1, &obj_id.to_ne_bytes()); // wl_display.delete_id
         }
@@ -894,14 +901,17 @@ impl WaylandServer {
                 for client in self.clients.values_mut() {
                     let outs = client.outputs.clone();
                     for out_id in outs {
+                        let out_ver = client.object_version(out_id);
                         let mut mode = WlWriter::new();
                         mode.u32(3); // current | preferred
                         mode.i32((disp_w.saturating_mul(disp_scale)) as i32);
                         mode.i32((disp_h.saturating_mul(disp_scale)) as i32);
                         mode.i32(60_000);
                         client.push_event(out_id, 1, &mode.buf);
-                        client.push_event(out_id, 3, &(disp_scale as i32).to_ne_bytes());
-                        client.push_event(out_id, 2, &[]);
+                        if out_ver >= 2 {
+                            client.push_event(out_id, 3, &(disp_scale as i32).to_ne_bytes());
+                            client.push_event(out_id, 2, &[]);
+                        }
                     }
                 }
             }
@@ -1075,7 +1085,7 @@ impl WaylandServer {
             ObjectKind::Registry => {
                 if opcode == 0 {
                     // wl_registry.bind(name: u32, interface: string, version: u32, id: new_id)
-                    let (Some(name), Some(_iface), Some(_ver), Some(new_id)) =
+                    let (Some(name), Some(_iface), Some(ver), Some(new_id)) =
                         (r.u32(), r.string(), r.u32(), r.u32())
                     else {
                         return Ok(());
@@ -1087,25 +1097,34 @@ impl WaylandServer {
                         match name {
                             GLOBAL_COMPOSITOR => {
                                 c.objects.insert(new_id, ObjectKind::Compositor);
+                                c.object_versions.insert(new_id, ver.clamp(1, 4));
                             }
                             GLOBAL_SHM => {
                                 c.objects.insert(new_id, ObjectKind::Shm);
+                                c.object_versions.insert(new_id, 1);
                                 c.push_event(new_id, 0, &WL_SHM_FORMAT_ARGB8888.to_ne_bytes());
                                 c.push_event(new_id, 0, &WL_SHM_FORMAT_XRGB8888.to_ne_bytes());
                             }
                             GLOBAL_XDG_WM_BASE => {
                                 c.objects.insert(new_id, ObjectKind::XdgWmBase);
+                                c.object_versions.insert(new_id, ver.clamp(1, 2));
                             }
                             GLOBAL_SEAT => {
+                                let bound_ver = ver.clamp(1, 5);
                                 c.objects.insert(new_id, ObjectKind::Seat);
+                                c.object_versions.insert(new_id, bound_ver);
                                 let caps = WL_SEAT_CAP_POINTER | WL_SEAT_CAP_KEYBOARD;
-                                c.push_event(new_id, 0, &caps.to_ne_bytes()); // capabilities
-                                let mut name_ev = WlWriter::new();
-                                name_ev.string("seat0");
-                                c.push_event(new_id, 1, &name_ev.buf); // name
+                                c.push_event(new_id, 0, &caps.to_ne_bytes()); // capabilities (v1+)
+                                if bound_ver >= 2 {
+                                    let mut name_ev = WlWriter::new();
+                                    name_ev.string("seat0");
+                                    c.push_event(new_id, 1, &name_ev.buf); // name (v2+)
+                                }
                             }
                             GLOBAL_OUTPUT => {
+                                let bound_ver = ver.clamp(1, 3);
                                 c.objects.insert(new_id, ObjectKind::Output);
+                                c.object_versions.insert(new_id, bound_ver);
                                 c.outputs.push(new_id);
                                 // wl_output.geometry(x, y, phys_w, phys_h, subpixel, make, model, transform)
                                 let mut geo = WlWriter::new();
@@ -1125,10 +1144,12 @@ impl WaylandServer {
                                 mode.i32((disp_h.saturating_mul(disp_scale)) as i32);
                                 mode.i32(60_000);
                                 c.push_event(new_id, 1, &mode.buf);
-                                // wl_output.scale(factor)
-                                c.push_event(new_id, 3, &(disp_scale as i32).to_ne_bytes());
-                                // wl_output.done()
-                                c.push_event(new_id, 2, &[]);
+                                if bound_ver >= 2 {
+                                    // wl_output.scale(factor) (v2+)
+                                    c.push_event(new_id, 3, &(disp_scale as i32).to_ne_bytes());
+                                    // wl_output.done() (v2+)
+                                    c.push_event(new_id, 2, &[]);
+                                }
                                 // Notify any already-created surfaces that they are on this output
                                 // so GTK/Firefox/Qt adopt the HiDPI scale factor.
                                 let existing_surfaces: Vec<u32> =
@@ -1139,15 +1160,19 @@ impl WaylandServer {
                             }
                             GLOBAL_DATA_DEVICE_MANAGER => {
                                 c.objects.insert(new_id, ObjectKind::DataDeviceManager);
+                                c.object_versions.insert(new_id, ver.clamp(1, 3));
                             }
                             GLOBAL_SUBCOMPOSITOR => {
                                 c.objects.insert(new_id, ObjectKind::Subcompositor);
+                                c.object_versions.insert(new_id, 1);
                             }
                             GLOBAL_XDG_DECORATION_MANAGER => {
                                 c.objects.insert(new_id, ObjectKind::XdgDecorationManager);
+                                c.object_versions.insert(new_id, 1);
                             }
                             GLOBAL_VIEWPORTER => {
                                 c.objects.insert(new_id, ObjectKind::Viewporter);
+                                c.object_versions.insert(new_id, 1);
                             }
                             _ => {}
                         }
@@ -1760,7 +1785,9 @@ impl WaylandServer {
                     // get_pointer(id)
                     let Some(pid) = r.u32() else { return Ok(()) };
                     if let Some(c) = self.clients.get_mut(&cid) {
+                        let seat_ver = c.object_version(obj_id);
                         c.objects.insert(pid, ObjectKind::Pointer);
+                        c.object_versions.insert(pid, seat_ver);
                         c.pointers.push(pid);
                     }
                 }
@@ -1768,26 +1795,33 @@ impl WaylandServer {
                     // get_keyboard(id)
                     let Some(kid) = r.u32() else { return Ok(()) };
                     if let Some(c) = self.clients.get_mut(&cid) {
+                        let seat_ver = c.object_version(obj_id);
                         c.objects.insert(kid, ObjectKind::Keyboard);
+                        c.object_versions.insert(kid, seat_ver);
                         c.keyboards.push(kid);
-                        // Send wl_keyboard.keymap(format=1, fd, size) + repeat_info(25, 400)
+                        // Send wl_keyboard.keymap(format=1, fd, size) (v1+)
                         if let Ok(keymap_fd) = create_keymap_fd() {
                             let mut km = WlWriter::new();
                             km.u32(1); // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
                             km.u32((MINIMAL_US_XKB_KEYMAP.len() + 1) as u32);
                             c.push_event_with_fds(kid, 0, &km.buf, vec![keymap_fd]);
                         }
-                        let mut rep = WlWriter::new();
-                        rep.i32(25);
-                        rep.i32(400);
-                        c.push_event(kid, 5, &rep.buf);
+                        // wl_keyboard.repeat_info(rate, delay) (v4+)
+                        if seat_ver >= 4 {
+                            let mut rep = WlWriter::new();
+                            rep.i32(25);
+                            rep.i32(400);
+                            c.push_event(kid, 5, &rep.buf);
+                        }
                     }
                 }
                 2 => {
                     // get_touch(id)
                     let Some(tid) = r.u32() else { return Ok(()) };
                     if let Some(c) = self.clients.get_mut(&cid) {
+                        let seat_ver = c.object_version(obj_id);
                         c.objects.insert(tid, ObjectKind::Touch);
+                        c.object_versions.insert(tid, seat_ver);
                     }
                 }
                 3 => {
@@ -2387,7 +2421,9 @@ impl WaylandServer {
                 ev.i32(x << 8);
                 ev.i32(y << 8);
                 c.push_event(pid, 0, &ev.buf); // wl_pointer.enter
-                c.push_event(pid, 5, &[]); // wl_pointer.frame
+                if c.object_version(pid) >= 5 {
+                    c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
+                }
             }
         }
     }
@@ -2405,7 +2441,9 @@ impl WaylandServer {
                 ev.u32(serial);
                 ev.u32(surf_id);
                 c.push_event(pid, 1, &ev.buf); // wl_pointer.leave
-                c.push_event(pid, 5, &[]); // wl_pointer.frame
+                if c.object_version(pid) >= 5 {
+                    c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
+                }
             }
         }
     }
@@ -2423,7 +2461,9 @@ impl WaylandServer {
                 ev.i32(x << 8);
                 ev.i32(y << 8);
                 c.push_event(pid, 2, &ev.buf); // wl_pointer.motion
-                c.push_event(pid, 5, &[]); // wl_pointer.frame
+                if c.object_version(pid) >= 5 {
+                    c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
+                }
             }
         }
     }
@@ -2443,7 +2483,9 @@ impl WaylandServer {
                 ev.u32(button);
                 ev.u32(u32::from(pressed));
                 c.push_event(pid, 3, &ev.buf); // wl_pointer.button
-                c.push_event(pid, 5, &[]); // wl_pointer.frame
+                if c.object_version(pid) >= 5 {
+                    c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
+                }
             }
         }
     }
@@ -2470,7 +2512,9 @@ impl WaylandServer {
                     ev.i32((dx_tenths * 256) / 10);
                     c.push_event(pid, 4, &ev.buf);
                 }
-                c.push_event(pid, 5, &[]); // wl_pointer.frame
+                if c.object_version(pid) >= 5 {
+                    c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
+                }
             }
         }
     }
@@ -3391,5 +3435,107 @@ mod tests {
         }
         // Pixel (2, 0) remains untouched.
         assert_eq!(&dst[2 * 4..3 * 4], &[0, 0, 0, 0]);
+    }
+
+    fn make_test_server_with_client() -> (WaylandServer, u32) {
+        let mut sv = [-1 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let listener = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let now = Instant::now();
+        let mut clients = HashMap::new();
+        let mut client = WaylandClient::new(client_fd);
+        client.objects.insert(2, ObjectKind::Registry);
+        clients.insert(1, client);
+        let server = WaylandServer {
+            listener,
+            clients,
+            next_client_id: 2,
+            next_window_id: 1,
+            next_serial: 1,
+            windows: HashMap::new(),
+            pending_presents: Vec::new(),
+            pending_frame_callbacks: Vec::new(),
+            last_frame_cb_at: now,
+            display_width: 1440,
+            display_height: 900,
+            display_scale: 2,
+            clipboard_text: String::new(),
+            clipboard_reads: Vec::new(),
+            xwayland: None,
+            x11_display: None,
+            started_at: now,
+        };
+        (server, 1)
+    }
+
+    fn queued_opcodes(server: &WaylandServer, cid: u32, target_obj: u32) -> Vec<u16> {
+        let client = server.clients.get(&cid).unwrap();
+        let mut ops = Vec::new();
+        for chunk in &client.out_queue {
+            if chunk.bytes.len() >= 8 {
+                let obj = u32::from_ne_bytes(chunk.bytes[0..4].try_into().unwrap());
+                let size_op = u32::from_ne_bytes(chunk.bytes[4..8].try_into().unwrap());
+                if obj == target_obj {
+                    ops.push((size_op & 0xffff) as u16);
+                }
+            }
+        }
+        ops
+    }
+
+    #[test]
+    fn wl_seat_v1_omits_name_event_and_v2_sends_it() {
+        let (mut server, cid) = make_test_server_with_client();
+
+        // Bind wl_seat as v1 (like mpv) -> only opcode 0 (capabilities), no opcode 1 (name).
+        let mut bind_v1 = WlWriter::new();
+        bind_v1.u32(GLOBAL_SEAT);
+        bind_v1.string("wl_seat");
+        bind_v1.u32(1);
+        bind_v1.u32(10);
+        server
+            .handle_wl_request(cid, 2, 0, &bind_v1.buf, -1)
+            .unwrap();
+        assert_eq!(queued_opcodes(&server, cid, 10), vec![0]);
+
+        // Bind wl_seat as v2 -> opcode 0 (capabilities) and opcode 1 (name).
+        let mut bind_v2 = WlWriter::new();
+        bind_v2.u32(GLOBAL_SEAT);
+        bind_v2.string("wl_seat");
+        bind_v2.u32(2);
+        bind_v2.u32(11);
+        server
+            .handle_wl_request(cid, 2, 0, &bind_v2.buf, -1)
+            .unwrap();
+        assert_eq!(queued_opcodes(&server, cid, 11), vec![0, 1]);
+    }
+
+    #[test]
+    fn wl_output_v1_omits_scale_and_done_while_v2_sends_them() {
+        let (mut server, cid) = make_test_server_with_client();
+
+        let mut bind_v1 = WlWriter::new();
+        bind_v1.u32(GLOBAL_OUTPUT);
+        bind_v1.string("wl_output");
+        bind_v1.u32(1);
+        bind_v1.u32(20);
+        server
+            .handle_wl_request(cid, 2, 0, &bind_v1.buf, -1)
+            .unwrap();
+        assert_eq!(queued_opcodes(&server, cid, 20), vec![0, 1]);
+
+        let mut bind_v2 = WlWriter::new();
+        bind_v2.u32(GLOBAL_OUTPUT);
+        bind_v2.string("wl_output");
+        bind_v2.u32(2);
+        bind_v2.u32(21);
+        server
+            .handle_wl_request(cid, 2, 0, &bind_v2.buf, -1)
+            .unwrap();
+        assert_eq!(queued_opcodes(&server, cid, 21), vec![0, 1, 3, 2]);
     }
 }

@@ -13,6 +13,15 @@ related:
 - **OS:** macOS 15.0 or newer with `Hypervisor.framework` (`sysctl -n kern.hv_support` returns `1`)
 - **Filesystem:** APFS (standard on macOS) for instant `fclonefileat(2)` Copy-on-Write disk clones
 
+## Download macOS Installer (`.dmg`, Zero Setup)
+
+For the fastest setup without installing Rust, Cargo, or Homebrew, download **`Cowsh-darwin-arm64.dmg`** (and its matching **`Cowsh-darwin-arm64.dmg.sha256`** checksum) from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases).
+
+Open the `.dmg`, drag **Cowsh.app** into **Applications**, and launch it. `Cowsh.app` bundles the signed `cowsh` ARM64 microVM engine (`com.apple.security.hypervisor`) inside the app bundle so you can spin up Linux distros, install Linux GUI apps, run warm pools, and open Linux shells immediately.
+
+> [!NOTE]
+> Verify the download anytime with `shasum -a 256 -c Cowsh-darwin-arm64.dmg.sha256`. Because `Cowsh.app` is open-source and ad-hoc signed, macOS Gatekeeper may ask you to confirm on first launch (right-click **Cowsh.app** → **Open**, or allow in **System Settings → Privacy & Security**).
+
 ## Install via Cargo
 
 ```bash
@@ -37,6 +46,20 @@ To pin a specific release version:
 
 ```bash
 COWSH_VERSION=v0.10.1 curl -fsSL https://raw.githubusercontent.com/suhaibbinyounis/cowsh/main/scripts/install.sh | bash
+```
+
+## Build `Cowsh.app` & `.dmg` from Source
+
+If you prefer building the native macOS app or `.dmg` installer locally:
+
+```bash
+# Build signed Cowsh.app (bundles target/release/cowsh automatically)
+make build
+make macos-app
+./macos/build.sh --install
+
+# Or build both Cowsh.app and dist/Cowsh-darwin-arm64.dmg + .sha256
+make macos-dmg
 ```
 
 ## Verify Your Setup

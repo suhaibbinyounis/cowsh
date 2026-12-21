@@ -1823,7 +1823,7 @@ fn parse_distro(mut args: impl Iterator<Item = String>) -> Result<Action, String
             }
             Ok(Action::DistroCreate {
                 distro: distro.ok_or(
-                    "expected distro name in `cowsh distro create <ubuntu|alpine|debian|fedora|rocky|opensuse> [NAME]`",
+                    "expected distro name in `cowsh distro create <DISTRO> [NAME]` (run `cowsh distro list` to see all presets)",
                 )?,
                 name,
                 memory_mb,

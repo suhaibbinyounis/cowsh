@@ -41,6 +41,16 @@ Open a real Linux terminal in milliseconds. Work with Ubuntu, Debian, Alpine, Fe
 
 Build reproducible environments from `Cowfile` or `Dockerfile` (`cowsh build`), run one test suite across multiple Linux distros in parallel (`cowsh matrix`), control network egress with domain/IP allowlists (`--net-allow`), or drive isolated Linux execution programmatically through `cowsh-sdk` (Rust), the zero-dependency Python and TypeScript SDKs, and the built-in JSON-RPC 2.0 MCP server (`cowsh mcp`). See [Matrix & MCP](./matrix-and-mcp.md) and [Rust SDK](./sdk.md).
 
+## Native macOS App (`Cowsh.app`)
+
+Prefer a visual interface with zero terminal setup? Download **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) (bundles the signed `cowsh` engine — no Rust, Cargo, or Homebrew required), drag `Cowsh.app` to `Applications`, and manage live telemetry, warm pools, 12 Linux distros, the Linux App Store, Shims, IDE bridges, `Cowfile` builds, and parallel matrix runs from a native SwiftUI Control Center and menu bar app.
+
+![Cowsh Control Center Overview showing live CPU, RAM, APFS disk footprint, and warm pools](./assets/app-overview.png)
+
+![Cowsh Snapshots and 12 built-in ARM64 Linux distros gallery](./assets/app-snapshots.png)
+
+See all app screenshots and details in [Mounts, Shims, IDE & Cowsh.app](./macos-integration.md) or [Install & Setup](./install.md).
+
 ## How `cowsh` Is Different
 
 `cowsh` is not trying to be another container daemon or a traditional desktop VM manager. Each tool asks a different question:

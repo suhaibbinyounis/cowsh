@@ -82,3 +82,32 @@ cowsh ide down --all
 - Binds a free localhost port forwarded to guest `sshd` (or `dropbear`) on port `2222`.
 - Enables outbound `--net` and live-mounts your project directory over `virtio-fs`.
 - Writes a ready-to-use `Host cowsh-<name>` entry into `~/.cowsh/ide/ssh_config`.
+
+## Native macOS Control Center & Menu Bar App (`Cowsh.app`)
+
+`Cowsh.app` is a self-contained native SwiftUI macOS companion app (menu bar popover + full Control Center window) that bundles the signed `cowsh` engine so macOS users can run Linux distros and GUI apps with zero Rust, Cargo, or Homebrew setup. Download **`Cowsh-darwin-arm64.dmg`** from [GitHub Releases](https://github.com/suhaibbinyounis/cowsh/releases) and drag `Cowsh.app` to `Applications`.
+
+- **Live Performance & Cleanup:** Real-time CPU (% of total Mac capacity and core count), RAM footprint, APFS disk usage, running process list with one-click kill, warm pool worker controls, and one-click memory/cache cleanup.
+- **Snapshots & 12 Built-In Distros:** Visual distro cards for all 12 built-in Linux presets plus custom ARM64 OCI images with RAM/disk/vCPU sliders, snapshot verification and one-click repair, branching (`--from-snapshot`), disk resizing, kept-clone diff/commit/discard, and a custom **Open Shell With...** launcher (`--mount`, `:ro`, `--net`, `--net-allow`, `--persist`, `-p`).
+- **Linux App Store & Pre-Flight Check:** Search `apt`, `apk`, `dnf`, and `flatpak` repositories, pre-check ARM64 compatibility and download size before installing, toggle `--ephemeral` and `--no-home`, wrap custom commands (`cowsh app add`), and launch or stop apps directly.
+- **Shims & Remote-SSH IDE:** Create and remove host `PATH` shims, copy the shell `PATH` snippet, install `~/.ssh/config` integration, and launch new Cursor, VS Code, or Zed sessions with a folder picker.
+- **Build & Matrix (`PowerTools`):** Run `cowsh matrix` visually across multiple distros in parallel, build `Cowfile`/`Dockerfile` snapshots with live streaming logs, and install the `cowsh mcp` server into Claude Desktop, Cursor, or Windsurf in one click.
+- **Diagnostics, Updates & Shortcuts:** Live streaming command logs, `cowsh doctor`, `cowsh bench` latency runner, auto/manual CLI and app updates, native macOS notifications, `⌘,` Settings (Launch at Login, Dock vs. menu-bar-only, preferred terminal & editor), `⌘1`–`⌘6` tab switching, and `⌘K` Command Palette.
+
+### Screenshots
+
+![Cowsh Control Center Overview — Live telemetry, memory cleanup, and warm pools](../assets/app-overview.png)
+
+![Cowsh Snapshots & 12 Built-In ARM64 Linux Distros](../assets/app-snapshots.png)
+
+![Cowsh Linux App Store — Search, ARM64 compatibility check, and featured apps](../assets/app-store.png)
+
+![Cowsh Build & Matrix — Parallel multi-distro test runner, Cowfile builder, and MCP setup](../assets/app-powertools.png)
+
+Build and install from the repository:
+
+```bash
+make macos-dmg          # Builds dist/Cowsh.app + dist/Cowsh-darwin-arm64.dmg
+./macos/build.sh --install
+```
+

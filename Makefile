@@ -3,13 +3,19 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BIN_RELEASE := $(ROOT)/target/release/cowsh
 BIN_DEBUG := $(ROOT)/target/debug/cowsh
 
-.PHONY: all build debug sign test test-smoke test-e2e test-release-pool bench bench-update fmt clippy guest-init image clean
+.PHONY: all build debug sign macos-app macos-dmg test test-smoke test-e2e test-release-pool bench bench-update fmt clippy guest-init image clean
 
 all: build
 
 build:
 	cargo build --release -p cowsh
 	./scripts/sign.sh $(BIN_RELEASE)
+
+macos-app:
+	./macos/build.sh
+
+macos-dmg: build
+	./macos/build.sh --dmg
 
 debug:
 	cargo build -p cowsh
