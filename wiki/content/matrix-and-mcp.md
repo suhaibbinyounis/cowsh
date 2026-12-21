@@ -174,3 +174,57 @@ Takes no parameters. Returns an array of snapshots with `name`, `ram_mib`, `disk
 #### `cowsh_pool_status`
 
 Accepts an optional `snapshot` string (defaults to the active default snapshot). Returns live `PoolStatus` telemetry (`ready`, `warming`, `busy`, `hits`, memory footprint) or `{"running": false, "snapshot": "..."}` when no pool is active.
+
+## Agent Skills (`SKILL.md` for Claude Code, Codex, Cursor, Gemini CLI & More)
+
+`cowsh` ships a built-in open Agent Skill (`skills/cowsh/SKILL.md` + `references/cli-and-mcp.md`) following the **Agent Skills (`skills.sh` / Vercel `skills`)** standard, teaching AI coding agents when and how to use `cowsh` via both **MCP** and the **CLI**.
+
+### Install with Native Rust CLI (Zero Node.js Required)
+
+The skill is embedded directly inside the `cowsh` binary, so you can install it offline into any supported AI agent:
+
+```bash
+# Auto-detect installed agents globally (~/.claude, ~/.cursor, ~/.gemini, ~/.agents, etc.)
+cowsh skill install --global
+
+# Install into a specific agent (claude-code, codex, cursor, gemini-cli, windsurf, opencode, github-copilot, openclaw, universal, or all)
+cowsh skill install --global -a claude-code,cursor
+
+# Install into the current project (.agents/skills/cowsh — shared by Codex, Cursor, Gemini CLI, OpenCode, Copilot, Warp, Zed)
+cowsh skill install
+
+# Check installed skill locations and whether they are up to date
+cowsh skill list --global
+cowsh skill list
+
+# Print the raw SKILL.md or remove installed copies
+cowsh skill print
+cowsh skill remove --global
+```
+
+### Install with Vercel's `skills` CLI (`npx skills`)
+
+Because `skills/cowsh/SKILL.md` follows the standard repository layout, Node.js users can also install it directly from GitHub with Vercel's CLI:
+
+```bash
+npx skills add suhaibbinyounis/cowsh
+# Or target a specific agent globally:
+npx skills add suhaibbinyounis/cowsh -g -a claude-code
+```
+
+### Supported Agent Paths
+
+| Agent (`-a`) | Project Path | Global Path (`-g`) |
+| --- | --- | --- |
+| `claude-code` | `.claude/skills/cowsh` | `~/.claude/skills/cowsh` |
+| `codex` (Cline, Warp, Zed) | `.agents/skills/cowsh` | `~/.agents/skills/cowsh` |
+| `cursor` | `.agents/skills/cowsh` | `~/.cursor/skills/cowsh` |
+| `gemini-cli` | `.agents/skills/cowsh` | `~/.gemini/skills/cowsh` |
+| `windsurf` | `.windsurf/skills/cowsh` | `~/.codeium/windsurf/skills/cowsh` |
+| `opencode` | `.agents/skills/cowsh` | `~/.config/opencode/skills/cowsh` |
+| `github-copilot` | `.agents/skills/cowsh` | `~/.copilot/skills/cowsh` |
+| `openclaw` | `skills/cowsh` | `~/.openclaw/skills/cowsh` |
+| `universal` | `.agents/skills/cowsh` | `~/.config/agents/skills/cowsh` |
+
+> [!TIP]
+> **Best agent setup:** Pair the **`cowsh` MCP server** (`cowsh mcp`) with the **`cowsh` Agent Skill** (`cowsh skill install --global`). The MCP `initialize` response also includes built-in `instructions` so connected clients immediately know when to choose `cowsh_exec`, stateful `cowsh_session_*`, or `cowsh_matrix`.

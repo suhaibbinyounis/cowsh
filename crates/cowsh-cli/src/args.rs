@@ -214,6 +214,21 @@ pub enum Action {
         path: PathBuf,
     },
     Mcp,
+    SkillInstall {
+        agents: Vec<String>,
+        global: bool,
+        project_dir: Option<PathBuf>,
+    },
+    SkillList {
+        global: bool,
+        project_dir: Option<PathBuf>,
+    },
+    SkillRemove {
+        agents: Vec<String>,
+        global: bool,
+        project_dir: Option<PathBuf>,
+    },
+    SkillPrint,
     Diff {
         base: String,
         clone: PathBuf,
@@ -341,6 +356,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some("--version" | "-V") => Ok(Action::Version),
         Some("doctor") => no_extra(args, Action::Doctor),
         Some("mcp") => no_extra(args, Action::Mcp),
+        Some("skill" | "skills") => parse_skill(args),
         Some("cache") => parse_cache(args),
         Some("shim") => parse_shim(args),
         Some("ide") => parse_ide(args),
@@ -1203,6 +1219,117 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "expected `sync`, `add`, `list`, `launch`, `doctor`, `logs`, `repair`, `reset`, or `rm` after `app`"
                 .into(),
         ),
+    }
+}
+
+fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    match args.next().as_deref() {
+        Some("install" | "add") => {
+            let mut agents: Vec<String> = Vec::new();
+            let mut global = false;
+            let mut project_dir: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-g" | "--global" => global = true,
+                    "-a" | "--agent" => {
+                        let raw = args.next().ok_or("missing value for `--agent`")?;
+                        for part in raw.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                agents.push(t.to_owned());
+                            }
+                        }
+                    }
+                    "--dir" | "--project" => {
+                        project_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing path for `--dir`/`--project`")?,
+                        ));
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `skill install`"));
+                    }
+                    _ => {
+                        for part in arg.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                agents.push(t.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Action::SkillInstall {
+                agents,
+                global,
+                project_dir,
+            })
+        }
+        Some("list" | "ls") => {
+            let mut global = false;
+            let mut project_dir: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-g" | "--global" => global = true,
+                    "--dir" | "--project" => {
+                        project_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing path for `--dir`/`--project`")?,
+                        ));
+                    }
+                    _ => return Err(format!("unknown option `{arg}` for `skill list`")),
+                }
+            }
+            Ok(Action::SkillList {
+                global,
+                project_dir,
+            })
+        }
+        Some("remove" | "rm") => {
+            let mut agents: Vec<String> = Vec::new();
+            let mut global = false;
+            let mut project_dir: Option<PathBuf> = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "-h" | "--help" => return Ok(Action::Help),
+                    "-g" | "--global" => global = true,
+                    "-a" | "--agent" => {
+                        let raw = args.next().ok_or("missing value for `--agent`")?;
+                        for part in raw.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                agents.push(t.to_owned());
+                            }
+                        }
+                    }
+                    "--dir" | "--project" => {
+                        project_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing path for `--dir`/`--project`")?,
+                        ));
+                    }
+                    _ if arg.starts_with('-') => {
+                        return Err(format!("unknown option `{arg}` for `skill remove`"));
+                    }
+                    _ => {
+                        for part in arg.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                agents.push(t.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Action::SkillRemove {
+                agents,
+                global,
+                project_dir,
+            })
+        }
+        Some("print" | "show") => no_extra(args, Action::SkillPrint),
+        Some("-h" | "--help") => Ok(Action::Help),
+        Some(cmd) => Err(format!("unknown skill command `{cmd}`")),
+        None => Err("expected `install`, `list`, `remove`, or `print` after `skill`".into()),
     }
 }
 
@@ -2212,6 +2339,7 @@ USAGE:
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
+    cowsh skill install|list|remove|print [-a|--agent AGENT|all] [-g|--global] [--dir PATH]
     cowsh doctor
     cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]   (or `cowsh --update`)
     cowsh uninstall [-y|--yes] [--keep-data | --data-only]            (or `cowsh --uninstall`)
@@ -2657,6 +2785,26 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(matches!(parse_vec(&["mcp"]).unwrap(), Action::Mcp));
+        match parse_vec(&["skill", "install", "-g", "-a", "claude-code,cursor"]).unwrap() {
+            Action::SkillInstall {
+                agents,
+                global,
+                project_dir,
+            } => {
+                assert_eq!(agents, vec!["claude-code", "cursor"]);
+                assert!(global);
+                assert!(project_dir.is_none());
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(matches!(
+            parse_vec(&["skills", "list", "--global"]).unwrap(),
+            Action::SkillList { global: true, .. }
+        ));
+        assert!(matches!(
+            parse_vec(&["skill", "print"]).unwrap(),
+            Action::SkillPrint
+        ));
 
         assert!(matches!(
             parse_vec(&["distro", "list"]).unwrap(),

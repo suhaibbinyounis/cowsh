@@ -123,7 +123,8 @@ fn handle_line(sdk: &Cowsh, sessions: &mut SessionManager, line: &str) -> Option
                 "serverInfo": {
                     "name": "cowsh",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": "cowsh runs isolated ARM64 Linux microVMs on macOS with Copy-on-Write snapshots. Use cowsh_exec for one-shot ephemeral commands (network is off by default; pass net or net_allow only when needed, and mount host directories with :ro when read-only). Use cowsh_session_start/exec/diff/close for multi-step stateful work on disk-backed snapshots. Use cowsh_matrix to test one command concurrently across multiple Linux distros."
             }
         }),
         "ping" => json!({

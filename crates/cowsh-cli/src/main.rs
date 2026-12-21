@@ -1,6 +1,7 @@
 mod args;
 mod mcp;
 mod self_manage;
+mod skill;
 mod tty;
 
 use std::collections::HashMap;
@@ -113,6 +114,33 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         }
         Action::Mcp => {
             mcp::run_stdio()?;
+            Ok(0)
+        }
+        Action::SkillInstall {
+            agents,
+            global,
+            project_dir,
+        } => {
+            skill::install(&agents, global, project_dir.as_deref())?;
+            Ok(0)
+        }
+        Action::SkillList {
+            global,
+            project_dir,
+        } => {
+            skill::list(global, project_dir.as_deref())?;
+            Ok(0)
+        }
+        Action::SkillRemove {
+            agents,
+            global,
+            project_dir,
+        } => {
+            skill::remove(&agents, global, project_dir.as_deref())?;
+            Ok(0)
+        }
+        Action::SkillPrint => {
+            skill::print();
             Ok(0)
         }
         Action::CacheInfo => {
