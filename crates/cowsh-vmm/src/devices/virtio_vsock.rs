@@ -8,8 +8,8 @@ use crate::devices::virtio_queue::{Virtqueue, VirtqueueState};
 use crate::layout::{VIRTIO_VSOCK_GUEST_CID, VIRTIO_VSOCK_HOST_CID};
 use crate::memory::GuestMemory;
 use crate::protocol::{
-    VS_FRAME_EXIT, VS_FRAME_GUI_C2H, VS_FRAME_STDERR, VS_FRAME_STDOUT, VsockStreamDecoder,
-    encode_vsock_frame,
+    VS_FRAME_EXIT, VS_FRAME_GUI_C2H, VS_FRAME_MAX_PAYLOAD, VS_FRAME_STDERR, VS_FRAME_STDOUT,
+    VsockStreamDecoder,
 };
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
@@ -276,14 +276,27 @@ impl VirtioVsock {
     }
 
     pub fn send_frame(&mut self, kind: u8, payload: &[u8]) {
-        let encoded = encode_vsock_frame(kind, payload);
+        if payload.len() > VS_FRAME_MAX_PAYLOAD {
+            return;
+        }
+        let Ok(payload_len) = u32::try_from(payload.len()) else {
+            return;
+        };
+        let Some(frame_len) = 5usize.checked_add(payload.len()) else {
+            return;
+        };
         if self
             .outbound_stream
             .len()
-            .checked_add(encoded.len())
+            .checked_add(frame_len)
             .is_some_and(|total| total <= MAX_OUTBOUND_STREAM_BYTES)
         {
-            self.outbound_stream.extend(encoded);
+            let mut hdr = [0u8; 5];
+            hdr[0] = kind;
+            hdr[1..5].copy_from_slice(&payload_len.to_le_bytes());
+            self.outbound_stream.reserve(frame_len);
+            self.outbound_stream.extend(hdr);
+            self.outbound_stream.extend(payload.iter().copied());
             self.work_pending = true;
         }
     }
@@ -803,6 +816,7 @@ impl MmioDevice for VirtioVsock {
 mod tests {
     use super::*;
     use crate::layout::RAM_BASE;
+    use crate::protocol::encode_vsock_frame;
     use crate::protocol::{
         VS_FRAME_HDR_SIZE, VS_FRAME_MAX_PAYLOAD, VS_FRAME_WAKE, WakeMode, WakePacket,
     };

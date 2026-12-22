@@ -2452,8 +2452,8 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
         gui_bridge: None,
     };
 
-    match vm.run_traced(wake, io_cfg, "pool-thaw") {
-        Ok((code, trace_report)) => {
+    let deferred_vm = match vm.run_traced_deferred_drop(wake, io_cfg, "pool-thaw") {
+        Ok((code, trace_report, finished_vm)) => {
             if req.trace_startup {
                 let worker_done_ticks = host_ticks();
                 let report_bytes = trace_report.as_deref().map(str::as_bytes).unwrap_or(&[]);
@@ -2473,6 +2473,7 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
                 let reply = [RESP_EXIT, c[0], c[1], c[2], c[3], 0];
                 let _ = send_frame(&client_sock, &reply);
             }
+            Some(finished_vm)
         }
         Err(err) => {
             send_error_reply(&client_sock, &err);
@@ -2482,11 +2483,14 @@ pub fn run_worker_from_inherited_fd(snapshot_name: &str) -> io::Result<()> {
             ) {
                 return Err(err);
             }
+            None
         }
-    }
+    };
+    drop(client_sock);
     drop(stdin_owned);
     drop(signal_owned);
     drop(resize_owned);
+    drop(deferred_vm);
     Ok(())
 }
 

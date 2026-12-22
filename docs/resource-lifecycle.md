@@ -1,10 +1,10 @@
 # Resource Ownership and Dispatch Freshness
 
-This note records the ownership paths reviewed in the pool, VMM, Hypervisor.framework wrapper, VirtIO devices, and snapshot code. The key pool invariant is that a worker is **one shot**: it restores a VM to the frozen baseline, accepts at most one execution request, destroys that VM, replies, and exits. The pool saves guest boot time by preparing VM processes ahead of a request; it does not reuse guest execution state after a request.
+This note records the ownership paths reviewed in the pool, VMM, Hypervisor.framework wrapper, VirtIO devices, and snapshot code. The key pool invariant is that a worker is **one shot**: it restores a VM to the frozen baseline, accepts at most one execution request, detaches client I/O sinks and sends `RESP_EXIT`, drops the `FinishedVm` handle (destroying the Hypervisor VM, GIC, vCPUs, and guest RAM mapping), and exits. The pool saves guest boot time by preparing VM processes ahead of a request; it does not reuse guest execution state after a request.
 
 ## Fresh dispatch invariant
 
-Each ready worker has a new host process, Hypervisor.framework VM, GIC, vCPU, device bus, `MAP_PRIVATE` guest RAM mapping, and (when `base.ext4` is present) an isolated APFS `fclonefileat(2)` copy of the snapshot disk. `PrewarmedVm::run_traced` consumes the prepared VM, and the worker handles one `OP_EXEC` before returning. Dirty guest pages and disk writes belong strictly to that worker process and cannot become the next task's starting state. Both the vsock/memory and `virtio-blk` E2E suites verify that writes inside one dispatch are absent on subsequent dispatches and concurrent workers.
+Each ready worker has a new host process, Hypervisor.framework VM, GIC, vCPU, device bus, `MAP_PRIVATE` guest RAM mapping, and (when `base.ext4` is present) an isolated APFS `fclonefileat(2)` copy of the snapshot disk. `PrewarmedVm::run_traced_deferred_drop` consumes the prepared VM, detaches stdout/stderr/device sinks, and returns a `FinishedVm` handle so the one-shot worker can flush `RESP_EXIT` and close the client socket before paying Hypervisor teardown latency and exiting. Dirty guest pages and disk writes belong strictly to that worker process and cannot become the next task's starting state. Both the vsock/memory and `virtio-blk` E2E suites verify that writes inside one dispatch are absent on subsequent dispatches and concurrent workers.
 
 | State | Baseline and dispatch treatment |
 | --- | --- |

@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use cowsh_hv::{Gic, Reg, Vcpu, VcpuExit, ffi, sys_reg};
@@ -419,10 +419,12 @@ fn wait_for_wfi_or_timer(
         if delta <= 0 {
             return;
         }
-        let freq = vcpu
-            .get_sys_reg(sys_reg::CNTFRQ_EL0)
-            .unwrap_or(24_000_000)
-            .max(1);
+        static CACHED_CNTFRQ: OnceLock<u64> = OnceLock::new();
+        let freq = *CACHED_CNTFRQ.get_or_init(|| {
+            vcpu.get_sys_reg(sys_reg::CNTFRQ_EL0)
+                .unwrap_or(24_000_000)
+                .max(1)
+        });
         let remaining_ns = (delta as u64 as u128).saturating_mul(1_000_000_000) / (freq as u128);
         let cap_ns = u128::from(wfi_wait_cap_ns(is_smp, consecutive_wfi, true));
         let wait = Duration::from_nanos(remaining_ns.min(cap_ns) as u64);

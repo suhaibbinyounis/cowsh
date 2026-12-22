@@ -1165,12 +1165,49 @@ impl NetNat {
     }
 
     fn poll_tcp(&mut self) {
+        if self.tcp_conns.is_empty() {
+            return;
+        }
         let now = Instant::now();
-        let keys: Vec<TcpKey> = self.tcp_conns.keys().copied().collect();
-        for key in keys {
-            let Some(mut conn) = self.tcp_conns.remove(&key) else {
-                continue;
-            };
+        let mut tcp_conns = std::mem::take(&mut self.tcp_conns);
+
+        // Batch poll Connecting / InboundSynSent sockets in a single syscall.
+        let mut pfds: Vec<libc::pollfd> = Vec::new();
+        let mut pfd_keys: Vec<TcpKey> = Vec::new();
+        for (&key, conn) in &tcp_conns {
+            match conn.phase {
+                TcpPhase::Connecting => {
+                    pfds.push(libc::pollfd {
+                        fd: conn.fd.as_raw_fd(),
+                        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
+                        revents: 0,
+                    });
+                    pfd_keys.push(key);
+                }
+                TcpPhase::InboundSynSent => {
+                    pfds.push(libc::pollfd {
+                        fd: conn.fd.as_raw_fd(),
+                        events: libc::POLLERR | libc::POLLHUP,
+                        revents: 0,
+                    });
+                    pfd_keys.push(key);
+                }
+                _ => {}
+            }
+        }
+        let mut ready_revents: Vec<(TcpKey, i16)> = Vec::new();
+        if !pfds.is_empty() {
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) };
+            if rc > 0 {
+                for (pfd, key) in pfds.iter().zip(pfd_keys.iter()) {
+                    if pfd.revents != 0 {
+                        ready_revents.push((*key, pfd.revents));
+                    }
+                }
+            }
+        }
+
+        tcp_conns.retain(|&key, conn| {
             let idle = now.saturating_duration_since(conn.last_active);
             let timeout = match conn.phase {
                 TcpPhase::Connecting | TcpPhase::SynReceived | TcpPhase::InboundSynSent => {
@@ -1181,18 +1218,16 @@ impl NetNat {
             };
             if idle >= timeout {
                 self.send_tcp_rst(key, conn.host_seq, conn.guest_next_seq);
-                continue;
+                return false;
             }
             let mut keep = true;
             match conn.phase {
                 TcpPhase::Connecting => {
-                    let mut pfd = libc::pollfd {
-                        fd: conn.fd.as_raw_fd(),
-                        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-                        revents: 0,
-                    };
-                    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
-                    if rc > 0 && pfd.revents != 0 {
+                    let rev = ready_revents
+                        .iter()
+                        .find_map(|&(k, r)| (k == key).then_some(r))
+                        .unwrap_or(0);
+                    if rev != 0 {
                         let mut so_err: libc::c_int = 0;
                         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
                         let grc = unsafe {
@@ -1208,7 +1243,7 @@ impl NetNat {
                             conn.phase = TcpPhase::SynReceived;
                             conn.last_active = now;
                             let isn = conn.host_seq.wrapping_sub(1);
-                            let seg = build_tcp_segment(
+                            if let Some(frame) = self.build_tcp_ipv4_frame(
                                 key.remote_ip,
                                 GUEST_IP,
                                 key.remote_port,
@@ -1219,10 +1254,9 @@ impl NetNat {
                                 conn.host_rx_window(),
                                 Some(TCP_MSS as u16),
                                 &[],
-                            );
-                            let frame =
-                                self.build_ipv4_frame(key.remote_ip, GUEST_IP, IP_PROTO_TCP, &seg);
-                            self.push_rx(frame);
+                            ) {
+                                self.push_rx(frame);
+                            }
                         } else {
                             self.send_tcp_rst(key, 0, conn.guest_next_seq);
                             keep = false;
@@ -1231,20 +1265,18 @@ impl NetNat {
                 }
                 TcpPhase::SynReceived => {}
                 TcpPhase::InboundSynSent => {
-                    let mut pfd = libc::pollfd {
-                        fd: conn.fd.as_raw_fd(),
-                        events: libc::POLLERR | libc::POLLHUP,
-                        revents: 0,
-                    };
-                    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
-                    if rc > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                    let rev = ready_revents
+                        .iter()
+                        .find_map(|&(k, r)| (k == key).then_some(r))
+                        .unwrap_or(0);
+                    if (rev & (libc::POLLERR | libc::POLLHUP)) != 0 {
                         self.send_tcp_rst(key, conn.host_seq, conn.guest_next_seq);
                         keep = false;
                     }
                 }
                 TcpPhase::Established | TcpPhase::CloseWaitGuest | TcpPhase::FinWaitGuest => {
                     let prev_len = conn.to_host.len();
-                    if !conn.to_host.is_empty() && flush_tcp_to_host(&mut conn).is_err() {
+                    if !conn.to_host.is_empty() && flush_tcp_to_host(conn).is_err() {
                         self.send_tcp_rst(key, conn.host_seq, conn.guest_next_seq);
                         keep = false;
                     } else if conn.to_host.len() < prev_len {
@@ -1264,14 +1296,13 @@ impl NetNat {
                         && !conn.host_eof
                         && matches!(conn.phase, TcpPhase::Established | TcpPhase::CloseWaitGuest)
                     {
-                        self.drain_tcp_from_host(&mut conn, &mut keep);
+                        self.drain_tcp_from_host(conn, &mut keep);
                     }
                 }
             }
-            if keep {
-                self.tcp_conns.insert(key, conn);
-            }
-        }
+            keep
+        });
+        self.tcp_conns = tcp_conns;
     }
 
     fn drain_tcp_from_host(&mut self, conn: &mut TcpConn, keep: &mut bool) {
@@ -1291,7 +1322,7 @@ impl NetNat {
                 let seq = conn.host_seq;
                 conn.host_seq = conn.host_seq.wrapping_add(slice.len() as u32);
                 conn.last_active = Instant::now();
-                let seg = build_tcp_segment(
+                if let Some(frame) = self.build_tcp_ipv4_frame(
                     conn.key.remote_ip,
                     GUEST_IP,
                     conn.key.remote_port,
@@ -1302,9 +1333,9 @@ impl NetNat {
                     conn.host_rx_window(),
                     None,
                     slice,
-                );
-                let frame = self.build_ipv4_frame(conn.key.remote_ip, GUEST_IP, IP_PROTO_TCP, &seg);
-                self.push_rx(frame);
+                ) {
+                    self.push_rx(frame);
+                }
             } else if n == 0 {
                 if self.rx_frames.len() >= MAX_RX_FRAMES {
                     break;
@@ -1314,7 +1345,7 @@ impl NetNat {
                     conn.fin_sent_to_guest = true;
                     let seq = conn.host_seq;
                     conn.host_seq = conn.host_seq.wrapping_add(1);
-                    let seg = build_tcp_segment(
+                    if let Some(frame) = self.build_tcp_ipv4_frame(
                         conn.key.remote_ip,
                         GUEST_IP,
                         conn.key.remote_port,
@@ -1325,10 +1356,9 @@ impl NetNat {
                         conn.host_rx_window(),
                         None,
                         &[],
-                    );
-                    let frame =
-                        self.build_ipv4_frame(conn.key.remote_ip, GUEST_IP, IP_PROTO_TCP, &seg);
-                    self.push_rx(frame);
+                    ) {
+                        self.push_rx(frame);
+                    }
                     if conn.phase == TcpPhase::CloseWaitGuest {
                         *keep = false;
                     } else {
@@ -1352,7 +1382,7 @@ impl NetNat {
     }
 
     fn send_tcp_rst(&mut self, key: TcpKey, seq: u32, ack: u32) {
-        let seg = build_tcp_segment(
+        if let Some(frame) = self.build_tcp_ipv4_frame(
             key.remote_ip,
             GUEST_IP,
             key.remote_port,
@@ -1363,9 +1393,9 @@ impl NetNat {
             0,
             None,
             &[],
-        );
-        let frame = self.build_ipv4_frame(key.remote_ip, GUEST_IP, IP_PROTO_TCP, &seg);
-        self.push_rx(frame);
+        ) {
+            self.push_rx(frame);
+        }
     }
 
     fn map_target_ip(&self, dst_ip: Ipv4Addr, dst_port: u16) -> Ipv4Addr {
@@ -1430,6 +1460,70 @@ impl NetNat {
         let csum = internet_checksum(&out[ip_start..ip_start + 20]);
         out[ip_start + 10..ip_start + 12].copy_from_slice(&csum.to_be_bytes());
         out.extend_from_slice(payload);
+        Some(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tcp_ipv4_frame(
+        &mut self,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        mss: Option<u16>,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let tcp_hdr_len: usize = if mss.is_some() { 24 } else { 20 };
+        let tcp_len = tcp_hdr_len.checked_add(payload.len())?;
+        let total_len = u16::try_from(20usize.checked_add(tcp_len)?).ok()?;
+        let ident = self.ip_ident;
+        self.ip_ident = self.ip_ident.wrapping_add(1);
+
+        let mut out = Vec::with_capacity(ETH_HDR_LEN + usize::from(total_len));
+        out.extend_from_slice(&GUEST_MAC);
+        out.extend_from_slice(&GATEWAY_MAC);
+        out.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+
+        let ip_start = out.len();
+        out.extend_from_slice(&[
+            0x45,
+            0,
+            (total_len >> 8) as u8,
+            total_len as u8,
+            (ident >> 8) as u8,
+            ident as u8,
+            0x40,
+            0x00,
+            64,
+            IP_PROTO_TCP,
+            0,
+            0,
+        ]);
+        out.extend_from_slice(&src_ip.octets());
+        out.extend_from_slice(&dst_ip.octets());
+        let ip_csum = internet_checksum(&out[ip_start..ip_start + 20]);
+        out[ip_start + 10..ip_start + 12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        let tcp_start = out.len();
+        out.extend_from_slice(&src_port.to_be_bytes());
+        out.extend_from_slice(&dst_port.to_be_bytes());
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&ack.to_be_bytes());
+        out.push(((tcp_hdr_len / 4) as u8) << 4);
+        out.push(flags);
+        out.extend_from_slice(&window.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // checksum
+        out.extend_from_slice(&0u16.to_be_bytes()); // urgent
+        if let Some(m) = mss {
+            out.extend_from_slice(&[2, 4, (m >> 8) as u8, m as u8]);
+        }
+        out.extend_from_slice(payload);
+        let tcp_csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, &out[tcp_start..]);
+        out[tcp_start + 16..tcp_start + 18].copy_from_slice(&tcp_csum.to_be_bytes());
         Some(out)
     }
 }
@@ -1544,25 +1638,54 @@ fn connect_nonblock_tcp(ip: Ipv4Addr, port: u16) -> io::Result<(OwnedFd, bool)> 
 }
 
 fn discover_host_dns() -> Ipv4Addr {
+    const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+    const DNS_FALLBACK_TTL: Duration = Duration::from_secs(5);
+    static CACHED_HOST_DNS: std::sync::Mutex<Option<(Ipv4Addr, Instant, bool)>> =
+        std::sync::Mutex::new(None);
+
+    let now = Instant::now();
+    if let Ok(guard) = CACHED_HOST_DNS.lock()
+        && let Some((ip, at, is_fallback)) = *guard
+    {
+        let ttl = if is_fallback {
+            DNS_FALLBACK_TTL
+        } else {
+            DNS_CACHE_TTL
+        };
+        if now.saturating_duration_since(at) < ttl {
+            return ip;
+        }
+    }
+
     let mut loopback_fallback = None;
+    let mut resolved = None;
     if let Ok(text) = fs::read_to_string("/etc/resolv.conf")
         && let Some(ip) = parse_resolv_conf_dns(&text)
     {
         if !ip.is_loopback() {
-            return ip;
+            resolved = Some(ip);
+        } else {
+            loopback_fallback = Some(ip);
         }
-        loopback_fallback = Some(ip);
     }
-    if let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--dns")
-        .output()
+    if resolved.is_none()
+        && let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
+            .arg("--dns")
+            .output()
         && output.status.success()
         && let Ok(text) = std::str::from_utf8(&output.stdout)
         && let Some(ip) = parse_scutil_dns(text)
     {
-        return ip;
+        resolved = Some(ip);
     }
-    loopback_fallback.unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
+    let (ip, is_fallback) = match resolved.or(loopback_fallback) {
+        Some(ip) => (ip, false),
+        None => (Ipv4Addr::new(1, 1, 1, 1), true),
+    };
+    if let Ok(mut guard) = CACHED_HOST_DNS.lock() {
+        *guard = Some((ip, now, is_fallback));
+    }
+    ip
 }
 
 fn parse_resolv_conf_dns(text: &str) -> Option<Ipv4Addr> {

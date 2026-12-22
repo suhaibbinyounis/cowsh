@@ -1265,7 +1265,15 @@ fn run_guest(
         None
     };
 
-    if !effective_cold {
+    let preserve_disk = keep_disk || persist;
+    let pool_eligible = !effective_cold
+        && !preserve_disk
+        && !gui
+        && publish.is_empty()
+        && net_allow.is_empty()
+        && mount_shared_dir.is_none()
+        && std::env::var_os("COWSH_NO_POOL").is_none();
+    if !effective_cold && !pool_eligible {
         if auto_create
             && name != "default"
             && !store.snapshot(name)?.join("manifest.json").is_file()
@@ -1304,8 +1312,8 @@ fn run_guest(
         None
     };
     let mut term = TerminalSession::start(interactive)?;
-    let rows = term.rows;
-    let cols = term.cols;
+    let mut rows = term.rows;
+    let mut cols = term.cols;
     let mode = if interactive {
         WakeMode::Interactive
     } else {
@@ -1315,7 +1323,7 @@ fn run_guest(
     let net_active = net || !publish.is_empty() || !net_allow.is_empty();
     let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
-    let preserve_disk = keep_disk || persist;
+
     let result: io::Result<(i32, Option<PathBuf>)> =
         if let Some((kernel_bytes, initrd_bytes, ram_size)) = cold_artifacts {
             let cold_cmd = if !interactive && let Some(ref m) = mount {
@@ -1419,13 +1427,7 @@ fn run_guest(
                     &effective_cmd,
                 );
             }
-            let use_pool = !preserve_disk
-                && !gui
-                && publish.is_empty()
-                && net_allow.is_empty()
-                && mount_shared_dir.is_none()
-                && std::env::var_os("COWSH_NO_POOL").is_none();
-            let pooled = if use_pool {
+            let pooled = if pool_eligible {
                 match pool::try_exec_with_net(
                     &store,
                     name,
@@ -1465,6 +1467,35 @@ fn run_guest(
                 }
                 Ok((outcome.exit_code, None))
             } else {
+                if pool_eligible {
+                    if auto_create
+                        && name != "default"
+                        && !dir.join("manifest.json").is_file()
+                        && oci::lookup_distro_preset(name).is_some()
+                    {
+                        let _ = term.restore();
+                        drop(term);
+                        eprintln!("Auto-creating missing distro snapshot `{name}`...");
+                        let status = Command::new(std::env::current_exe()?)
+                            .env("COWSH_HOME", store.root())
+                            .env("COWSH_BOOTSTRAP", "1")
+                            .args(["distro", "create", name])
+                            .status()?;
+                        if !status.success() {
+                            return Err(io::Error::other(format!(
+                                "failed to auto-create distro snapshot `{name}` ({status})"
+                            ))
+                            .into());
+                        }
+                        term = TerminalSession::start(interactive)?;
+                        rows = term.rows;
+                        cols = term.cols;
+                    }
+                    if let Err(err) = ensure_snapshot(name, &store) {
+                        let _ = term.restore();
+                        return Err(err);
+                    }
+                }
                 let mut wake =
                     make_wake_packet_with_flags(mode, net_active, gui, effective_cmd, rows, cols)?;
                 wake.env = env;
@@ -1816,7 +1847,6 @@ fn pool_exec(
     };
     let snapshot = snapshot_owned.as_str();
     if !batch {
-        ensure_snapshot(snapshot, &store)?;
         let snap_dir = store.snapshot(snapshot)?;
         let runtime = cowsh_sdk::cowfile::read_runtime_config(&snap_dir);
         let cmd_str = command.unwrap_or_default();
@@ -1860,6 +1890,7 @@ fn pool_exec(
             }
             return Ok(normalize_exit_code(outcome.exit_code));
         }
+        ensure_snapshot(snapshot, &store)?;
         if no_fallback {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

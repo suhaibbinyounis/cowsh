@@ -102,6 +102,7 @@ fn run(
     // stdin on `-c` thaws never races with ECHO/ONLCR and `-c` runs avoid extra syscalls.
     let _ = configure_console_tty_fd(console.as_raw_fd(), 1, 0, 0);
     set_default_hostname();
+    bring_up_loopback();
     let disk_mode = setup_block_disk()?;
     *disk_mode_slot = disk_mode;
     let vsock_listener = open_vsock_listener();
@@ -122,6 +123,10 @@ fn run(
     }
     let mut console = Some(console);
     if let Some(listener) = vsock_listener {
+        // Install SIGCHLD self-pipe once before freezing so thawed runs avoid
+        // per-wake pipe2 + fcntl + sigaction syscalls.
+        let sigchld = SigchldWatcher::install()?;
+        let mut net_was_up = false;
         loop {
             reap_zombies();
             control.write_all(FREEZE_MAGIC)?;
@@ -140,12 +145,15 @@ fn run(
             let wake = WakePacket::decode_slice(&payload)?;
             reseed_kernel_rng(&urandom, &wake.entropy)?;
             set_clock(wake.unix_sec, wake.unix_nsec)?;
-            configure_guest_networking(wake.net, disk_mode)?;
+            if wake.net || net_was_up {
+                configure_guest_networking(wake.net, disk_mode)?;
+                net_was_up = wake.net;
+            }
             let warm_setup = is_warm_setup_mode(wake.mode);
             if !warm_setup {
                 console.take();
             }
-            let exit_code = run_payload_vsock(&wake, conn_fd, disk_mode)?;
+            let exit_code = run_payload_vsock(&wake, conn_fd, sigchld.rd.as_raw_fd(), disk_mode)?;
             if !warm_setup || exit_code != 0 {
                 teardown_block_disk(disk_mode);
                 *disk_mode_slot = DiskMode::None;
@@ -763,14 +771,20 @@ fn delete_default_gateway(sock: RawFd, ifname: &str, gateway: [u8; 4]) {
     }
 }
 
+fn bring_up_loopback() {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock >= 0 {
+        let _guard = unsafe { OwnedFd::from_raw_fd(sock) };
+        let _ = set_if_up(sock, "lo", true);
+    }
+}
+
 fn configure_guest_networking(enable: bool, disk_mode: DiskMode) -> io::Result<()> {
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if sock < 0 {
         return Err(io::Error::last_os_error());
     }
     let _guard = unsafe { OwnedFd::from_raw_fd(sock) };
-    // Always bring up loopback so distro tools can bind 127.0.0.1 even offline.
-    let _ = set_if_up(sock, "lo", true);
     let resolv_path = if disk_mode == DiskMode::ChrootRootfs {
         Path::new("/mnt/etc/resolv.conf")
     } else {
@@ -1184,8 +1198,13 @@ fn open_pty_pair(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> io::Result<i32> {
-    let sigchld = SigchldWatcher::install()?;
+fn run_payload_vsock(
+    wake: &WakePacket,
+    conn_fd: RawFd,
+    sigchld_rd: RawFd,
+    disk_mode: DiskMode,
+) -> io::Result<i32> {
+    drain_nonblock_pipe(sigchld_rd);
     let interactive = is_interactive_mode(wake.mode);
     let warm_setup = is_warm_setup_mode(wake.mode);
     let chroot_rootfs = disk_mode == DiskMode::ChrootRootfs;
@@ -1241,7 +1260,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
         pump_vsock_child(
             child,
             conn_fd,
-            sigchld.rd.as_raw_fd(),
+            sigchld_rd,
             None,
             None,
             None,
@@ -1266,7 +1285,7 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
         pump_vsock_child(
             child,
             conn_fd,
-            sigchld.rd.as_raw_fd(),
+            sigchld_rd,
             Some(stdin_wr),
             Some(stdout_rd),
             Some(stderr_rd),

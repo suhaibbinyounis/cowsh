@@ -4,6 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -599,48 +600,69 @@ fn decode_vcpu_entry(c: &mut Cursor<'_>) -> io::Result<VcpuSnapshotEntry> {
     let fpcr = c.u64()?;
     let fpsr = c.u64()?;
 
+    static SORTED_SYS_REGS: OnceLock<Vec<u16>> = OnceLock::new();
+    let allowed_sys = SORTED_SYS_REGS.get_or_init(|| {
+        let mut regs = Vec::with_capacity(sys_reg::MUTABLE_SYS_REGS.len() + 1);
+        regs.extend_from_slice(sys_reg::MUTABLE_SYS_REGS);
+        regs.push(sys_reg::CNTP_TVAL_EL0);
+        regs.sort_unstable();
+        regs.dedup();
+        regs
+    });
     let sys_count = c.u32()? as usize;
-    let max_sys = sys_reg::MUTABLE_SYS_REGS.len() + 1; // +1 for legacy CNTP_TVAL_EL0
-    if sys_count > max_sys {
+    if sys_count > allowed_sys.len() {
         return Err(invalid("snapshot has too many system registers"));
     }
+    const _: () = assert!(sys_reg::MUTABLE_SYS_REGS.len() < 256);
     let mut sys_regs = Vec::with_capacity(sys_count);
-    let mut seen_sys = std::collections::HashSet::with_capacity(sys_count);
+    let mut seen_sys = [0u64; 4]; // supports up to 256 allowed sys regs
     for _ in 0..sys_count {
         let id = c.u32()?;
         let reg = u16::try_from(id).map_err(|_| invalid("system register ID is out of range"))?;
-        if !sys_reg::MUTABLE_SYS_REGS.contains(&reg) && reg != sys_reg::CNTP_TVAL_EL0 {
+        let Ok(idx) = allowed_sys.binary_search(&reg) else {
             return Err(invalid(format!(
                 "snapshot contains disallowed system register ID 0x{reg:04x}"
             )));
-        }
-        if !seen_sys.insert(reg) {
+        };
+        let bit = 1u64 << (idx & 63);
+        if (seen_sys[idx >> 6] & bit) != 0 {
             return Err(invalid(format!(
                 "snapshot contains duplicate system register ID 0x{reg:04x}"
             )));
         }
+        seen_sys[idx >> 6] |= bit;
         sys_regs.push((reg, c.u64()?));
     }
 
+    static SORTED_ICC_REGS: OnceLock<Vec<u16>> = OnceLock::new();
+    let allowed_icc = SORTED_ICC_REGS.get_or_init(|| {
+        let mut regs = gic_icc_reg::EL1_ICC_REGS.to_vec();
+        regs.sort_unstable();
+        regs.dedup();
+        regs
+    });
     let icc_count = c.u32()? as usize;
-    if icc_count > gic_icc_reg::EL1_ICC_REGS.len() {
+    if icc_count > allowed_icc.len() {
         return Err(invalid("snapshot has too many GIC ICC registers"));
     }
+    const _: () = assert!(gic_icc_reg::EL1_ICC_REGS.len() <= 64);
     let mut icc_regs = Vec::with_capacity(icc_count);
-    let mut seen_icc = std::collections::HashSet::with_capacity(icc_count);
+    let mut seen_icc = 0u64; // supports up to 64 allowed ICC regs
     for _ in 0..icc_count {
         let id = c.u32()?;
         let reg = u16::try_from(id).map_err(|_| invalid("GIC ICC register ID is out of range"))?;
-        if !gic_icc_reg::EL1_ICC_REGS.contains(&reg) {
+        let Ok(idx) = allowed_icc.binary_search(&reg) else {
             return Err(invalid(format!(
                 "snapshot contains disallowed GIC ICC register ID 0x{reg:04x}"
             )));
-        }
-        if !seen_icc.insert(reg) {
+        };
+        let bit = 1u64 << idx;
+        if (seen_icc & bit) != 0 {
             return Err(invalid(format!(
                 "snapshot contains duplicate GIC ICC register ID 0x{reg:04x}"
             )));
         }
+        seen_icc |= bit;
         icc_regs.push((reg, c.u64()?));
     }
 
@@ -1529,26 +1551,29 @@ fn parse_major_minor(v: &str) -> Option<(u64, u64)> {
 }
 
 fn read_macos_version() -> Option<(u64, u64)> {
-    let mut buf = [0u8; 64];
-    let mut len = buf.len();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.osproductversion".as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len == 0 {
-        return None;
-    }
-    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
-    let s = std::str::from_utf8(&buf[..end]).ok()?.trim();
-    let mut parts = s.split('.');
-    let major = parse_numeric_part(parts.next()?)?;
-    let minor = parts.next().and_then(parse_numeric_part).unwrap_or(0);
-    Some((major, minor))
+    static MACOS_VERSION: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *MACOS_VERSION.get_or_init(|| {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+        let s = std::str::from_utf8(&buf[..end]).ok()?.trim();
+        let mut parts = s.split('.');
+        let major = parse_numeric_part(parts.next()?)?;
+        let minor = parts.next().and_then(parse_numeric_part).unwrap_or(0);
+        Some((major, minor))
+    })
 }
 
 /// Allows patch-level VMM upgrades (same `major.minor`) to keep using existing snapshots

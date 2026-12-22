@@ -1,6 +1,5 @@
 use std::io;
 use std::ops::Deref;
-use std::ptr;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering, fence};
 
 use crate::memory::GuestMemory;
@@ -521,43 +520,11 @@ fn walk_table(
 }
 
 fn read_volatile_bytes(mem: &GuestMemory, ipa: u64, out: &mut [u8]) -> io::Result<()> {
-    let src = mem.host_mut_ptr_at_ipa(ipa, out.len())?.cast_const();
-    let mut i = 0usize;
-    let total = out.len();
-    while i < total && !((src as usize + i).is_multiple_of(8)) {
-        out[i] = unsafe { ptr::read_volatile(src.add(i)) };
-        i += 1;
-    }
-    while i + 8 <= total {
-        let word = unsafe { ptr::read_volatile(src.add(i).cast::<u64>()) };
-        out[i..i + 8].copy_from_slice(&word.to_ne_bytes());
-        i += 8;
-    }
-    while i < total {
-        out[i] = unsafe { ptr::read_volatile(src.add(i)) };
-        i += 1;
-    }
-    Ok(())
+    mem.read_at_ipa(ipa, out)
 }
 
 fn write_volatile_bytes(mem: &GuestMemory, ipa: u64, data: &[u8]) -> io::Result<()> {
-    let dst = mem.host_mut_ptr_at_ipa(ipa, data.len())?;
-    let mut i = 0usize;
-    let total = data.len();
-    while i < total && !((dst as usize + i).is_multiple_of(8)) {
-        unsafe { ptr::write_volatile(dst.add(i), data[i]) };
-        i += 1;
-    }
-    while i + 8 <= total {
-        let word = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
-        unsafe { ptr::write_volatile(dst.add(i).cast::<u64>(), word) };
-        i += 8;
-    }
-    while i < total {
-        unsafe { ptr::write_volatile(dst.add(i), data[i]) };
-        i += 1;
-    }
-    Ok(())
+    mem.write_dma_relaxed_at_ipa(ipa, data)
 }
 
 fn read_u16(mem: &GuestMemory, ipa: u64) -> io::Result<u16> {

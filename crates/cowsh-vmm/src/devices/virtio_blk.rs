@@ -74,7 +74,6 @@ pub struct VirtioBlk {
     status: u32,
     queue: Virtqueue,
     work_pending: bool,
-    scratch_io: Vec<u8>,
 }
 
 impl Default for VirtioBlk {
@@ -99,7 +98,6 @@ impl VirtioBlk {
             status: 0,
             queue: Virtqueue::new(128),
             work_pending: false,
-            scratch_io: Vec::new(),
         }
     }
 
@@ -276,15 +274,14 @@ impl VirtioBlk {
                     Ok(1)
                 } else if let Some(byte_off) = checked_disk_range(sector, data_len, self.disk_len) {
                     let fd = self.backing.as_ref().unwrap().as_raw_fd();
-                    let mut scratch = std::mem::take(&mut self.scratch_io);
-                    scratch.resize(data_len, 0);
-                    let write_res =
-                        read_blk_payload(mem, &chain.readable, BLK_REQ_HDR_LEN, &mut scratch)
-                            .and_then(|()| pwrite_all(fd, &scratch, byte_off));
-                    if scratch.capacity() > MAX_BLK_IO_BYTES {
-                        scratch = Vec::new();
-                    }
-                    self.scratch_io = scratch;
+                    let write_res = pwritev_from_guest(
+                        fd,
+                        mem,
+                        &chain.readable,
+                        BLK_REQ_HDR_LEN,
+                        data_len,
+                        byte_off,
+                    );
                     let status = match write_res {
                         Ok(()) => VIRTIO_BLK_S_OK,
                         Err(_) => VIRTIO_BLK_S_IOERR,
@@ -776,9 +773,19 @@ fn pwrite_zeroes(fd: libc::c_int, mut offset: u64, mut remaining: usize) -> io::
     Ok(())
 }
 
-fn pwrite_all(fd: libc::c_int, data: &[u8], mut offset: u64) -> io::Result<()> {
+fn pwritev_from_guest(
+    fd: libc::c_int,
+    mem: &GuestMemory,
+    readable: &[(u64, u32)],
+    mut skip: usize,
+    mut remaining: usize,
+    mut offset: u64,
+) -> io::Result<()> {
+    if remaining == 0 {
+        return Ok(());
+    }
     if offset
-        .checked_add(data.len() as u64)
+        .checked_add(remaining as u64)
         .is_none_or(|e| e > i64::MAX as u64)
     {
         return Err(io::Error::new(
@@ -786,16 +793,59 @@ fn pwrite_all(fd: libc::c_int, data: &[u8], mut offset: u64) -> io::Result<()> {
             "virtio-blk write offset overflow",
         ));
     }
-    let mut written = 0usize;
-    while written < data.len() {
-        let rc = unsafe {
-            libc::pwrite(
-                fd,
-                data[written..].as_ptr().cast::<libc::c_void>(),
-                data.len() - written,
-                offset as libc::off_t,
-            )
+    let mut iov_stack = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; 16];
+    let mut iov_heap: Vec<libc::iovec> = Vec::new();
+    let mut count = 0usize;
+    for &(addr, len) in readable {
+        if remaining == 0 {
+            break;
+        }
+        let len = len as usize;
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        let start = skip;
+        skip = 0;
+        let take = (len - start).min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let ptr = mem.host_mut_ptr_at_ipa(addr + start as u64, take)?;
+        let iov = libc::iovec {
+            iov_base: ptr.cast::<libc::c_void>(),
+            iov_len: take,
         };
+        if iov_heap.is_empty() && count < iov_stack.len() {
+            iov_stack[count] = iov;
+            count += 1;
+        } else {
+            if iov_heap.is_empty() {
+                iov_heap.reserve(readable.len());
+                iov_heap.extend_from_slice(&iov_stack[..count]);
+            }
+            iov_heap.push(iov);
+        }
+        remaining -= take;
+    }
+    if remaining > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "virtio-blk payload shorter than expected",
+        ));
+    }
+    let iovs: &mut [libc::iovec] = if iov_heap.is_empty() {
+        &mut iov_stack[..count]
+    } else {
+        iov_heap.as_mut_slice()
+    };
+    let mut idx = 0usize;
+    while idx < iovs.len() {
+        let iovcnt = (iovs.len() - idx).min(MAX_PREADV_IOVS) as libc::c_int;
+        let rc = unsafe { libc::pwritev(fd, iovs[idx..].as_ptr(), iovcnt, offset as libc::off_t) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -806,12 +856,21 @@ fn pwrite_all(fd: libc::c_int, data: &[u8], mut offset: u64) -> io::Result<()> {
         if rc == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "zero-byte write during virtio-blk pwrite",
+                "zero-byte write during virtio-blk pwritev",
             ));
         }
-        let n = rc as usize;
-        written += n;
+        let mut n = rc as usize;
         offset += n as u64;
+        while n > 0 && idx < iovs.len() {
+            if n >= iovs[idx].iov_len {
+                n -= iovs[idx].iov_len;
+                idx += 1;
+            } else {
+                iovs[idx].iov_base = unsafe { iovs[idx].iov_base.cast::<u8>().add(n).cast() };
+                iovs[idx].iov_len -= n;
+                n = 0;
+            }
+        }
     }
     Ok(())
 }

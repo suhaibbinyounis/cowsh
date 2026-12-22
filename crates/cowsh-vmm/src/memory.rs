@@ -298,23 +298,24 @@ unsafe fn volatile_read_from_guest(src: *const u8, dst: *mut u8, len: usize) {
         return;
     }
     let mut off = 0usize;
-    let align_pad = src.align_offset(align_of::<u64>()).min(len);
-    while off < align_pad {
+    // Align guest `src` to 8 bytes with volatile byte reads.
+    while off < len && !src.wrapping_add(off).addr().is_multiple_of(8) {
         unsafe {
-            ptr::write(dst.add(off), ptr::read_volatile(src.add(off)));
+            *dst.add(off) = ptr::read_volatile(src.add(off));
         }
         off += 1;
     }
-    while len - off >= size_of::<u64>() {
+    // Bulk volatile 8-byte word reads from aligned guest RAM into host buffer.
+    while off + 8 <= len {
         let word = unsafe { ptr::read_volatile(src.add(off).cast::<u64>()) };
         unsafe {
-            ptr::write_unaligned(dst.add(off).cast::<u64>(), word);
+            ptr::copy_nonoverlapping(word.to_ne_bytes().as_ptr(), dst.add(off), 8);
         }
-        off += size_of::<u64>();
+        off += 8;
     }
     while off < len {
         unsafe {
-            ptr::write(dst.add(off), ptr::read_volatile(src.add(off)));
+            *dst.add(off) = ptr::read_volatile(src.add(off));
         }
         off += 1;
     }
@@ -328,23 +329,25 @@ unsafe fn volatile_write_to_guest(dst: *mut u8, src: *const u8, len: usize) {
         return;
     }
     let mut off = 0usize;
-    let align_pad = dst.align_offset(align_of::<u64>()).min(len);
-    while off < align_pad {
+    // Align guest `dst` to 8 bytes with volatile byte writes.
+    while off < len && !dst.wrapping_add(off).addr().is_multiple_of(8) {
         unsafe {
-            ptr::write_volatile(dst.add(off), ptr::read(src.add(off)));
+            ptr::write_volatile(dst.add(off), *src.add(off));
         }
         off += 1;
     }
-    while len - off >= size_of::<u64>() {
-        let word = unsafe { ptr::read_unaligned(src.add(off).cast::<u64>()) };
+    // Bulk volatile 8-byte word writes from host buffer into aligned guest RAM.
+    while off + 8 <= len {
+        let mut bytes = [0u8; 8];
         unsafe {
-            ptr::write_volatile(dst.add(off).cast::<u64>(), word);
+            ptr::copy_nonoverlapping(src.add(off), bytes.as_mut_ptr(), 8);
+            ptr::write_volatile(dst.add(off).cast::<u64>(), u64::from_ne_bytes(bytes));
         }
-        off += size_of::<u64>();
+        off += 8;
     }
     while off < len {
         unsafe {
-            ptr::write_volatile(dst.add(off), ptr::read(src.add(off)));
+            ptr::write_volatile(dst.add(off), *src.add(off));
         }
         off += 1;
     }

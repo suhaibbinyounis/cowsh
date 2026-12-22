@@ -1,2 +1,3 @@
 [target.aarch64-apple-darwin]
 runner = "scripts/run-signed.sh"
+rustflags = ["-C", "target-cpu=apple-m1"]

@@ -2460,6 +2460,13 @@ fn default_disk_tmp_dir(snapshot_dir: &Path) -> PathBuf {
 ///
 /// Because `Hypervisor.framework` scopes `hv_vm_create` to a host process, only one
 /// `PrewarmedVm` (or active VM) may exist in a given process at any time.
+/// Holds the Hypervisor `Machine` after guest execution finishes so callers (such as
+/// pool workers) can deliver the exit status to the client before paying `hv_vm_destroy`
+/// and `munmap` teardown latency.
+pub struct FinishedVm {
+    _machine: Machine,
+}
+
 pub struct PrewarmedVm {
     machine: Machine,
     manifest: SnapshotManifest,
@@ -2610,6 +2617,24 @@ impl PrewarmedVm {
         self.run_traced_with_net(wake, io_cfg, trace_kind, &[])
     }
 
+    /// Like `run_traced`, but returns a `FinishedVm` handle instead of dropping the
+    /// Hypervisor VM before returning, allowing pool workers to flush `RESP_EXIT` first.
+    pub fn run_traced_deferred_drop(
+        self,
+        wake: WakePacket,
+        io_cfg: RunIo,
+        trace_kind: &str,
+    ) -> io::Result<(i32, Option<String>, FinishedVm)> {
+        self.run_traced_inner(wake, io_cfg, trace_kind, &[], NetPolicy::default(), true)
+            .map(|(code, report, finished)| {
+                (
+                    code,
+                    report,
+                    finished.expect("deferred drop returns FinishedVm"),
+                )
+            })
+    }
+
     pub fn run_traced_with_net(
         self,
         wake: WakePacket,
@@ -2621,13 +2646,26 @@ impl PrewarmedVm {
     }
 
     pub fn run_traced_with_net_policy(
-        mut self,
+        self,
         wake: WakePacket,
         io_cfg: RunIo,
         trace_kind: &str,
         publish: &[(u16, u16)],
         net_policy: NetPolicy,
     ) -> io::Result<(i32, Option<String>)> {
+        self.run_traced_inner(wake, io_cfg, trace_kind, publish, net_policy, false)
+            .map(|(code, report, _)| (code, report))
+    }
+
+    fn run_traced_inner(
+        mut self,
+        wake: WakePacket,
+        io_cfg: RunIo,
+        trace_kind: &str,
+        publish: &[(u16, u16)],
+        net_policy: NetPolicy,
+        defer_drop: bool,
+    ) -> io::Result<(i32, Option<String>, Option<FinishedVm>)> {
         let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
         let net_active = wake.net || !publish.is_empty() || net_policy.is_restricted();
         if self.trace.is_none()
@@ -2716,6 +2754,14 @@ impl PrewarmedVm {
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
         let flush_res = {
             let mut dev = self.machine.devices.lock().unwrap();
+            // Detach stdout/stderr sinks so client FDs are flushed and closed before
+            // any deferred VM teardown.
+            if self.vsock_active {
+                dev.vsock
+                    .set_sinks(Box::new(io::sink()), Box::new(io::sink()));
+            } else {
+                dev.uart0.set_sink(Box::new(io::sink()));
+            }
             dev.vsock.set_gui_sink(None);
             dev.snd.set_notify_fd(None);
             dev.snd.detach();
@@ -2742,7 +2788,14 @@ impl PrewarmedVm {
                 return Err(err);
             }
         };
-        drop(self.machine);
+        let deferred = if defer_drop {
+            Some(FinishedVm {
+                _machine: self.machine,
+            })
+        } else {
+            drop(self.machine);
+            None
+        };
         let report = self.trace.take().map(|mut tr| {
             if let Some(t) = t_drop {
                 tr.teardown_ms = elapsed_ms(t);
@@ -2752,7 +2805,7 @@ impl PrewarmedVm {
             }
             tr.format_report(trace_kind)
         });
-        Ok((code, report))
+        Ok((code, report, deferred))
     }
 }
 
