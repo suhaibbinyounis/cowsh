@@ -201,12 +201,13 @@ struct ShellLaunchOptions: Sendable, Equatable {
 }
 
 struct MatrixTargetResult: Identifiable, Sendable, Equatable {
-    var id: String { target }
+    let id = UUID()
     let target: String
     let passed: Bool
-    let exitCode: Int32
+    let exitCode: Int32?
     let durationMs: Double?
     let output: String
+    let error: String?
 }
 
 struct KeptCloneInfo: Identifiable, Sendable, Equatable {
@@ -349,13 +350,15 @@ struct PoolStatus: Sendable, Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        let decodedPid = try c.decodeIfPresent(Int.self, forKey: .pid)
+        let decodedTarget = try c.decodeIfPresent(Int.self, forKey: .targetSize) ?? 0
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? (decodedPid != nil && decodedTarget > 0)
         snapshot = try c.decodeIfPresent(String.self, forKey: .snapshot) ?? "default"
         ready = try c.decodeIfPresent(Int.self, forKey: .ready) ?? 0
-        targetSize = try c.decodeIfPresent(Int.self, forKey: .targetSize) ?? 0
+        targetSize = decodedTarget
         warming = try c.decodeIfPresent(Int.self, forKey: .warming) ?? 0
         busy = try c.decodeIfPresent(Int.self, forKey: .busy) ?? 0
-        pid = try c.decodeIfPresent(Int.self, forKey: .pid)
+        pid = decodedPid
         hits = try c.decodeIfPresent(Int.self, forKey: .hits) ?? 0
         coordinatorPhysBytes = try c.decodeIfPresent(UInt64.self, forKey: .coordinatorPhysBytes) ?? 0
         workersPhysBytes = try c.decodeIfPresent(UInt64.self, forKey: .workersPhysBytes) ?? 0
@@ -367,6 +370,7 @@ struct PoolStatus: Sendable, Codable, Equatable {
 struct SnapshotManifestDisk: Sendable, Codable {
     let ramSize: UInt64?
     let diskSize: UInt64?
+    let diskFile: String?
     let vcpuCount: Int?
     let createdAtUnix: Double?
     let vmmVersion: String?
@@ -374,6 +378,7 @@ struct SnapshotManifestDisk: Sendable, Codable {
     enum CodingKeys: String, CodingKey {
         case ramSize = "ram_size"
         case diskSize = "disk_size"
+        case diskFile = "disk_file"
         case vcpuCount = "vcpu_count"
         case createdAtUnix = "created_at_unix"
         case vmmVersion = "vmm_version"
@@ -392,14 +397,14 @@ struct SnapshotInfo: Identifiable, Sendable, Equatable {
     let poolStatus: PoolStatus?
     let structuralIssue: String?
 
+    /// Exact preset match used for destructive repair/rebuild decisions.
     var detectedPreset: DistroPreset? {
-        let lower = name.lowercased()
-        for preset in DistroPreset.allCases {
-            if lower.contains(preset.rawValue) {
-                return preset
-            }
-        }
-        return nil
+        DistroPreset(rawValue: name.lowercased())
+    }
+
+    /// Token-bounded preset match for display icons only (never matches substrings like "avoid-ci").
+    var badgePreset: DistroPreset? {
+        DistroPreset.badgePreset(for: name)
     }
 
     var canAutoRebuild: Bool {
@@ -509,6 +514,38 @@ enum DistroPreset: String, CaseIterable, Identifiable, Sendable {
     case oracle
 
     var id: String { rawValue }
+
+    /// Exact match or token-bounded match for badge display (e.g. "alpine-2" -> .alpine, "avoid-ci" -> nil).
+    static func badgePreset(for snapshotName: String) -> DistroPreset? {
+        let lower = snapshotName.lowercased()
+        if let exact = DistroPreset(rawValue: lower) {
+            return exact
+        }
+        let tokens = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        if let first = tokens.first, let match = DistroPreset(rawValue: first) {
+            return match
+        }
+        return tokens.compactMap { DistroPreset(rawValue: $0) }.first
+    }
+
+    /// Sanitizes a folder/display name into a valid cowsh snapshot, session, or tag slug.
+    static func sanitizeSlug(_ raw: String, fallback: String = "custom") -> String {
+        let lower = raw.lowercased()
+        var out = ""
+        var prevDash = false
+        for ch in lower {
+            if (ch.isASCII && (ch.isLetter || ch.isNumber)) || ch == "_" || ch == "." {
+                out.append(ch)
+                prevDash = false
+            } else if !prevDash && !out.isEmpty {
+                out.append("-")
+                prevDash = true
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-._"))
+        let capped = String(trimmed.prefix(64)).trimmingCharacters(in: CharacterSet(charactersIn: "-._"))
+        return capped.isEmpty ? fallback : capped
+    }
 
     var displayName: String {
         switch self {
@@ -692,7 +729,6 @@ enum AppCatalog {
     ]
 
     static let knownIncompatible: [String: (reason: String, suggestion: String?)] = [
-        "vlc": ("VLC's Linux binary refuses to start as root (uid 0) inside lightweight containers/microVMs.", "Try mpv (works out of the box on cowsh) or VLC's native macOS app."),
         "steam": ("Steam for Linux is x86/x86_64 only and has no native ARM64 build.", "Try ARM64-native Linux games like supertuxkart, xonotic, or 0ad."),
         "steam-installer": ("Steam for Linux is x86/x86_64 only and has no native ARM64 build.", "Try ARM64-native Linux games like supertuxkart, xonotic, or 0ad."),
         "discord": ("Discord only ships official Linux builds for x86_64.", "Use Discord's native macOS app or open it in Firefox/Chromium."),

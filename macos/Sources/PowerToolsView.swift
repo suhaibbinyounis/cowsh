@@ -78,7 +78,7 @@ struct PowerToolsView: View {
                         Text("Target Distros / Snapshots")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        let allTargets = Array(Set(store.snapshots.map(\.name) + DistroPreset.allCases.prefix(6).map(\.rawValue))).sorted()
+                        let allTargets = Array(Set(store.snapshots.map(\.name) + DistroPreset.allCases.map(\.rawValue))).sorted()
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 8)], spacing: 8) {
                             ForEach(allTargets, id: \.self) { target in
                                 let selected = vm.selectedMatrixTargets.contains(target)
@@ -178,7 +178,8 @@ struct PowerToolsView: View {
                                         .foregroundStyle(res.passed ? .green : .red)
                                     Text(res.target)
                                         .font(.headline)
-                                    PillTag(text: res.passed ? "PASS" : "EXIT \(res.exitCode)", tint: res.passed ? .green : .red)
+                                    let failLabel = res.exitCode.map { "EXIT \($0)" } ?? "ERROR"
+                                    PillTag(text: res.passed ? "PASS" : failLabel, tint: res.passed ? .green : .red)
                                     if let ms = res.durationMs {
                                         Text(String(format: "%.0f ms", ms))
                                             .font(.caption.monospacedDigit())
@@ -226,7 +227,7 @@ struct PowerToolsView: View {
                             if let path = store.pickFolder(title: "Choose Build Context Folder") {
                                 vm.buildContextFolder = path
                                 if vm.buildTag == "my-custom-env" || vm.buildTag.isEmpty {
-                                    vm.buildTag = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+                                    vm.buildTag = DistroPreset.sanitizeSlug(URL(fileURLWithPath: path).lastPathComponent, fallback: "my-custom-env")
                                 }
                             }
                         }
@@ -279,12 +280,15 @@ struct PowerToolsView: View {
                         Toggle("No Cache", isOn: $vm.buildNoCache)
                         Toggle("Overwrite Existing (--force)", isOn: $vm.buildForce)
                         Spacer()
+                        let trimmedBuildTag = vm.buildTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedBuildContext = vm.buildContextFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isBuildingTag = !trimmedBuildTag.isEmpty && store.isJobRunning(key: "build:\(trimmedBuildTag)")
                         Button {
                             Task {
                                 _ = await store.runCowfileBuild(
-                                    contextPath: vm.buildContextFolder,
+                                    contextPath: trimmedBuildContext,
                                     cowfilePath: vm.buildCowfilePath,
-                                    tag: vm.buildTag,
+                                    tag: trimmedBuildTag,
                                     memoryMb: Int(vm.buildMemoryMb),
                                     diskSizeMb: Int(vm.buildDiskMb),
                                     cpus: vm.buildCpus,
@@ -294,7 +298,7 @@ struct PowerToolsView: View {
                                 )
                             }
                         } label: {
-                            if store.isJobRunning(key: "build:\(vm.buildTag)") {
+                            if isBuildingTag {
                                 HStack(spacing: 6) {
                                     ProgressView().controlSize(.small)
                                     Text("Building...")
@@ -304,7 +308,7 @@ struct PowerToolsView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(vm.buildContextFolder.isEmpty || vm.buildTag.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(trimmedBuildContext.isEmpty || trimmedBuildTag.isEmpty || isBuildingTag)
                     }
                     .font(.callout)
                 }
@@ -343,7 +347,14 @@ struct PowerToolsView: View {
                                         PillTag(text: "Config Found", tint: .green)
                                     }
                                 }
-                                Text(client.configURL.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
+                                let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+                                let fullPath = client.configURL.path
+                                let displayPath: String = {
+                                    if fullPath == homePath { return "~" }
+                                    if fullPath.hasPrefix(homePath + "/") { return "~" + fullPath.dropFirst(homePath.count) }
+                                    return fullPath
+                                }()
+                                Text(displayPath)
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(2)

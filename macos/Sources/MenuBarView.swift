@@ -94,7 +94,7 @@ struct MenuBarView: View {
                 MetricMiniCard(
                     title: "Disk",
                     value: ByteFormat.file(store.storage.totalAllocatedBytes),
-                    subtitle: "\(ByteFormat.file(store.storage.reclaimableBytes)) tmp",
+                    subtitle: "\(ByteFormat.file(store.storage.reclaimableBytes)) reclaim",
                     accent: .blue
                 )
             }

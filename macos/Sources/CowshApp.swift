@@ -11,6 +11,10 @@ final class CowshAppDelegate: NSObject, NSApplicationDelegate {
         // Keep running in the menu bar when the Control Center window is closed
         false
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ProcessRunner.terminateAllActive()
+    }
 }
 
 @main

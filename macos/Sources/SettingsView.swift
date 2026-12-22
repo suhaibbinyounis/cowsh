@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var store: CowshStore
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         TabView {
@@ -56,6 +57,7 @@ struct SettingsView: View {
                 Button("Re-open Onboarding Wizard") {
                     store.onboardingDismissed = false
                     store.showOnboardingSheet = true
+                    openWindow(id: "control-center")
                     NSApp.activate(ignoringOtherApps: true)
                 }
             }
@@ -67,14 +69,8 @@ struct SettingsView: View {
         Form {
             Picker("Preferred Terminal", selection: $store.preferredTerminal) {
                 ForEach(PreferredTerminal.allCases) { term in
-                    HStack {
-                        Text(term.displayName)
-                        if !term.isInstalled {
-                            Text("(not installed)")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .tag(term)
+                    Text(term.isInstalled ? term.displayName : "\(term.displayName) (not installed)")
+                        .tag(term)
                 }
             }
             Text("Used for 'Open Shell', 'Open Shell With...', and terminal updates.")
@@ -148,6 +144,7 @@ struct SettingsView: View {
                 Button("Update Cowsh.app") {
                     store.updateAppBundle()
                 }
+                .help("Opens GitHub Releases to download the latest Cowsh.app")
             }
         }
         .formStyle(.grouped)

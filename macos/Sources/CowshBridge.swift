@@ -20,24 +20,139 @@ struct ProcessResult: Sendable {
 }
 
 private final class DataBox: @unchecked Sendable {
+    static let maxBytes = 16 * 1024 * 1024
     private let lock = NSLock()
-    var data = Data()
+    private var data = Data()
+    private var truncated = false
 
     func append(_ chunk: Data) {
         lock.lock()
-        data.append(chunk)
+        let remaining = Self.maxBytes - data.count
+        if remaining > 0 {
+            if chunk.count <= remaining {
+                data.append(chunk)
+            } else {
+                data.append(chunk.prefix(remaining))
+                truncated = true
+            }
+        } else {
+            truncated = true
+        }
         lock.unlock()
     }
 
     func snapshot() -> Data {
         lock.lock()
         let copy = data
+        let wasTruncated = truncated
         lock.unlock()
+        if wasTruncated {
+            let notice = Data("\n... [output truncated at 16 MiB] ...\n".utf8)
+            var out = copy
+            out.append(notice)
+            return out
+        }
         return copy
     }
 }
 
+private final class IncrementalUTF8Decoder: @unchecked Sendable {
+    private var pending = Data()
+
+    func feed(_ chunk: Data) -> String {
+        guard !chunk.isEmpty else { return "" }
+        pending.append(chunk)
+        let (text, remainder) = Self.decodeCompletePrefix(pending)
+        pending = remainder
+        return text
+    }
+
+    func flush() -> String {
+        guard !pending.isEmpty else { return "" }
+        let text = String(decoding: pending, as: UTF8.self)
+        pending.removeAll(keepingCapacity: false)
+        return text
+    }
+
+    private static func decodeCompletePrefix(_ data: Data) -> (String, Data) {
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        var tailStart = count
+        // Walk back up to 3 bytes looking for an incomplete UTF-8 lead byte.
+        let backLimit = min(3, count)
+        if backLimit > 0 {
+            for back in 1...backLimit {
+                let idx = count - back
+                let b = bytes[idx]
+                if (b & 0xC0) == 0x80 {
+                    continue
+                }
+                let expectedLen: Int
+                if (b & 0xE0) == 0xC0 { expectedLen = 2 }
+                else if (b & 0xF0) == 0xE0 { expectedLen = 3 }
+                else if (b & 0xF8) == 0xF0 { expectedLen = 4 }
+                else { expectedLen = 1 }
+                if count - idx < expectedLen {
+                    tailStart = idx
+                }
+                break
+            }
+        }
+        if tailStart == count {
+            return (String(decoding: bytes, as: UTF8.self), Data())
+        }
+        let head = tailStart > 0 ? String(decoding: bytes[0..<tailStart], as: UTF8.self) : ""
+        return (head, Data(bytes[tailStart..<count]))
+    }
+}
+
+private final class ActiveProcessRegistry: @unchecked Sendable {
+    static let shared = ActiveProcessRegistry()
+    private let lock = NSLock()
+    private var processes: [ObjectIdentifier: Process] = [:]
+
+    func register(_ process: Process) {
+        lock.lock()
+        processes[ObjectIdentifier(process)] = process
+        lock.unlock()
+    }
+
+    func unregister(_ process: Process) {
+        lock.lock()
+        processes.removeValue(forKey: ObjectIdentifier(process))
+        lock.unlock()
+    }
+
+    func terminateAll() {
+        lock.lock()
+        let active = Array(processes.values)
+        lock.unlock()
+        for proc in active where proc.isRunning {
+            proc.terminate()
+        }
+    }
+}
+
+private final class StreamDoneFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    func finishOnce(_ action: () -> Void) {
+        lock.lock()
+        let shouldRun = !finished
+        finished = true
+        lock.unlock()
+        if shouldRun {
+            action()
+        }
+    }
+}
+
 enum ProcessRunner {
+    static func terminateAllActive() {
+        ActiveProcessRegistry.shared.terminateAll()
+    }
+
     static func run(executable: String, arguments: [String], extraEnv: [String: String] = [:]) async -> ProcessResult {
         await Task.detached(priority: .userInitiated) {
             runSync(executable: executable, arguments: arguments, extraEnv: extraEnv, onChunk: nil)
@@ -84,117 +199,241 @@ enum ProcessRunner {
 
         let outBox = DataBox()
         let errBox = DataBox()
+        let group = DispatchGroup()
+        let chunkQueue = DispatchQueue(label: "in.suhaib.cowsh.process-chunks")
+        let outDone = StreamDoneFlag()
+        let errDone = StreamDoneFlag()
+        let outDecoder = IncrementalUTF8Decoder()
+        let errDecoder = IncrementalUTF8Decoder()
 
         if let onChunk {
+            group.enter()
             outPipe.fileHandleForReading.readabilityHandler = { handle in
                 let chunk = handle.availableData
-                guard !chunk.isEmpty else { return }
+                if chunk.isEmpty {
+                    outDone.finishOnce {
+                        handle.readabilityHandler = nil
+                        chunkQueue.sync {
+                            let tail = outDecoder.flush()
+                            if !tail.isEmpty { onChunk(tail) }
+                        }
+                        group.leave()
+                    }
+                    return
+                }
                 outBox.append(chunk)
-                if let text = String(data: chunk, encoding: .utf8), !text.isEmpty {
-                    onChunk(text)
+                chunkQueue.sync {
+                    let text = outDecoder.feed(chunk)
+                    if !text.isEmpty { onChunk(text) }
                 }
             }
+            group.enter()
             errPipe.fileHandleForReading.readabilityHandler = { handle in
                 let chunk = handle.availableData
-                guard !chunk.isEmpty else { return }
+                if chunk.isEmpty {
+                    errDone.finishOnce {
+                        handle.readabilityHandler = nil
+                        chunkQueue.sync {
+                            let tail = errDecoder.flush()
+                            if !tail.isEmpty { onChunk(tail) }
+                        }
+                        group.leave()
+                    }
+                    return
+                }
                 errBox.append(chunk)
-                if let text = String(data: chunk, encoding: .utf8), !text.isEmpty {
-                    onChunk(text)
+                chunkQueue.sync {
+                    let text = errDecoder.feed(chunk)
+                    if !text.isEmpty { onChunk(text) }
                 }
             }
         }
 
         do {
             try process.run()
+            ActiveProcessRegistry.shared.register(process)
         } catch {
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            outDone.finishOnce {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                if onChunk != nil { group.leave() }
+            }
+            errDone.finishOnce {
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                if onChunk != nil { group.leave() }
+            }
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return ProcessResult(
                 exitCode: -1,
                 stdout: "",
                 stderr: "Failed to launch \(executable): \(error.localizedDescription)"
             )
         }
+        defer {
+            ActiveProcessRegistry.shared.unregister(process)
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
+        // Close parent copies of write ends so EOF arrives promptly once the child exits.
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
 
         if onChunk != nil {
             process.waitUntilExit()
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
-            let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-            if !remOut.isEmpty {
-                outBox.append(remOut)
-                if let text = String(data: remOut, encoding: .utf8), !text.isEmpty { onChunk?(text) }
+            // Wait for EOF handlers to finish draining before clearing handlers.
+            _ = group.wait(timeout: .now() + 2.0)
+            outDone.finishOnce {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                let rem = outPipe.fileHandleForReading.availableData
+                if !rem.isEmpty {
+                    outBox.append(rem)
+                    chunkQueue.sync {
+                        let text = outDecoder.feed(rem)
+                        if !text.isEmpty { onChunk?(text) }
+                    }
+                }
+                chunkQueue.sync {
+                    let tail = outDecoder.flush()
+                    if !tail.isEmpty { onChunk?(tail) }
+                }
+                group.leave()
             }
-            let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-            if !remErr.isEmpty {
-                errBox.append(remErr)
-                if let text = String(data: remErr, encoding: .utf8), !text.isEmpty { onChunk?(text) }
+            errDone.finishOnce {
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                let rem = errPipe.fileHandleForReading.availableData
+                if !rem.isEmpty {
+                    errBox.append(rem)
+                    chunkQueue.sync {
+                        let text = errDecoder.feed(rem)
+                        if !text.isEmpty { onChunk?(text) }
+                    }
+                }
+                chunkQueue.sync {
+                    let tail = errDecoder.flush()
+                    if !tail.isEmpty { onChunk?(tail) }
+                }
+                group.leave()
             }
+            group.wait()
         } else {
-            let group = DispatchGroup()
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                outBox.append(outPipe.fileHandleForReading.readDataToEndOfFile())
+                while true {
+                    let chunk = outPipe.fileHandleForReading.availableData
+                    if chunk.isEmpty { break }
+                    outBox.append(chunk)
+                }
                 group.leave()
             }
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                errBox.append(errPipe.fileHandleForReading.readDataToEndOfFile())
+                while true {
+                    let chunk = errPipe.fileHandleForReading.availableData
+                    if chunk.isEmpty { break }
+                    errBox.append(chunk)
+                }
                 group.leave()
             }
             process.waitUntilExit()
             group.wait()
         }
 
-        let stdout = String(data: outBox.snapshot(), encoding: .utf8) ?? ""
-        let stderr = String(data: errBox.snapshot(), encoding: .utf8) ?? ""
+        let stdout = String(decoding: outBox.snapshot(), as: UTF8.self)
+        let stderr = String(decoding: errBox.snapshot(), as: UTF8.self)
         return ProcessResult(exitCode: process.terminationStatus, stdout: stdout, stderr: stderr)
+    }
+
+    private static func parseVersionToken(from text: String) -> String? {
+        for token in text.split(whereSeparator: { $0.isWhitespace }) {
+            let clean = token.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+                .split(separator: "-").first.map(String.init) ?? ""
+            let parts = clean.split(separator: ".")
+            if parts.count >= 2 && parts.allSatisfy({ Int($0) != nil }) {
+                return clean
+            }
+        }
+        return nil
+    }
+
+    static func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        func parseParts(_ v: String) -> [Int] {
+            let stripped = v.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                .split(separator: "-").first.map(String.init) ?? ""
+            return stripped.split(separator: ".").compactMap { Int($0) }
+        }
+        let r = parseParts(remote)
+        let l = parseParts(local)
+        guard !r.isEmpty && !l.isEmpty else { return false }
+        let count = max(r.count, l.count)
+        for i in 0..<count {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
     }
 
     static func locateCowshBinary() async -> String? {
         let fm = FileManager.default
-        var candidates: [String] = []
 
-        if let envBin = ProcessInfo.processInfo.environment["COWSH_BIN"], !envBin.isEmpty {
-            candidates.append(envBin)
+        if let envBin = ProcessInfo.processInfo.environment["COWSH_BIN"], !envBin.isEmpty,
+           fm.isExecutableFile(atPath: envBin) {
+            return envBin
         }
-        candidates.append("/opt/homebrew/bin/cowsh")
-        candidates.append("/usr/local/bin/cowsh")
-        candidates.append(fm.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/cowsh").path)
 
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("cowsh").path
+        let bundledExists = bundled.map { fm.isExecutableFile(atPath: $0) } ?? false
+
+        var systemCandidates: [String] = [
+            "/opt/homebrew/bin/cowsh",
+            "/usr/local/bin/cowsh",
+            fm.homeDirectoryForCurrentUser.appendingPathComponent(".cargo/bin/cowsh").path,
+        ]
         let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
-        let repoCandidate = bundleDir.deletingLastPathComponent().appendingPathComponent("target/release/cowsh").path
-        candidates.append(repoCandidate)
+        systemCandidates.append(bundleDir.deletingLastPathComponent().appendingPathComponent("target/release/cowsh").path)
 
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("cowsh").path {
-            candidates.append(bundled)
-        }
-
-        for path in candidates {
-            if fm.isExecutableFile(atPath: path) {
-                return path
+        var firstSystem = systemCandidates.first { fm.isExecutableFile(atPath: $0) }
+        if firstSystem == nil {
+            let which = await run(executable: "/usr/bin/which", arguments: ["cowsh"])
+            if which.exitCode == 0 {
+                let found = which.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !found.isEmpty, fm.isExecutableFile(atPath: found) {
+                    firstSystem = found
+                }
             }
         }
 
-        let which = await run(executable: "/usr/bin/which", arguments: ["cowsh"])
-        if which.exitCode == 0 {
-            let found = which.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !found.isEmpty, fm.isExecutableFile(atPath: found) {
-                return found
+        if let bundled, bundledExists {
+            // Prefer bundled CLI when versions match or system is older; allow newer upgraded CLI.
+            if let sys = firstSystem, sys != bundled {
+                let bRes = await run(executable: bundled, arguments: ["--version"])
+                let sRes = await run(executable: sys, arguments: ["--version"])
+                if bRes.exitCode == 0, sRes.exitCode == 0,
+                   let bVer = parseVersionToken(from: bRes.stdout),
+                   let sVer = parseVersionToken(from: sRes.stdout),
+                   isVersion(sVer, newerThan: bVer) {
+                    return sys
+                }
             }
+            return bundled
         }
-        return nil
+
+        return firstSystem
     }
 }
 
 private enum TelemetryInspector {
     static func readHostMemory() -> HostMemoryInfo {
         let total = ProcessInfo.processInfo.physicalMemory
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
         let kr = withUnsafeMutablePointer(to: &stats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, intPtr, &count)
             }
         }
         guard kr == KERN_SUCCESS else {
@@ -225,7 +464,7 @@ private enum TelemetryInspector {
             let fields = trimmed.split(maxSplits: 5, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
             guard fields.count == 6 else { continue }
 
-            guard let pid = Int32(fields[0]),
+            guard let pid = Int32(fields[0]), pid > 0,
                   let ppid = Int32(fields[1]),
                   let cpu = Double(fields[2]),
                   let rssKB = UInt64(fields[3]) else {
@@ -268,10 +507,10 @@ private enum TelemetryInspector {
     }
 
     private static func classifyProcess(args: String) -> (CowshProcessRole, String) {
-        if args.contains("pool __worker") || args.contains("__worker") {
+        if args.contains("__pool-worker") || args.contains("pool __worker") || args.contains("__worker") {
             return (.poolWorker, "Warm pool VM worker")
         }
-        if args.contains("pool start") || args.contains("pool __daemon") || args.contains("pool ") {
+        if args.contains("__pool-coordinator") || args.contains("pool start") || args.contains("pool __daemon") || args.contains("pool ") {
             return (.warmPool, "Warm pool coordinator")
         }
         if args.contains("app launch") || args.contains("--gui") {
@@ -290,15 +529,45 @@ private enum TelemetryInspector {
         return (.shell, "Interactive VM / command")
     }
 
-    static func terminateProcess(pid: Int32, force: Bool) async -> Bool {
+    private static func processStillMatchesCowsh(pid: Int32, expectedCommandLine: String?) -> Bool {
+        guard pid > 0 else { return false }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-p", "\(pid)", "-o", "args="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+        } catch {
+            return false
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { return false }
+        let args = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !args.isEmpty, !args.contains("Cowsh.app/Contents/MacOS/Cowsh") else { return false }
+        let firstToken = args.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
+        guard URL(fileURLWithPath: firstToken).lastPathComponent == "cowsh" else { return false }
+        if let expected = expectedCommandLine, !expected.isEmpty, args != expected {
+            return false
+        }
+        return true
+    }
+
+    static func terminateProcess(pid: Int32, force: Bool, expectedCommandLine: String? = nil) async -> Bool {
         await Task.detached(priority: .userInitiated) {
+            guard pid > 0 else { return false }
+            guard processStillMatchesCowsh(pid: pid, expectedCommandLine: expectedCommandLine) else {
+                return false
+            }
             let sig: Int32 = force ? SIGKILL : SIGTERM
             if kill(pid, sig) != 0 {
                 return errno == ESRCH
             }
             if !force {
                 usleep(350_000)
-                if kill(pid, 0) == 0 {
+                if kill(pid, 0) == 0 && processStillMatchesCowsh(pid: pid, expectedCommandLine: expectedCommandLine) {
                     _ = kill(pid, SIGKILL)
                 }
             }
@@ -349,7 +618,7 @@ private enum DiskInspector {
     }
 
     static func readDefaultSnapshotName(cowshHome: URL) -> String {
-        let defaultFile = cowshHome.appendingPathComponent("default_snapshot")
+        let defaultFile = cowshHome.appendingPathComponent("default-snapshot")
         if let raw = try? String(contentsOf: defaultFile, encoding: .utf8) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
@@ -431,7 +700,7 @@ private enum DiskInspector {
         }
     }
 
-    static func cleanTmpDirectory(cowshHome: URL) -> (removedCount: Int, reclaimedBytes: UInt64) {
+    static func cleanTmpDirectory(cowshHome: URL, includeKeptDisks: Bool = false) -> (removedCount: Int, reclaimedBytes: UInt64, skippedKeptCount: Int) {
         let tmpDir = cowshHome.appendingPathComponent("tmp", isDirectory: true)
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
@@ -439,13 +708,23 @@ private enum DiskInspector {
             includingPropertiesForKeys: [.isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey],
             options: []
         ) else {
-            return (0, 0)
+            return (0, 0, 0)
         }
 
         var removed = 0
         var reclaimed: UInt64 = 0
+        var skippedKept = 0
         for item in entries {
+            let fileName = item.lastPathComponent
             let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            // Never silently wipe user-kept --keep-disk clones or active staging files.
+            if !includeKeptDisks && !isDir && fileName.hasPrefix("run-") && fileName.hasSuffix(".ext4") {
+                skippedKept += 1
+                continue
+            }
+            if fileName.contains(".staging") || fileName.hasSuffix(".lock") {
+                continue
+            }
             let size: UInt64
             if isDir {
                 size = directorySizes(at: item).allocated
@@ -461,7 +740,7 @@ private enum DiskInspector {
                 // Skip locked/in-use items
             }
         }
-        return (removed, reclaimed)
+        return (removed, reclaimed, skippedKept)
     }
 
     static func readKeptClones(cowshHome: URL) -> [KeptCloneInfo] {
@@ -589,10 +868,14 @@ final class CowshStore: ObservableObject {
     @Published var toastIsError: Bool = false
     @Published var logs: [CommandLogEntry] = []
 
-    private var telemetryTimer: Timer?
+    nonisolated(unsafe) private var telemetryTimer: Timer?
     private var slowRefreshTicks = 0
     private var toastTask: Task<Void, Never>?
     private var isTelemetryBusy = false
+    private var refreshGeneration: UInt64 = 0
+    private var searchGeneration: UInt64 = 0
+    private var preflightGeneration: UInt64 = 0
+    private var isCheckingUpdates = false
 
     func isJobRunning(key: String) -> Bool {
         activeJobs.contains(where: { $0.key == key })
@@ -698,8 +981,17 @@ final class CowshStore: ObservableObject {
     }
 
     func runningProcess(for app: LinuxAppInfo) -> CowshProcessInfo? {
-        runningProcesses.first { proc in
-            proc.role == .guiApp && proc.commandLine.localizedCaseInsensitiveContains(app.slug)
+        let targetSlug = app.slug.lowercased()
+        return runningProcesses.first { proc in
+            guard proc.role == .guiApp else { return false }
+            let tokens = proc.commandLine.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            for i in 0..<(tokens.count - 2) {
+                if tokens[i] == "app" && tokens[i + 1] == "launch" {
+                    let candidate = tokens[i + 2] == "--" && i + 3 < tokens.count ? tokens[i + 3] : tokens[i + 2]
+                    return candidate.lowercased() == targetSlug
+                }
+            }
+            return false
         }
     }
 
@@ -863,13 +1155,20 @@ final class CowshStore: ObservableObject {
     }
 
     func refresh() async {
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            if gen == refreshGeneration {
+                isRefreshing = false
+            }
+        }
 
         let home = DiskInspector.resolveCowshHome()
-        cowshHome = home
-
         let binary = await ProcessRunner.locateCowshBinary()
+        guard gen == refreshGeneration else { return }
+
+        cowshHome = home
         cowshPath = binary
 
         let diskState = await Task.detached(priority: .userInitiated) {
@@ -881,6 +1180,7 @@ final class CowshStore: ObservableObject {
             let clones = DiskInspector.readKeptClones(cowshHome: home)
             return (defName, rawSnaps, appsList, cacheSize, tmpSize, clones)
         }.value
+        guard gen == refreshGeneration else { return }
 
         defaultSnapshot = diskState.0
         apps = diskState.2
@@ -902,6 +1202,7 @@ final class CowshStore: ObservableObject {
         var poolByName: [String: PoolStatus] = [:]
         if let binary {
             let verResult = await ProcessRunner.run(executable: binary, arguments: ["--version"])
+            guard gen == refreshGeneration else { return }
             if verResult.exitCode == 0 {
                 cowshVersion = verResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -925,12 +1226,19 @@ final class CowshStore: ObservableObject {
                     }
                 }
             }
+            guard gen == refreshGeneration else { return }
 
             let shimRes = await ProcessRunner.run(executable: binary, arguments: ["shim", "list"])
-            shims = Self.parseShimList(shimRes.stdout)
+            guard gen == refreshGeneration else { return }
+            if shimRes.exitCode == 0 {
+                shims = Self.parseShimList(shimRes.stdout)
+            }
 
             let ideRes = await ProcessRunner.run(executable: binary, arguments: ["ide", "list"])
-            ideSessions = Self.parseIdeList(ideRes.stdout)
+            guard gen == refreshGeneration else { return }
+            if ideRes.exitCode == 0 {
+                ideSessions = Self.parseIdeList(ideRes.stdout)
+            }
         } else {
             cowshVersion = "Binary not found"
             shims = []
@@ -1068,7 +1376,7 @@ final class CowshStore: ObservableObject {
     func killProcess(_ proc: CowshProcessInfo, force: Bool = false) async {
         let job = BackgroundJob(key: "kill:\(proc.pid)", title: "Stopping PID \(proc.pid)", kind: .cleanup)
         activeJobs.append(job)
-        let ok = await TelemetryInspector.terminateProcess(pid: proc.pid, force: force)
+        let ok = await TelemetryInspector.terminateProcess(pid: proc.pid, force: force, expectedCommandLine: proc.commandLine)
         let entry = CommandLogEntry(
             command: "kill -\(force ? "9" : "15") \(proc.pid) (\(proc.summary))",
             output: ok ? "Terminated PID \(proc.pid), released ~\(ByteFormat.compactMemory(proc.rssBytes))." : "Failed to terminate PID \(proc.pid).",
@@ -1094,7 +1402,7 @@ final class CowshStore: ObservableObject {
 
         await refreshTelemetry()
         for proc in runningProcesses {
-            _ = await TelemetryInspector.terminateProcess(pid: proc.pid, force: false)
+            _ = await TelemetryInspector.terminateProcess(pid: proc.pid, force: false, expectedCommandLine: proc.commandLine)
         }
 
         await refresh()
@@ -1133,12 +1441,15 @@ final class CowshStore: ObservableObject {
 
         let home = cowshHome
         let tmpResult = await Task.detached(priority: .userInitiated) {
-            DiskInspector.cleanTmpDirectory(cowshHome: home)
+            DiskInspector.cleanTmpDirectory(cowshHome: home, includeKeptDisks: false)
         }.value
 
+        let keptNote = tmpResult.skippedKeptCount > 0
+            ? " Skipped \(tmpResult.skippedKeptCount) kept clone(s) (run-*.ext4); discard them from Snapshot Inspect."
+            : ""
         let entry = CommandLogEntry(
             command: "clean ~/.cowsh/tmp",
-            output: "Removed \(tmpResult.removedCount) temporary item(s), reclaimed \(ByteFormat.file(tmpResult.reclaimedBytes)).",
+            output: "Removed \(tmpResult.removedCount) temporary item(s), reclaimed \(ByteFormat.file(tmpResult.reclaimedBytes)).\(keptNote)",
             exitCode: 0,
             isRunning: false
         )
@@ -1146,7 +1457,11 @@ final class CowshStore: ObservableObject {
 
         await refresh()
         let reclaimed = beforeReclaimable >= storage.reclaimableBytes ? (beforeReclaimable - storage.reclaimableBytes) : tmpResult.reclaimedBytes
-        showToast("Disk cleaned (reclaimed \(ByteFormat.file(reclaimed)))")
+        if tmpResult.skippedKeptCount > 0 {
+            showToast("Disk cleaned (reclaimed \(ByteFormat.file(reclaimed)), kept \(tmpResult.skippedKeptCount) clone(s))")
+        } else {
+            showToast("Disk cleaned (reclaimed \(ByteFormat.file(reclaimed)))")
+        }
     }
 
     func cleanAll() async {
@@ -1194,18 +1509,32 @@ final class CowshStore: ObservableObject {
     }
 
     func searchPackages(query: String, manager: PackageManagerChoice, snapshot: String?) async {
+        searchGeneration &+= 1
+        let gen = searchGeneration
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let binary = cowshPath else {
             searchResults = []
             lastSearchQuery = ""
             searchError = nil
+            isSearchingPackages = false
+            return
+        }
+        guard !trimmed.hasPrefix("-") else {
+            searchResults = []
+            lastSearchQuery = trimmed
+            searchError = "Search query cannot start with '-'."
+            isSearchingPackages = false
             return
         }
 
         isSearchingPackages = true
         lastSearchQuery = trimmed
         searchError = nil
-        defer { isSearchingPackages = false }
+        defer {
+            if gen == searchGeneration {
+                isSearchingPackages = false
+            }
+        }
 
         guard let targetSnap = resolvePackageSnapshot(for: manager, requested: snapshot) else {
             searchResults = []
@@ -1219,15 +1548,16 @@ final class CowshStore: ObservableObject {
         case .apt:
             guestCmd = "if ! ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; then apt-get update -qq >/dev/null 2>&1; fi; apt-cache search -- \(q) 2>/dev/null | head -n 40"
         case .apk:
-            guestCmd = "apk search -v \(q) 2>/dev/null | head -n 40"
+            guestCmd = "apk search -v -- \(q) 2>/dev/null | head -n 40"
         case .dnf:
-            guestCmd = "dnf search -q \(q) 2>/dev/null | head -n 40"
+            guestCmd = "dnf search -q -- \(q) 2>/dev/null | head -n 40"
         case .flatpak:
-            guestCmd = "flatpak search --columns=application,description \(q) 2>/dev/null | head -n 40"
+            guestCmd = "flatpak search --columns=application,description -- \(q) 2>/dev/null | head -n 40"
         }
 
         let args = ["-d", targetSnap, "--net", "-c", guestCmd]
         let res = await ProcessRunner.run(executable: binary, arguments: args)
+        guard gen == searchGeneration else { return }
 
         if res.exitCode != 0 && res.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let errLine = res.stderr.split(separator: "\n").first.map(String.init) ?? "Search failed (exit \(res.exitCode))"
@@ -1238,6 +1568,7 @@ final class CowshStore: ObservableObject {
 
         let installedSet = installedAppNamesLower
         var parsed: [PackageSearchResult] = []
+        let apkVerRegex = try? NSRegularExpression(pattern: "-[0-9].*-r[0-9]+$")
 
         for rawLine in res.stdout.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -1256,8 +1587,14 @@ final class CowshStore: ObservableObject {
                 if let sep = line.range(of: " - ") {
                     let full = String(line[..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
                     let desc = String(line[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    let pkg = full.split(separator: "-").prefix(while: { !($0.first?.isNumber ?? false) }).joined(separator: "-")
-                    let cleanPkg = pkg.isEmpty ? full : pkg
+                    let cleanPkg: String
+                    if let regex = apkVerRegex {
+                        let range = NSRange(full.startIndex..<full.endIndex, in: full)
+                        let stripped = regex.stringByReplacingMatches(in: full, range: range, withTemplate: "")
+                        cleanPkg = stripped.isEmpty ? full : stripped
+                    } else {
+                        cleanPkg = full
+                    }
                     parsed.append(PackageSearchResult(name: cleanPkg, summary: desc, manager: manager, isInstalled: installedSet.contains(cleanPkg.lowercased())))
                 }
             case .dnf:
@@ -1285,17 +1622,29 @@ final class CowshStore: ObservableObject {
     }
 
     func checkPackageCompatibility(packageInput: String, manager: PackageManagerChoice, snapshot: String?) async {
+        preflightGeneration &+= 1
+        let gen = preflightGeneration
         let pkg = packageInput
             .split(whereSeparator: { $0.isWhitespace })
             .first
             .map(String.init) ?? ""
         guard !pkg.isEmpty else {
             preflightStatus = nil
+            isCheckingPreflight = false
+            return
+        }
+        guard !pkg.hasPrefix("-") else {
+            preflightStatus = .notFound(packageName: pkg, reason: "Invalid package name (cannot start with '-').")
+            isCheckingPreflight = false
             return
         }
 
         isCheckingPreflight = true
-        defer { isCheckingPreflight = false }
+        defer {
+            if gen == preflightGeneration {
+                isCheckingPreflight = false
+            }
+        }
 
         if let known = AppCatalog.knownIncompatible[pkg.lowercased()] {
             preflightStatus = .incompatible(packageName: pkg, reason: known.reason, suggestion: known.suggestion)
@@ -1319,21 +1668,25 @@ final class CowshStore: ObservableObject {
         let guestCmd: String
         switch manager {
         case .apt:
-            guestCmd = "if ! ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; then apt-get update -qq >/dev/null 2>&1; fi; dpkg-query -W -f='${Status}\n' \(q) 2>/dev/null || true; echo '===COWSH_SEP==='; apt-cache show \(q) 2>/dev/null | head -n 45"
+            guestCmd = "if ! ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; then apt-get update -qq >/dev/null 2>&1; fi; dpkg-query -W -f='${Status}\n' -- \(q) 2>/dev/null || true; echo '===COWSH_SEP==='; apt-cache show -- \(q) 2>/dev/null | awk 'NF==0{if(seen)exit; next} {seen=1; print}' | head -n 45"
         case .apk:
-            guestCmd = "apk info -e \(q) >/dev/null 2>&1 && echo 'installed' || true; echo '===COWSH_SEP==='; apk info -a \(q) 2>/dev/null | head -n 30"
+            guestCmd = "apk info -e -- \(q) >/dev/null 2>&1 && echo 'installed' || true; echo '===COWSH_SEP==='; apk info -a -- \(q) 2>/dev/null | head -n 30"
         case .dnf:
-            guestCmd = "rpm -q \(q) >/dev/null 2>&1 && echo 'installed' || true; echo '===COWSH_SEP==='; dnf info -q \(q) 2>/dev/null | head -n 30"
+            guestCmd = "rpm -q -- \(q) >/dev/null 2>&1 && echo 'installed' || true; echo '===COWSH_SEP==='; dnf info -q -- \(q) 2>/dev/null | head -n 30"
         case .flatpak:
-            guestCmd = "flatpak info \(q) >/dev/null 2>&1 && echo 'installed' || true; echo '===COWSH_SEP==='; flatpak search --columns=application,version,description \(q) 2>/dev/null | head -n 5"
+            guestCmd = "flatpak info -- \(q) >/dev/null 2>&1 && echo 'installed' || true; echo '===COWSH_SEP==='; flatpak search --columns=application,version,description -- \(q) 2>/dev/null | head -n 5"
         }
 
         let args = ["-d", targetSnap, "--net", "-c", guestCmd]
         let res = await ProcessRunner.run(executable: binary, arguments: args)
+        guard gen == preflightGeneration else { return }
         let sections = res.stdout.components(separatedBy: "===COWSH_SEP===")
         let statusPart = sections.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let infoPart = sections.count > 1 ? sections[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        let alreadyInstalled = statusPart.lowercased().contains("installed")
+        let lowerStatus = statusPart.lowercased()
+        let alreadyInstalled = manager == .apt
+            ? lowerStatus == "install ok installed"
+            : lowerStatus == "installed"
 
         if infoPart.isEmpty {
             preflightStatus = .notFound(
@@ -1586,30 +1939,23 @@ final class CowshStore: ObservableObject {
     // MARK: - Auto-Update & Manual Update
 
     private static func isVersion(_ remote: String, newerThan local: String) -> Bool {
-        func parseParts(_ v: String) -> [Int] {
-            let stripped = v.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-                .split(separator: "-").first.map(String.init) ?? ""
-            return stripped.split(separator: ".").compactMap { Int($0) }
-        }
-        let r = parseParts(remote)
-        let l = parseParts(local)
-        guard !r.isEmpty && !l.isEmpty else { return false }
-        let count = max(r.count, l.count)
-        for i in 0..<count {
-            let rv = i < r.count ? r[i] : 0
-            let lv = i < l.count ? l[i] : 0
-            if rv != lv { return rv > lv }
-        }
-        return false
+        ProcessRunner.isVersion(remote, newerThan: local)
     }
 
     func checkForUpdates(silent: Bool = false, allowAutoInstall: Bool = false) async {
+        guard !isCheckingUpdates && updateStatus != .checking else { return }
+        isCheckingUpdates = true
         updateStatus = .checking
+        defer { isCheckingUpdates = false }
         let res = await ProcessRunner.run(
             executable: "/usr/bin/curl",
             arguments: [
                 "-fsSLI",
+                "--proto", "=https",
+                "--proto-redir", "=https",
+                "--max-redirs", "5",
                 "--connect-timeout", "10",
+                "--max-time", "30",
                 "-H", "Cache-Control: no-cache",
                 "-o", "/dev/null",
                 "-w", "%{url_effective}",
@@ -1629,9 +1975,15 @@ final class CowshStore: ObservableObject {
         }
 
         let effectiveURL = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard effectiveURL.contains("/releases/tag/"),
-              let rawTag = effectiveURL.split(separator: "/").last.map(String.init),
-              !rawTag.isEmpty else {
+        let expectedPrefix = "https://github.com/suhaibbinyounis/cowsh/releases/tag/"
+        guard effectiveURL.hasPrefix(expectedPrefix) else {
+            updateStatus = .failed("Unexpected release redirect URL")
+            if !silent { showToast("Unexpected update redirect URL", isError: true) }
+            return
+        }
+        let tagTail = String(effectiveURL.dropFirst(expectedPrefix.count))
+        let rawTag = tagTail.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? ""
+        guard !rawTag.isEmpty, !rawTag.contains("/") else {
             updateStatus = .failed("Could not determine latest release tag")
             if !silent { showToast("Could not parse latest cowsh release", isError: true) }
             return
@@ -1916,6 +2268,10 @@ final class CowshStore: ObservableObject {
             .map(String.init)
             .filter { !$0.isEmpty }
         guard !packages.isEmpty else { return }
+        guard !packages.contains(where: { $0.hasPrefix("-") }) else {
+            showToast("Invalid package name (cannot start with '-')", isError: true)
+            return
+        }
 
         let primary = packages[0].lowercased()
         var args: [String] = []
@@ -1924,13 +2280,14 @@ final class CowshStore: ObservableObject {
         }
         args.append(manager.rawValue)
         args.append("install")
-        args.append(contentsOf: packages)
         if ephemeral {
             args.append("--ephemeral")
         }
         if noHome {
             args.append("--no-home")
         }
+        args.append("--")
+        args.append(contentsOf: packages)
 
         let res = await runCowsh(
             key: "install:\(primary)",
@@ -2038,31 +2395,32 @@ final class CowshStore: ObservableObject {
 
     func launchInPreferredTerminal(_ command: String, toastLabel: String? = nil) {
         let terminal = preferredTerminal.isInstalled ? preferredTerminal : .terminal
-        let appleScriptCmd = command
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
 
         switch terminal {
         case .terminal:
             let script = """
-            tell application "Terminal"
-                do script "\(appleScriptCmd)"
-                activate
-            end tell
+            on run argv
+                tell application "Terminal"
+                    do script (item 1 of argv)
+                    activate
+                end tell
+            end run
             """
             Task.detached {
-                _ = await ProcessRunner.run(executable: "/usr/bin/osascript", arguments: ["-e", script])
+                _ = await ProcessRunner.run(executable: "/usr/bin/osascript", arguments: ["-e", script, "--", command])
             }
 
         case .iterm2:
             let script = """
-            tell application "iTerm"
-                activate
-                create window with default profile command "\(appleScriptCmd)"
-            end tell
+            on run argv
+                tell application "iTerm"
+                    activate
+                    create window with default profile command (item 1 of argv)
+                end tell
+            end run
             """
             Task.detached {
-                _ = await ProcessRunner.run(executable: "/usr/bin/osascript", arguments: ["-e", script])
+                _ = await ProcessRunner.run(executable: "/usr/bin/osascript", arguments: ["-e", script, "--", command])
             }
 
         case .ghostty:
@@ -2082,13 +2440,41 @@ final class CowshStore: ObservableObject {
             }
 
         case .warp:
-            let tmpScript = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("cowsh-launch-\(UUID().uuidString.prefix(8)).command")
-            let body = "#!/bin/zsh\n\(command)\n"
-            try? body.write(to: tmpScript, atomically: true, encoding: .utf8)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpScript.path)
+            let privateDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("cowsh-warp-\(UUID().uuidString)", isDirectory: true)
+            let dirPath = privateDir.path
+            guard mkdir(dirPath, 0o700) == 0 else {
+                showToast("Failed to create temporary Warp launcher directory", isError: true)
+                return
+            }
+            let tmpScript = privateDir.appendingPathComponent("launch.command")
+            let fd = Darwin.open(tmpScript.path, O_WRONLY | O_CREAT | O_EXCL, 0o700)
+            guard fd >= 0 else {
+                try? FileManager.default.removeItem(at: privateDir)
+                showToast("Failed to create temporary Warp launcher script", isError: true)
+                return
+            }
+            let body = "#!/bin/zsh\ntrap 'rm -f -- \"$0\"; rmdir -- \"$(dirname -- \"$0\")\" 2>/dev/null || true' EXIT\n\(command)\n"
+            let bytes = Array(body.utf8)
+            var written = 0
+            while written < bytes.count {
+                let n = bytes.withUnsafeBytes { raw in
+                    Darwin.write(fd, raw.baseAddress!.advanced(by: written), bytes.count - written)
+                }
+                if n <= 0 {
+                    Darwin.close(fd)
+                    try? FileManager.default.removeItem(at: privateDir)
+                    showToast("Failed to write Warp launcher script", isError: true)
+                    return
+                }
+                written += n
+            }
+            Darwin.close(fd)
             Task.detached {
-                _ = await ProcessRunner.run(executable: "/usr/bin/open", arguments: ["-a", "Warp", tmpScript.path])
+                let res = await ProcessRunner.run(executable: "/usr/bin/open", arguments: ["-a", "Warp", tmpScript.path])
+                if res.exitCode != 0 {
+                    try? FileManager.default.removeItem(at: privateDir)
+                }
             }
         }
 

@@ -47,16 +47,32 @@ extension CowshStore {
             showToast("Command name is required", isError: true)
             return false
         }
+        guard !cleanCmd.hasPrefix("-") else {
+            showToast("Command name cannot start with '-'", isError: true)
+            return false
+        }
         var args = ["shim", "add", cleanCmd]
         let cleanAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanAlias.isEmpty {
+            guard !cleanAlias.hasPrefix("-") else {
+                showToast("Alias cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["--as", cleanAlias])
         }
         if let snapshot, !snapshot.isEmpty {
+            guard !snapshot.hasPrefix("-") else {
+                showToast("Snapshot name cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["-d", snapshot])
         }
         let cleanGuestDir = guestDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanGuestDir.isEmpty {
+            guard !cleanGuestDir.hasPrefix("-") else {
+                showToast("Guest dir cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["--guest-dir", cleanGuestDir])
         }
         if enableNet {
@@ -101,20 +117,40 @@ extension CowshStore {
             showToast("Project folder is required", isError: true)
             return false
         }
+        guard !cleanPath.hasPrefix("-") else {
+            showToast("Project folder path cannot start with '-'", isError: true)
+            return false
+        }
         var args = ["ide", "up", cleanPath]
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanName.isEmpty {
+            guard !cleanName.hasPrefix("-") else {
+                showToast("Session name cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["--name", cleanName])
         }
         if let snapshot, !snapshot.isEmpty {
+            guard !snapshot.hasPrefix("-") else {
+                showToast("Snapshot name cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["-d", snapshot])
         }
         let cleanPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanPort.isEmpty, Int(cleanPort) != nil {
-            args.append(contentsOf: ["--port", cleanPort])
+        if !cleanPort.isEmpty {
+            guard let parsedPort = Int(cleanPort), (1...65535).contains(parsedPort) else {
+                showToast("SSH port must be between 1 and 65535", isError: true)
+                return false
+            }
+            args.append(contentsOf: ["--port", "\(parsedPort)"])
         }
         let cleanGuest = guestDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanGuest.isEmpty {
+            guard !cleanGuest.hasPrefix("-") else {
+                showToast("Guest dir cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["--guest-dir", cleanGuest])
         }
         if readOnly {
@@ -175,16 +211,32 @@ extension CowshStore {
             showToast("Guest command is required", isError: true)
             return false
         }
+        guard !cleanCmd.hasPrefix("-") else {
+            showToast("Guest command cannot start with '-'", isError: true)
+            return false
+        }
         var args = ["app", "add", cleanCmd]
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanName.isEmpty {
+            guard !cleanName.hasPrefix("-") else {
+                showToast("Display name cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["--name", cleanName])
         }
         let cleanSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanSlug.isEmpty {
+            guard !cleanSlug.hasPrefix("-") else {
+                showToast("Slug cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["--as", cleanSlug])
         }
         if let snapshot, !snapshot.isEmpty {
+            guard !snapshot.hasPrefix("-") else {
+                showToast("Snapshot name cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["-d", snapshot])
         }
         if ephemeral { args.append("--ephemeral") }
@@ -228,15 +280,18 @@ extension CowshStore {
         newName: String,
         setupCommand: String = "",
         enableNet: Bool = true,
-        memoryMb: Int? = nil,
-        diskSizeMb: Int? = nil,
-        cpus: Int? = nil
+        memoryMb: Int? = nil
     ) async -> Bool {
         let cleanNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanNew.isEmpty else {
             showToast("New snapshot name is required", isError: true)
             return false
         }
+        guard !cleanNew.hasPrefix("-"), !baseName.hasPrefix("-") else {
+            showToast("Snapshot name cannot start with '-'", isError: true)
+            return false
+        }
+        // `--from-snapshot` cannot be combined with `--cpus` or `--disk-size`.
         var args = ["freeze", cleanNew, "--from-snapshot", baseName]
         let cleanCmd = setupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanCmd.isEmpty {
@@ -247,12 +302,6 @@ extension CowshStore {
         }
         if let memoryMb {
             args.append(contentsOf: ["-m", "\(memoryMb)"])
-        }
-        if let diskSizeMb {
-            args.append(contentsOf: ["--disk-size", "\(diskSizeMb)"])
-        }
-        if let cpus {
-            args.append(contentsOf: ["--cpus", "\(cpus)"])
         }
         let res = await runCowsh(
             key: "snap:branch:\(cleanNew)",
@@ -271,11 +320,29 @@ extension CowshStore {
     }
 
     func resizeSnapshotDisk(snapshotName: String, newSizeMb: Int) async -> Bool {
-        let diskPath = cowshHome
+        guard !snapshotName.hasPrefix("-") else {
+            showToast("Invalid snapshot name", isError: true)
+            return false
+        }
+        let snapDir = cowshHome
             .appendingPathComponent("snapshots", isDirectory: true)
             .appendingPathComponent(snapshotName, isDirectory: true)
-            .appendingPathComponent("base.ext4")
-            .path
+        let manifestURL = snapDir.appendingPathComponent("manifest.json")
+        guard let manifestData = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(SnapshotManifestDisk.self, from: manifestData),
+              let diskFile = manifest.diskFile,
+              !diskFile.isEmpty,
+              !diskFile.contains("/"),
+              !diskFile.contains(".."),
+              !diskFile.hasPrefix("-") else {
+            showToast("Snapshot '\(snapshotName)' has no resizable disk image in manifest.json", isError: true)
+            return false
+        }
+        let diskPath = snapDir.appendingPathComponent(diskFile).path
+        guard !diskPath.hasPrefix("-") else {
+            showToast("Invalid disk image path", isError: true)
+            return false
+        }
         let res = await runCowsh(
             key: "snap:resize:\(snapshotName)",
             title: "Resizing \(snapshotName) disk to \(newSizeMb) MB...",
@@ -293,6 +360,9 @@ extension CowshStore {
     }
 
     func diffClone(baseSnapshot: String, clonePath: String, statOnly: Bool = true) async -> String {
+        guard !baseSnapshot.hasPrefix("-"), !clonePath.hasPrefix("-") else {
+            return "Invalid snapshot or clone path."
+        }
         var args = ["diff", baseSnapshot, clonePath]
         if statOnly {
             args.append("--stat")
@@ -308,6 +378,10 @@ extension CowshStore {
     }
 
     func commitClone(snapshotName: String, clonePath: String, keepClone: Bool = false) async -> Bool {
+        guard !snapshotName.hasPrefix("-"), !clonePath.hasPrefix("-") else {
+            showToast("Invalid snapshot or clone path", isError: true)
+            return false
+        }
         var args = ["snapshot", "commit", snapshotName, clonePath]
         if keepClone {
             args.append("--keep-clone")
@@ -329,6 +403,10 @@ extension CowshStore {
     }
 
     func discardClone(clonePath: String) async -> Bool {
+        guard !clonePath.hasPrefix("-") else {
+            showToast("Invalid clone path", isError: true)
+            return false
+        }
         let name = URL(fileURLWithPath: clonePath).lastPathComponent
         let res = await runCowsh(
             key: "clone:discard:\(name)",
@@ -420,27 +498,51 @@ extension CowshStore {
             if !items.isEmpty {
                 return items.compactMap { item in
                     let target = (item["distro"] ?? item["target"] ?? item["snapshot"] ?? item["name"]) as? String ?? "unknown"
-                    let code = Int32((item["exit_code"] ?? item["exitCode"] ?? item["code"]) as? Int ?? 0)
-                    let passed = (item["passed"] ?? item["ok"] ?? item["success"]) as? Bool ?? (code == 0)
+                    let code: Int32? = {
+                        if let raw = item["exit_code"] ?? item["exitCode"] ?? item["code"], !(raw is NSNull) {
+                            if let n = raw as? Int { return Int32(clamping: n) }
+                            if let n = raw as? Int32 { return n }
+                        }
+                        return nil
+                    }()
+                    let passed: Bool = {
+                        if let status = item["status"] as? String {
+                            return status.lowercased() == "passed"
+                        }
+                        if let explicit = (item["passed"] ?? item["ok"] ?? item["success"]) as? Bool {
+                            return explicit
+                        }
+                        return code == 0
+                    }()
                     let durMs: Double? = {
                         if let ms = (item["duration_ms"] ?? item["durationMs"] ?? item["elapsed_ms"]) as? Double { return ms }
                         if let msInt = (item["duration_ms"] ?? item["durationMs"] ?? item["elapsed_ms"]) as? Int { return Double(msInt) }
                         if let sec = (item["duration_secs"] ?? item["duration"]) as? Double { return sec * 1000.0 }
                         return nil
                     }()
+                    let errorMsg = (item["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let nonEmptyError = (errorMsg?.isEmpty == false) ? errorMsg : nil
                     let out = (item["stdout"] as? String ?? "")
                     let err = (item["stderr"] as? String ?? "")
-                    let combined: String
+                    var parts: [String] = []
                     if let direct = item["output"] as? String, !direct.isEmpty {
-                        combined = direct
-                    } else if err.isEmpty {
-                        combined = out
-                    } else if out.isEmpty {
-                        combined = err
+                        parts.append(direct)
                     } else {
-                        combined = out + "\n" + err
+                        if !out.isEmpty { parts.append(out) }
+                        if !err.isEmpty { parts.append(err) }
                     }
-                    return MatrixTargetResult(target: target, passed: passed, exitCode: code, durationMs: durMs, output: combined.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if let nonEmptyError {
+                        parts.append("error: \(nonEmptyError)")
+                    }
+                    let combined = parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    return MatrixTargetResult(
+                        target: target,
+                        passed: passed,
+                        exitCode: code,
+                        durationMs: durMs,
+                        output: combined,
+                        error: nonEmptyError
+                    )
                 }
             }
         }
@@ -452,7 +554,8 @@ extension CowshStore {
                 passed: exitCode == 0,
                 exitCode: exitCode,
                 durationMs: nil,
-                output: fallbackOutput
+                output: fallbackOutput,
+                error: exitCode == 0 ? nil : "Matrix command exited with code \(exitCode)"
             )
         }
     }
@@ -476,11 +579,19 @@ extension CowshStore {
             showToast("Build folder and snapshot tag are required", isError: true)
             return false
         }
+        guard !cleanContext.hasPrefix("-"), !cleanTag.hasPrefix("-") else {
+            showToast("Build folder and tag cannot start with '-'", isError: true)
+            return false
+        }
 
         buildOutput = ""
         var args = ["build", "-t", cleanTag, "-m", "\(memoryMb)", "--disk-size", "\(diskSizeMb)", "--cpus", "\(cpus)"]
         let cleanFile = cowfilePath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanFile.isEmpty {
+            guard !cleanFile.hasPrefix("-") else {
+                showToast("Cowfile path cannot start with '-'", isError: true)
+                return false
+            }
             args.append(contentsOf: ["-f", cleanFile])
         }
         if enableNet {
@@ -516,16 +627,19 @@ extension CowshStore {
 
     var mcpConfigJSON: String {
         let bin = cowshPath ?? "/opt/homebrew/bin/cowsh"
-        return """
-        {
-          "mcpServers": {
-            "cowsh": {
-              "command": "\(bin)",
-              "args": ["mcp"]
-            }
-          }
+        let payload: [String: Any] = [
+            "mcpServers": [
+                "cowsh": [
+                    "command": bin,
+                    "args": ["mcp"],
+                ]
+            ]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return "{}"
         }
-        """
+        return json
     }
 
     func copyMcpConfig() {
@@ -540,10 +654,28 @@ extension CowshStore {
         do {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             var root: [String: Any] = [:]
-            if fm.fileExists(atPath: url.path),
-               let existingData = try? Data(contentsOf: url),
-               let existingObj = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
-                root = existingObj
+            do {
+                let existingData = try Data(contentsOf: url)
+                if !existingData.isEmpty {
+                    let parsed = try JSONSerialization.jsonObject(with: existingData)
+                    guard let existingObj = parsed as? [String: Any] else {
+                        showToast("Aborted: \(client.rawValue) config root is not a JSON object", isError: true)
+                        return
+                    }
+                    root = existingObj
+                }
+            } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError {
+                // File does not exist yet; create a new config object.
+            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT) {
+                // File does not exist yet; create a new config object.
+            } catch {
+                showToast("Aborted: could not parse existing \(client.rawValue) config (it may contain comments or invalid JSON)", isError: true)
+                return
+            }
+
+            if let existingServers = root["mcpServers"], !(existingServers is [String: Any]) {
+                showToast("Aborted: \(client.rawValue) mcpServers field is not a JSON object", isError: true)
+                return
             }
             var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
             servers["cowsh"] = [
@@ -595,6 +727,23 @@ extension CowshStore {
             arguments: ["uninstall", "--yes", "--data-only"]
         )
         if res?.exitCode == 0 {
+            snapshots = []
+            apps = []
+            shims = []
+            ideSessions = []
+            keptClones = []
+            storage = StorageSummary()
+            snapshotHealth = [:]
+            matrixResults = []
+            matrixRawOutput = ""
+            buildOutput = ""
+            benchmarkOutput = ""
+            doctorOutput = ""
+            searchResults = []
+            lastSearchQuery = ""
+            searchError = nil
+            preflightStatus = nil
+            defaultSnapshot = "default"
             showToast("Factory reset complete (kept cowsh binary)")
         } else {
             let reason = Self.firstMeaningfulLine(res?.combinedOutput ?? "", fallback: "Factory reset failed")
@@ -623,24 +772,8 @@ extension CowshStore {
         }
     }
 
-    var localRepoBuildScriptPath: String? {
-        let fm = FileManager.default
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        let candidates = [
-            bundleParent.deletingLastPathComponent().appendingPathComponent("macos/build.sh").path,
-            fm.homeDirectoryForCurrentUser.appendingPathComponent("Projects/cowsh/macos/build.sh").path,
-        ]
-        return candidates.first { fm.isExecutableFile(atPath: $0) }
-    }
-
     func updateAppBundle() {
-        if let scriptPath = localRepoBuildScriptPath {
-            let repoDir = URL(fileURLWithPath: scriptPath).deletingLastPathComponent().deletingLastPathComponent().path
-            let cmd = "cd \(Self.shellQuote(repoDir)) && ./macos/build.sh --install && open -a Cowsh"
-            launchInPreferredTerminal(cmd, toastLabel: "Rebuilding & installing Cowsh.app in \(preferredTerminal.displayName)")
-        } else {
-            openURL(CowshDocs.releases)
-            showToast("Opened Cowsh Releases to download the latest Cowsh.app")
-        }
+        openURL(CowshDocs.releases)
+        showToast("Opened Cowsh Releases to download the latest Cowsh.app")
     }
 }

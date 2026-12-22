@@ -462,6 +462,10 @@ final class SnapshotInspectViewModel: ObservableObject {
     @Published var resizeMb: Double = 8192
     @Published var diffOutput: String = ""
     @Published var selectedClonePath: String? = nil
+    @Published var cloneToCommit: KeptCloneInfo? = nil
+    @Published var cloneToDiscard: KeptCloneInfo? = nil
+    @Published var isBranching: Bool = false
+    @Published var isResizing: Bool = false
 }
 
 struct SnapshotInspectSheet: View {
@@ -469,6 +473,15 @@ struct SnapshotInspectSheet: View {
     let snapshot: SnapshotInfo
     @StateObject private var vm = SnapshotInspectViewModel()
     @Environment(\.dismiss) private var dismiss
+
+    private var minDiskMb: Double {
+        let current = ceil(Double(snapshot.diskLogicalBytes) / (1024.0 * 1024.0))
+        return max(1024.0, (current / 1024.0).rounded(.up) * 1024.0)
+    }
+
+    private var maxDiskMb: Double {
+        max(minDiskMb + 1024.0, 32768.0)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -506,8 +519,10 @@ struct SnapshotInspectSheet: View {
                         TextField("New snapshot name (e.g. \(snapshot.name)-dev)", text: $vm.branchName)
                         TextField("Optional setup command (-c, e.g. apt-get install -y jq)", text: $vm.branchCommand)
                         Toggle("Enable networking during setup (--net)", isOn: $vm.branchEnableNet)
-                        Button("Create Branched Snapshot") {
+                        Button {
+                            vm.isBranching = true
                             Task {
+                                defer { vm.isBranching = false }
                                 let ok = await store.branchSnapshot(
                                     from: snapshot.name,
                                     newName: vm.branchName,
@@ -516,21 +531,42 @@ struct SnapshotInspectSheet: View {
                                 )
                                 if ok { dismiss() }
                             }
+                        } label: {
+                            if vm.isBranching {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Branching...")
+                                }
+                            } else {
+                                Text("Create Branched Snapshot")
+                            }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(vm.branchName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(vm.branchName.trimmingCharacters(in: .whitespaces).isEmpty || vm.isBranching)
                     }
 
                     Section("Grow Root Disk (cowsh disk resize)") {
-                        Text("New disk size: \(Int(vm.resizeMb)) MB")
+                        Text("New disk size: \(Int(vm.resizeMb)) MB (current: \(Int(minDiskMb)) MB min)")
                             .font(.callout.monospacedDigit())
-                        Slider(value: $vm.resizeMb, in: 1024...32768, step: 1024)
-                        Button("Resize Disk Image") {
+                        Slider(value: $vm.resizeMb, in: minDiskMb...maxDiskMb, step: 1024)
+                        Button {
+                            vm.isResizing = true
                             Task {
+                                defer { vm.isResizing = false }
                                 _ = await store.resizeSnapshotDisk(snapshotName: snapshot.name, newSizeMb: Int(vm.resizeMb))
+                            }
+                        } label: {
+                            if vm.isResizing {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Resizing...")
+                                }
+                            } else {
+                                Text("Resize Disk Image")
                             }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(vm.isResizing || vm.resizeMb <= minDiskMb)
                     }
                 }
                 .formStyle(.grouped)
@@ -539,12 +575,20 @@ struct SnapshotInspectSheet: View {
                 // Tab 3: Kept Clones (Diff / Commit / Discard)
                 VStack(alignment: .leading, spacing: 10) {
                     if store.keptClones.isEmpty {
-                        Text("No kept CoW clones found in `~/.cowsh/tmp`. Run a session with `--keep-clone` to inspect, diff, or commit changes here.")
+                        Text("No kept CoW clones found in `~/.cowsh/tmp`. Run a session with `--keep-disk` to inspect, diff, or commit changes here.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .padding(12)
                     } else {
+                        Text("Clone filenames do not encode their parent snapshot. Verify the diff against \"\(snapshot.name)\" before committing.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+
                         List(store.keptClones) { clone in
+                            let diffing = store.isJobRunning(key: "clone:diff:\(clone.name)")
+                            let committing = store.isJobRunning(key: "clone:commit:\(snapshot.name)")
+                            let discarding = store.isJobRunning(key: "clone:discard:\(clone.name)")
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(clone.name).font(.callout.weight(.medium))
@@ -558,14 +602,17 @@ struct SnapshotInspectSheet: View {
                                     Task { vm.diffOutput = await store.diffClone(baseSnapshot: snapshot.name, clonePath: clone.path) }
                                 }
                                 .controlSize(.small)
+                                .disabled(diffing || committing || discarding)
                                 Button("Commit") {
-                                    Task { _ = await store.commitClone(snapshotName: snapshot.name, clonePath: clone.path) }
+                                    vm.cloneToCommit = clone
                                 }
                                 .controlSize(.small)
+                                .disabled(committing || discarding)
                                 Button("Discard", role: .destructive) {
-                                    Task { _ = await store.discardClone(clonePath: clone.path) }
+                                    vm.cloneToDiscard = clone
                                 }
                                 .controlSize(.small)
+                                .disabled(committing || discarding)
                             }
                         }
                         .frame(height: 150)
@@ -588,10 +635,41 @@ struct SnapshotInspectSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 560, height: 460)
+        .frame(width: 560, height: 480)
+        .alert("Commit Clone into \(snapshot.name)?", isPresented: Binding(
+            get: { vm.cloneToCommit != nil },
+            set: { if !$0 { vm.cloneToCommit = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { vm.cloneToCommit = nil }
+            Button("Commit", role: .destructive) {
+                if let clone = vm.cloneToCommit {
+                    vm.cloneToCommit = nil
+                    Task { _ = await store.commitClone(snapshotName: snapshot.name, clonePath: clone.path) }
+                }
+            }
+        } message: {
+            if let clone = vm.cloneToCommit {
+                Text("This commits disk clone \"\(clone.name)\" into snapshot \"\(snapshot.name)\". Because clone filenames do not record their origin snapshot, confirm this clone belongs to \"\(snapshot.name)\".")
+            }
+        }
+        .alert("Discard Clone?", isPresented: Binding(
+            get: { vm.cloneToDiscard != nil },
+            set: { if !$0 { vm.cloneToDiscard = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { vm.cloneToDiscard = nil }
+            Button("Discard", role: .destructive) {
+                if let clone = vm.cloneToDiscard {
+                    vm.cloneToDiscard = nil
+                    Task { _ = await store.discardClone(clonePath: clone.path) }
+                }
+            }
+        } message: {
+            if let clone = vm.cloneToDiscard {
+                Text("This permanently deletes kept clone \"\(clone.name)\" (\(ByteFormat.file(clone.sizeBytes))).")
+            }
+        }
         .task {
-            let currentMb = max(2048, Double(snapshot.diskLogicalBytes / (1024 * 1024)))
-            vm.resizeMb = min(32768, currentMb + 2048)
+            vm.resizeMb = min(maxDiskMb, max(minDiskMb, minDiskMb + 2048))
             vm.inspectOutput = await store.inspectSnapshot(snapshot.name)
         }
     }
@@ -607,6 +685,7 @@ final class AddShimViewModel: ObservableObject {
     @Published var guestDir: String = "/work"
     @Published var enableNet: Bool = false
     @Published var readOnly: Bool = false
+    @Published var isSubmitting: Bool = false
 }
 
 struct AddShimSheet: View {
@@ -640,8 +719,10 @@ struct AddShimSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Create Shim") {
+                Button {
+                    vm.isSubmitting = true
                     Task {
+                        defer { vm.isSubmitting = false }
                         let ok = await store.addShim(
                             command: vm.command,
                             alias: vm.alias,
@@ -652,9 +733,18 @@ struct AddShimSheet: View {
                         )
                         if ok { dismiss() }
                     }
+                } label: {
+                    if vm.isSubmitting {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Creating...")
+                        }
+                    } else {
+                        Text("Create Shim")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(vm.command.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(vm.command.trimmingCharacters(in: .whitespaces).isEmpty || vm.isSubmitting)
             }
         }
         .padding(20)
@@ -673,6 +763,7 @@ final class StartIdeViewModel: ObservableObject {
     @Published var readOnly: Bool = false
     @Published var openInEditor: Bool = true
     @Published var editor: PreferredEditor
+    @Published var isSubmitting: Bool = false
 
     init(defaultEditor: PreferredEditor) {
         self.editor = defaultEditor
@@ -704,7 +795,7 @@ struct StartIdeSessionSheet: View {
                         if let path = store.pickFolder(title: "Choose Project Folder for IDE Session") {
                             vm.projectPath = path
                             if vm.sessionName.isEmpty {
-                                vm.sessionName = URL(fileURLWithPath: path).lastPathComponent
+                                vm.sessionName = DistroPreset.sanitizeSlug(URL(fileURLWithPath: path).lastPathComponent, fallback: "ide")
                             }
                         }
                     }
@@ -732,8 +823,10 @@ struct StartIdeSessionSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Start IDE Session") {
+                Button {
+                    vm.isSubmitting = true
                     Task {
+                        defer { vm.isSubmitting = false }
                         let ok = await store.startIdeSession(
                             projectPath: vm.projectPath,
                             name: vm.sessionName,
@@ -744,9 +837,18 @@ struct StartIdeSessionSheet: View {
                         )
                         if ok { dismiss() }
                     }
+                } label: {
+                    if vm.isSubmitting {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Starting...")
+                        }
+                    } else {
+                        Text("Start IDE Session")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(vm.projectPath.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(vm.projectPath.trimmingCharacters(in: .whitespaces).isEmpty || vm.isSubmitting)
             }
         }
         .padding(20)
@@ -767,6 +869,7 @@ final class AddCustomAppViewModel: ObservableObject {
     @Published var noGui: Bool = false
     @Published var noNet: Bool = false
     @Published var noHome: Bool = false
+    @Published var isSubmitting: Bool = false
 }
 
 struct AddCustomAppSheet: View {
@@ -803,8 +906,10 @@ struct AddCustomAppSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Create App Launcher") {
+                Button {
+                    vm.isSubmitting = true
                     Task {
+                        defer { vm.isSubmitting = false }
                         let ok = await store.addCustomApp(
                             command: vm.command,
                             name: vm.name,
@@ -818,9 +923,18 @@ struct AddCustomAppSheet: View {
                         )
                         if ok { dismiss() }
                     }
+                } label: {
+                    if vm.isSubmitting {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Creating...")
+                        }
+                    } else {
+                        Text("Create App Launcher")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(vm.command.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(vm.command.trimmingCharacters(in: .whitespaces).isEmpty || vm.isSubmitting)
             }
         }
         .padding(20)

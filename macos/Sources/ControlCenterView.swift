@@ -82,8 +82,7 @@ struct DistroBadgeIcon: View {
     }
 
     init(snapshotName: String, size: CGFloat) {
-        let lower = snapshotName.lowercased()
-        self.preset = DistroPreset.allCases.first { lower.contains($0.rawValue) }
+        self.preset = DistroPreset.badgePreset(for: snapshotName)
         self.size = size
     }
 
@@ -606,7 +605,7 @@ struct ControlCenterView: View {
                 CardContainer(
                     title: "Live Cowsh Processes",
                     icon: "waveform.path.ecg",
-                    trailing: AnyView(Text("Live · 3s").font(.caption2).foregroundStyle(.tertiary))
+                    trailing: AnyView(Text("Live · \(Int(store.telemetryIntervalSeconds))s").font(.caption2).foregroundStyle(.tertiary))
                 ) {
                     if store.runningProcesses.isEmpty {
                         HStack(spacing: 8) {
@@ -709,7 +708,7 @@ struct ControlCenterView: View {
                                 ForEach(store.snapshots) { snap in
                                     let poolBusy = store.isJobRunning(key: "pool:\(snap.name)")
                                     HStack(spacing: 12) {
-                                        DistroBadgeIcon(preset: snap.detectedPreset, size: 30)
+                                        DistroBadgeIcon(preset: snap.badgePreset, size: 30)
 
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 6) {
@@ -745,7 +744,7 @@ struct ControlCenterView: View {
                                             .help("Stop warm workers for \(snap.name) and release their RAM")
                                         } else {
                                             let binding = Binding<Int>(
-                                                get: { ui.poolSizes[snap.name] ?? 2 },
+                                                get: { ui.poolSizes[snap.name] ?? store.defaultPoolSize },
                                                 set: { ui.poolSizes[snap.name] = $0 }
                                             )
                                             Stepper(
@@ -816,6 +815,8 @@ struct ControlCenterView: View {
                     .disabled(verifyingAll || store.snapshots.isEmpty)
 
                     Button {
+                        ui.customDistroUseOci = false
+                        ui.customOciImage = ""
                         ui.newDistroName = ""
                         ui.showCustomDistroSheet = true
                     } label: {
@@ -862,7 +863,7 @@ struct ControlCenterView: View {
 
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 14) {
-                                    DistroBadgeIcon(preset: snap.detectedPreset, size: 42)
+                                    DistroBadgeIcon(preset: snap.badgePreset, size: 42)
 
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
@@ -1054,6 +1055,8 @@ struct ControlCenterView: View {
                                             .foregroundStyle(.green)
                                         Spacer()
                                         Button("Add Copy") {
+                                            ui.customDistroUseOci = false
+                                            ui.customOciImage = ""
                                             ui.newDistroPreset = preset
                                             ui.newDistroName = "\(preset.rawValue)-2"
                                             ui.showCustomDistroSheet = true
@@ -1615,8 +1618,9 @@ struct ControlCenterView: View {
                         if installed {
                             Button("Open") {
                                 if let app = store.apps.first(where: {
-                                    $0.slug.localizedCaseInsensitiveContains(item.packageName)
-                                        || $0.name.localizedCaseInsensitiveContains(item.name)
+                                    $0.slug.caseInsensitiveCompare(item.packageName) == .orderedSame
+                                        || $0.name.caseInsensitiveCompare(item.name) == .orderedSame
+                                        || $0.name.caseInsensitiveCompare(item.packageName) == .orderedSame
                                 }) {
                                     Task { await store.launchApp(app) }
                                 } else {
@@ -2008,18 +2012,10 @@ struct ControlCenterView: View {
                     Button {
                         store.updateAppBundle()
                     } label: {
-                        if store.isJobRunning(key: "app:self-update") {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Updating App...")
-                            }
-                        } else {
-                            Label("Update Cowsh.app", systemImage: "app.badge.arrow.down")
-                        }
+                        Label("Update Cowsh.app", systemImage: "app.badge.arrow.down")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(store.isJobRunning(key: "app:self-update"))
-                    .help("Downloads and installs the latest Cowsh.app bundle from GitHub Releases")
+                    .help("Opens GitHub Releases to download the latest Cowsh.app bundle")
 
                     if store.updateNeedsTerminalFallback {
                         Button {
@@ -2155,7 +2151,7 @@ struct ControlCenterView: View {
                         subtitle: "Wipe ~/.cowsh snapshots, apps & caches (keeps CLI)",
                         icon: "exclamationmark.triangle",
                         tint: .red,
-                        isRunning: store.isJobRunning(key: "factory:reset"),
+                        isRunning: store.isJobRunning(key: "factory-reset"),
                         buttonTitle: "Reset..."
                     ) {
                         ui.confirmFactoryReset = true
@@ -2193,7 +2189,7 @@ struct ControlCenterView: View {
                             Button {
                                 Task { await store.runBenchmark(iterations: ui.benchIterations, usePool: ui.benchUsePool) }
                             } label: {
-                                if store.isJobRunning(key: "bench") {
+                                if store.isJobRunning(key: "bench:run") {
                                     HStack(spacing: 6) {
                                         ProgressView().controlSize(.small)
                                         Text("Running...")
@@ -2203,7 +2199,7 @@ struct ControlCenterView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(store.isJobRunning(key: "bench"))
+                            .disabled(store.isJobRunning(key: "bench:run"))
                         }
 
                         if !store.benchmarkOutput.isEmpty {
@@ -2666,6 +2662,7 @@ private final class AppDiagnosticsState: ObservableObject {
     @Published var mode: String
     @Published var output: String = "Running diagnostics…"
     @Published var isLoading: Bool = true
+    var loadGeneration: UInt64 = 0
 
     init(initialMode: String) {
         self.mode = initialMode
@@ -2774,18 +2771,24 @@ private struct AppDiagnosticsSheet: View {
         .task {
             await reload()
         }
-        .onChange(of: state.mode) { _ in
+        .onChange(of: state.mode) { _, _ in
             Task { await reload() }
         }
     }
 
     private func reload() async {
+        state.loadGeneration &+= 1
+        let gen = state.loadGeneration
+        let currentMode = state.mode
         state.isLoading = true
-        if state.mode == "doctor" {
-            state.output = await store.diagnoseApp(app)
+        let result: String
+        if currentMode == "doctor" {
+            result = await store.diagnoseApp(app)
         } else {
-            state.output = await store.readAppLog(app)
+            result = await store.readAppLog(app)
         }
+        guard gen == state.loadGeneration else { return }
+        state.output = result
         state.isLoading = false
     }
 }
