@@ -28,7 +28,9 @@ jobs:
           cargo clippy --target aarch64-unknown-linux-musl --all-targets -- -D warnings
           cargo build --release --target aarch64-unknown-linux-musl
       - name: Unit tests (serialization, FDT, protocol, snapshot, CLI, pool)
-        run: cargo test --workspace --lib --bins --doc
+        run: |
+          cargo test --workspace --lib --bins
+          cargo test --workspace --doc
       - name: Typecheck macOS app and validate SDK/script syntax
         run: |
           swiftc -typecheck -parse-as-library -target arm64-apple-macosx15.0 macos/Sources/*.swift
