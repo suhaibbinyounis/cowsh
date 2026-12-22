@@ -27,6 +27,21 @@ pub const WAYLAND_SOCKET_PATH: &str = "/run/cowsh/wayland-0";
 const GUI_MAX_STRIP_BYTES: usize = 256 * 1024;
 const GUI_MAX_DIMENSION: u32 = 16_384;
 const GUI_MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_TITLE_BYTES: usize = 4096;
+const MAX_APP_ID_BYTES: usize = 1024;
+const MAX_MIME_BYTES: usize = 256;
+const MAX_MIMES_PER_SOURCE: usize = 64;
+const MAX_SHM_POOL_BYTES: usize = 512 * 1024 * 1024;
+const MAX_CLIENTS: usize = 64;
+const MAX_IN_FDS: usize = 64;
+const MAX_IN_BUF_BYTES: usize = 1024 * 1024;
+const MAX_OUT_QUEUE: usize = 4096;
+const MAX_CLIENT_OBJECTS: usize = 8192;
+const MAX_PENDING_FRAME_CBS: usize = 256;
+const MAX_CLIPBOARD_OPS: usize = 16;
+const MAX_DISPATCH_PER_POLL: usize = 256;
+const CLIP_WRITE_TAG: usize = 1usize << (usize::BITS - 1);
+const WAYLAND_XAUTH_PATH: &str = "/run/cowsh/Xauthority";
 const FRAME_CALLBACK_INTERVAL: Duration = Duration::from_millis(16);
 const DIRTY_STRIP_ROWS: u32 = 32;
 
@@ -251,70 +266,145 @@ enum ObjectKind {
     DataOffer,
     Viewporter,
     Viewport,
+    Callback,
 }
 
 struct ShmPool {
     fd: Option<OwnedFd>,
     ptr: *mut u8,
     size: usize,
+    shrink_sealed: bool,
 }
 
 impl ShmPool {
     fn new(fd: OwnedFd, size: usize) -> io::Result<Self> {
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size.max(1),
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        if size == 0 || size > MAX_SHM_POOL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shm pool size out of bounds",
+            ));
         }
+        verify_shm_fd(&fd, size)?;
+        let shrink_sealed = try_seal_shm_shrink(&fd);
+        // Re-verify size after sealing (or deciding not to seal) to prevent TOCTOU truncation.
+        verify_shm_fd(&fd, size)?;
+
+        let ptr = if shrink_sealed {
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            mapped.cast::<u8>()
+        } else {
+            // Unsealed backing files can be truncated by the client at any time; avoid mmap
+            // so a malicious shrink cannot deliver SIGBUS to PID 1. Read safely via pread().
+            std::ptr::null_mut()
+        };
         Ok(Self {
             fd: Some(fd),
-            ptr: ptr.cast::<u8>(),
+            ptr,
             size,
+            shrink_sealed,
         })
     }
 
     fn close_fd(&mut self) {
-        self.fd = None;
+        // For shrink-sealed memfds mapped into memory, release the FD immediately.
+        // For unsealed pools read via pread(), retain the FD until all referencing buffers drop.
+        if self.shrink_sealed {
+            self.fd = None;
+        }
     }
 
     fn resize(&mut self, new_size: usize) -> io::Result<()> {
         if new_size <= self.size {
             return Ok(());
         }
+        if new_size > MAX_SHM_POOL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shm pool resize exceeds limit",
+            ));
+        }
         let Some(fd) = self.fd.as_ref() else {
             return Ok(());
         };
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                new_size,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        verify_shm_fd(fd, new_size)?;
+        if self.shrink_sealed {
+            let mapped = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    new_size,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            if !self.ptr.is_null() {
+                unsafe {
+                    let _ = libc::munmap(self.ptr.cast(), self.size);
+                }
+            }
+            self.ptr = mapped.cast::<u8>();
         }
-        unsafe {
-            let _ = libc::munmap(self.ptr.cast(), self.size.max(1));
-        }
-        self.ptr = ptr.cast::<u8>();
         self.size = new_size;
         Ok(())
     }
 
-    fn slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
+    fn copy_to_bgra(&self, buf: &BufferLayout) -> Option<Vec<u8>> {
+        if buf.width == 0
+            || buf.height == 0
+            || buf.width > GUI_MAX_DIMENSION
+            || buf.height > GUI_MAX_DIMENSION
+        {
+            return None;
+        }
+        if !matches!(buf.format, WL_SHM_FORMAT_ARGB8888 | WL_SHM_FORMAT_XRGB8888) {
+            return None;
+        }
+        let row_bytes = (buf.width as usize).checked_mul(4)?;
+        let total_src = buf
+            .offset
+            .checked_add(buf.stride.checked_mul(buf.height as usize)?)?;
+        if total_src > self.size || buf.stride < row_bytes {
+            return None;
+        }
+        let mut out = vec![0u8; row_bytes.checked_mul(buf.height as usize)?];
+        let force_opaque = buf.format == WL_SHM_FORMAT_XRGB8888;
+        for y in 0..(buf.height as usize) {
+            let src_start = buf.offset + y * buf.stride;
+            let dst_start = y * row_bytes;
+            let dst_row = &mut out[dst_start..dst_start + row_bytes];
+            if !self.ptr.is_null() {
+                unsafe {
+                    volatile_copy_bytes(self.ptr.add(src_start), dst_row.as_mut_ptr(), row_bytes);
+                }
+            } else {
+                let fd = self.fd.as_ref()?.as_raw_fd();
+                if !pread_exact(fd, dst_row, src_start as i64) {
+                    return None;
+                }
+            }
+            if force_opaque {
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = 0xff;
+                }
+            }
+        }
+        Some(out)
     }
 }
 
@@ -326,6 +416,103 @@ impl Drop for ShmPool {
             }
         }
     }
+}
+
+fn verify_shm_fd(fd: &OwnedFd, required_size: usize) -> io::Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shm pool fd is not a regular file or memfd",
+        ));
+    }
+    if st.st_size < 0 || (st.st_size as u64) < (required_size as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shm pool backing file is smaller than requested size",
+        ));
+    }
+    Ok(())
+}
+
+fn try_seal_shm_shrink(fd: &OwnedFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fd.as_raw_fd();
+        let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+        if seals < 0 {
+            return false;
+        }
+        if (seals & libc::F_SEAL_SHRINK) != 0 {
+            return true;
+        }
+        if unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) } == 0 {
+            let after = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+            return after >= 0 && (after & libc::F_SEAL_SHRINK) != 0;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        false
+    }
+}
+
+unsafe fn volatile_copy_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    let mut i = 0usize;
+    while i < len && !(src as usize + i).is_multiple_of(8) {
+        unsafe {
+            std::ptr::write(dst.add(i), std::ptr::read_volatile(src.add(i)));
+        }
+        i += 1;
+    }
+    while i + 8 <= len {
+        unsafe {
+            let word = std::ptr::read_volatile(src.add(i).cast::<u64>());
+            std::ptr::write_unaligned(dst.add(i).cast::<u64>(), word);
+        }
+        i += 8;
+    }
+    while i < len {
+        unsafe {
+            std::ptr::write(dst.add(i), std::ptr::read_volatile(src.add(i)));
+        }
+        i += 1;
+    }
+}
+
+fn pread_exact(fd: RawFd, mut dst: &mut [u8], mut offset: i64) -> bool {
+    while !dst.is_empty() {
+        let rc = unsafe {
+            libc::pread(
+                fd,
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                offset as libc::off_t,
+            )
+        };
+        if rc > 0 {
+            let n = rc as usize;
+            dst = &mut dst[n..];
+            offset = match offset.checked_add(n as i64) {
+                Some(v) => v,
+                None => return false,
+            };
+        } else if rc == 0 {
+            return false;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -453,6 +640,7 @@ struct WaylandClient {
     viewports: HashMap<u32, u32>,
     non_window_surfaces: HashSet<u32>,
     next_server_id: u32,
+    overflowed: bool,
 }
 
 impl WaylandClient {
@@ -483,7 +671,29 @@ impl WaylandClient {
             viewports: HashMap::new(),
             non_window_surfaces: HashSet::new(),
             next_server_id: SERVER_ID_START,
+            overflowed: false,
         }
+    }
+
+    fn has_complete_message(&self) -> bool {
+        if self.in_buf.len() < 8 {
+            return false;
+        }
+        let size_op = u32::from_ne_bytes(self.in_buf[4..8].try_into().unwrap());
+        let size = (size_op >> 16) as usize;
+        size >= 8 && size.is_multiple_of(4) && self.in_buf.len() >= size
+    }
+
+    fn alloc_client_object(&mut self, obj_id: u32, kind: ObjectKind) -> bool {
+        if obj_id == 0
+            || obj_id >= SERVER_ID_START
+            || self.objects.contains_key(&obj_id)
+            || self.objects.len() >= MAX_CLIENT_OBJECTS
+        {
+            return false;
+        }
+        self.objects.insert(obj_id, kind);
+        true
     }
 
     fn object_version(&self, obj_id: u32) -> u32 {
@@ -498,10 +708,21 @@ impl WaylandClient {
         }
     }
 
-    fn alloc_server_id(&mut self) -> u32 {
-        let id = self.next_server_id;
-        self.next_server_id = self.next_server_id.wrapping_add(1).max(SERVER_ID_START);
-        id
+    fn alloc_server_id(&mut self) -> Option<u32> {
+        if self.objects.len() >= MAX_CLIENT_OBJECTS {
+            return None;
+        }
+        let start = self.next_server_id;
+        loop {
+            let id = self.next_server_id;
+            self.next_server_id = self.next_server_id.wrapping_add(1).max(SERVER_ID_START);
+            if !self.objects.contains_key(&id) {
+                return Some(id);
+            }
+            if self.next_server_id == start {
+                return None;
+            }
+        }
     }
 
     fn push_event(&mut self, object_id: u32, opcode: u16, body: &[u8]) {
@@ -510,7 +731,13 @@ impl WaylandClient {
 
     fn push_event_with_fds(&mut self, object_id: u32, opcode: u16, body: &[u8], fds: Vec<OwnedFd>) {
         let total = 8 + body.len();
-        debug_assert!(total.is_multiple_of(4) && total <= 0xffff);
+        if !total.is_multiple_of(4) || total > 0xffff {
+            return;
+        }
+        if self.out_queue.len() >= MAX_OUT_QUEUE {
+            self.overflowed = true;
+            return;
+        }
         let mut msg = Vec::with_capacity(total);
         msg.extend_from_slice(&object_id.to_ne_bytes());
         let size_op = ((total as u32) << 16) | u32::from(opcode);
@@ -557,8 +784,18 @@ struct WindowOwner {
 }
 
 struct ClipboardRead {
+    id: usize,
+    client_id: u32,
     fd: OwnedFd,
     buf: Vec<u8>,
+}
+
+struct ClipboardWrite {
+    id: usize,
+    client_id: u32,
+    fd: OwnedFd,
+    data: Vec<u8>,
+    off: usize,
 }
 
 pub struct WaylandServer {
@@ -567,6 +804,7 @@ pub struct WaylandServer {
     next_client_id: u32,
     next_window_id: u32,
     next_serial: u32,
+    next_clip_id: usize,
     windows: HashMap<u32, WindowOwner>,
     pending_presents: Vec<(u32, u32)>,
     pending_frame_callbacks: Vec<(u32, u32)>,
@@ -576,18 +814,17 @@ pub struct WaylandServer {
     display_scale: u32,
     clipboard_text: String,
     clipboard_reads: Vec<ClipboardRead>,
+    clipboard_writes: Vec<ClipboardWrite>,
     xwayland: Option<Child>,
     x11_display: Option<String>,
+    x11_auth: Option<String>,
     started_at: Instant,
 }
 
 impl WaylandServer {
     pub fn start(chroot_rootfs: bool) -> io::Result<Self> {
         fs::create_dir_all(WAYLAND_RUNTIME_DIR)?;
-        unsafe {
-            let dir_c = CString::new(WAYLAND_RUNTIME_DIR).unwrap();
-            let _ = libc::chmod(dir_c.as_ptr(), 0o777);
-        }
+        ensure_private_runtime_dir(WAYLAND_RUNTIME_DIR)?;
         let _ = fs::remove_file(WAYLAND_SOCKET_PATH);
 
         let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
@@ -610,13 +847,13 @@ impl WaylandServer {
         }
         unsafe {
             let sock_c = CString::new(WAYLAND_SOCKET_PATH).unwrap();
-            let _ = libc::chmod(sock_c.as_ptr(), 0o666);
+            let _ = libc::chmod(sock_c.as_ptr(), 0o600);
         }
         if unsafe { libc::listen(listener.as_raw_fd(), 16) } != 0 {
             return Err(io::Error::last_os_error());
         }
 
-        let (xwayland, x11_display) = try_start_xwayland(chroot_rootfs);
+        let (xwayland, x11_display, x11_auth) = try_start_xwayland(chroot_rootfs);
 
         let now = Instant::now();
         Ok(Self {
@@ -625,6 +862,7 @@ impl WaylandServer {
             next_client_id: 1,
             next_window_id: 1,
             next_serial: 1,
+            next_clip_id: 1,
             windows: HashMap::new(),
             pending_presents: Vec::new(),
             pending_frame_callbacks: Vec::new(),
@@ -634,8 +872,10 @@ impl WaylandServer {
             display_scale: 1,
             clipboard_text: String::new(),
             clipboard_reads: Vec::new(),
+            clipboard_writes: Vec::new(),
             xwayland,
             x11_display,
+            x11_auth,
             started_at: now,
         })
     }
@@ -644,8 +884,17 @@ impl WaylandServer {
         self.x11_display.as_deref()
     }
 
+    pub fn x11_auth(&self) -> Option<&str> {
+        self.x11_auth.as_deref()
+    }
+
     pub fn next_poll_timeout_ms(&self) -> Option<i32> {
-        if !self.pending_presents.is_empty() {
+        if !self.pending_presents.is_empty()
+            || self
+                .clients
+                .values()
+                .any(WaylandClient::has_complete_message)
+        {
             return Some(0);
         }
         if self.pending_frame_callbacks.is_empty() {
@@ -689,15 +938,25 @@ impl WaylandServer {
             client_entries.push((cid, idx));
         }
 
-        let mut clip_entries = Vec::with_capacity(self.clipboard_reads.len());
-        for (i, cr) in self.clipboard_reads.iter().enumerate() {
+        let mut clip_entries =
+            Vec::with_capacity(self.clipboard_reads.len() + self.clipboard_writes.len());
+        for cr in &self.clipboard_reads {
             let idx = pfds.len();
             pfds.push(libc::pollfd {
                 fd: cr.fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
-            clip_entries.push((i, idx));
+            clip_entries.push((cr.id, idx));
+        }
+        for cw in &self.clipboard_writes {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: cw.fd.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            });
+            clip_entries.push((cw.id | CLIP_WRITE_TAG, idx));
         }
 
         (listener_idx, client_entries, clip_entries)
@@ -711,6 +970,8 @@ impl WaylandServer {
         clip_entries: &[(usize, usize)],
         vsock_fd: RawFd,
     ) -> io::Result<()> {
+        self.check_xwayland_status();
+
         if pfds[listener_idx].revents & libc::POLLIN != 0 {
             self.accept_pending_clients();
         }
@@ -719,6 +980,16 @@ impl WaylandServer {
         for &(cid, idx) in client_entries {
             let revents = pfds[idx].revents;
             if revents == 0 {
+                if self
+                    .clients
+                    .get(&cid)
+                    .is_some_and(WaylandClient::has_complete_message)
+                {
+                    let alive = self.dispatch_client_messages(cid, vsock_fd)?;
+                    if !alive {
+                        dead_clients.push(cid);
+                    }
+                }
                 continue;
             }
             if revents & libc::POLLOUT != 0
@@ -734,8 +1005,13 @@ impl WaylandServer {
                     dead_clients.push(cid);
                 }
             }
+            if self.clients.get(&cid).is_some_and(|c| c.overflowed) {
+                dead_clients.push(cid);
+            }
         }
 
+        dead_clients.sort_unstable();
+        dead_clients.dedup();
         for cid in dead_clients {
             self.remove_client(cid, vsock_fd);
         }
@@ -747,7 +1023,7 @@ impl WaylandServer {
         // Flush any newly queued outbound Wayland events.
         let mut flush_dead = Vec::new();
         for (&cid, client) in &mut self.clients {
-            if client.has_pending_write() && client.flush().is_err() {
+            if client.overflowed || (client.has_pending_write() && client.flush().is_err()) {
                 flush_dead.push(cid);
             }
         }
@@ -755,14 +1031,53 @@ impl WaylandServer {
             self.remove_client(cid, vsock_fd);
         }
 
-        // Drain clipboard selection pipes.
-        let mut done_clips = Vec::new();
-        for &(clip_i, idx) in clip_entries {
+        // Drain clipboard selection read pipes and flush queued clipboard write pipes.
+        let mut done_read_ids = Vec::new();
+        let mut done_write_ids = Vec::new();
+        for &(clip_tag, idx) in clip_entries {
             let revents = pfds[idx].revents;
+            if clip_tag & CLIP_WRITE_TAG != 0 {
+                if revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) == 0 {
+                    continue;
+                }
+                let write_id = clip_tag & !CLIP_WRITE_TAG;
+                if let Some(cw) = self.clipboard_writes.iter_mut().find(|w| w.id == write_id) {
+                    let mut finished = false;
+                    while cw.off < cw.data.len() {
+                        let rc = unsafe {
+                            libc::write(
+                                cw.fd.as_raw_fd(),
+                                cw.data[cw.off..].as_ptr().cast(),
+                                cw.data.len() - cw.off,
+                            )
+                        };
+                        if rc > 0 {
+                            cw.off += rc as usize;
+                        } else if rc == 0 {
+                            finished = true;
+                            break;
+                        } else {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            if err.kind() != io::ErrorKind::WouldBlock {
+                                finished = true;
+                            }
+                            break;
+                        }
+                    }
+                    if finished || cw.off >= cw.data.len() {
+                        done_write_ids.push(write_id);
+                    }
+                }
+                continue;
+            }
             if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
                 continue;
             }
-            if let Some(cr) = self.clipboard_reads.get_mut(clip_i) {
+            let read_id = clip_tag;
+            if let Some(cr) = self.clipboard_reads.iter_mut().find(|r| r.id == read_id) {
                 let mut tmp = [0u8; 4096];
                 loop {
                     let rc = unsafe {
@@ -773,11 +1088,11 @@ impl WaylandServer {
                         let take = (rc as usize).min(avail);
                         cr.buf.extend_from_slice(&tmp[..take]);
                         if cr.buf.len() >= GUI_MAX_CLIPBOARD_BYTES {
-                            done_clips.push(clip_i);
+                            done_read_ids.push(read_id);
                             break;
                         }
                     } else if rc == 0 {
-                        done_clips.push(clip_i);
+                        done_read_ids.push(read_id);
                         break;
                     } else {
                         let err = io::Error::last_os_error();
@@ -785,27 +1100,48 @@ impl WaylandServer {
                             continue;
                         }
                         if err.kind() != io::ErrorKind::WouldBlock {
-                            done_clips.push(clip_i);
+                            done_read_ids.push(read_id);
                         }
                         break;
                     }
                 }
             }
         }
-        done_clips.sort_unstable();
-        done_clips.dedup();
-        for clip_i in done_clips.into_iter().rev() {
-            let cr = self.clipboard_reads.swap_remove(clip_i);
-            if let Ok(text) = String::from_utf8(cr.buf)
-                && !text.is_empty()
-            {
-                self.clipboard_text = text.clone();
-                let payload = encode_c2h_clipboard_set(&text);
-                let _ = write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &payload);
+        if !done_write_ids.is_empty() {
+            self.clipboard_writes
+                .retain(|cw| !done_write_ids.contains(&cw.id));
+        }
+        for read_id in done_read_ids {
+            if let Some(pos) = self.clipboard_reads.iter().position(|r| r.id == read_id) {
+                let cr = self.clipboard_reads.swap_remove(pos);
+                if let Ok(text) = String::from_utf8(cr.buf)
+                    && !text.is_empty()
+                {
+                    self.clipboard_text = text.clone();
+                    let payload = encode_c2h_clipboard_set(&text);
+                    let _ = write_vsock_frame_fd(vsock_fd, VS_FRAME_GUI_C2H, &payload);
+                }
             }
         }
 
         Ok(())
+    }
+
+    fn check_xwayland_status(&mut self) {
+        let exited = match self.xwayland.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(err) => err.raw_os_error() == Some(libc::ECHILD),
+            },
+            None => false,
+        };
+        if exited {
+            self.xwayland = None;
+            self.x11_display = None;
+            self.x11_auth = None;
+            let _ = fs::remove_file(WAYLAND_XAUTH_PATH);
+        }
     }
 
     pub fn handle_h2c_frame(&mut self, payload: &[u8]) {
@@ -955,16 +1291,28 @@ impl WaylandServer {
             if set_cloexec(fd.as_raw_fd()).is_err() || set_nonblock(fd.as_raw_fd()).is_err() {
                 continue;
             }
+            if self.clients.len() >= MAX_CLIENTS {
+                drop(fd);
+                continue;
+            }
             let cid = self.next_client_id;
             self.next_client_id = self.next_client_id.wrapping_add(1).max(1);
             self.clients.insert(cid, WaylandClient::new(fd));
         }
     }
 
+    fn next_clip_id(&mut self) -> usize {
+        let id = self.next_clip_id & !CLIP_WRITE_TAG;
+        self.next_clip_id = (self.next_clip_id.wrapping_add(1) & !CLIP_WRITE_TAG).max(1);
+        id.max(1)
+    }
+
     fn remove_client(&mut self, cid: u32, vsock_fd: RawFd) {
         self.clients.remove(&cid);
         self.pending_presents.retain(|&(c, _)| c != cid);
         self.pending_frame_callbacks.retain(|&(c, _)| c != cid);
+        self.clipboard_reads.retain(|cr| cr.client_id != cid);
+        self.clipboard_writes.retain(|cw| cw.client_id != cid);
         let owned_wins: Vec<u32> = self
             .windows
             .iter()
@@ -980,7 +1328,7 @@ impl WaylandServer {
 
     fn read_and_dispatch_client(&mut self, cid: u32, vsock_fd: RawFd) -> io::Result<bool> {
         let mut buf = [0u8; 16 * 1024];
-        loop {
+        for _ in 0..MAX_DISPATCH_PER_POLL {
             let Some(client) = self.clients.get_mut(&cid) else {
                 return Ok(false);
             };
@@ -989,23 +1337,35 @@ impl WaylandServer {
                 Ok(status) => status,
                 Err(_) => return Ok(false),
             };
+            if client.in_fds.len().saturating_add(new_fds.len()) > MAX_IN_FDS {
+                return Ok(false);
+            }
             for fd in new_fds {
                 client.in_fds.push_back(fd);
             }
             match n {
                 RecvStatus::Data(len) => {
+                    if client.in_buf.len().saturating_add(len) > MAX_IN_BUF_BYTES {
+                        return Ok(false);
+                    }
                     client.in_buf.extend_from_slice(&buf[..len]);
                 }
                 RecvStatus::WouldBlock => break,
                 RecvStatus::Eof => return Ok(false),
             }
         }
+        self.dispatch_client_messages(cid, vsock_fd)
+    }
 
-        loop {
+    fn dispatch_client_messages(&mut self, cid: u32, vsock_fd: RawFd) -> io::Result<bool> {
+        for _ in 0..MAX_DISPATCH_PER_POLL {
             let msg = {
                 let Some(client) = self.clients.get_mut(&cid) else {
                     return Ok(false);
                 };
+                if client.overflowed {
+                    return Ok(false);
+                }
                 if client.in_buf.len() < 8 {
                     break;
                 }
@@ -1025,7 +1385,7 @@ impl WaylandServer {
             };
             self.handle_wl_request(cid, msg.0, msg.1, &msg.2, vsock_fd)?;
         }
-        Ok(true)
+        Ok(self.clients.get(&cid).is_some_and(|c| !c.overflowed))
     }
 
     fn handle_wl_request(
@@ -1046,8 +1406,13 @@ impl WaylandServer {
                 0 => {
                     // wl_display.sync(callback: new_id)
                     let Some(cb_id) = r.u32() else { return Ok(()) };
+                    if cb_id == 0 || cb_id >= SERVER_ID_START {
+                        return Ok(());
+                    }
                     let serial = self.next_serial();
-                    if let Some(c) = self.clients.get_mut(&cid) {
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && !c.objects.contains_key(&cb_id)
+                    {
                         c.push_event(cb_id, 0, &serial.to_ne_bytes()); // wl_callback.done
                         c.push_event(1, 1, &cb_id.to_ne_bytes()); // wl_display.delete_id
                     }
@@ -1055,8 +1420,9 @@ impl WaylandServer {
                 1 => {
                     // wl_display.get_registry(registry: new_id)
                     let Some(reg_id) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(reg_id, ObjectKind::Registry);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(reg_id, ObjectKind::Registry)
+                    {
                         for &(name, iface, ver) in &[
                             (GLOBAL_COMPOSITOR, "wl_compositor", 4u32),
                             (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1u32),
@@ -1085,93 +1451,117 @@ impl WaylandServer {
             ObjectKind::Registry => {
                 if opcode == 0 {
                     // wl_registry.bind(name: u32, interface: string, version: u32, id: new_id)
-                    let (Some(name), Some(_iface), Some(ver), Some(new_id)) =
+                    let (Some(name), Some(iface), Some(ver), Some(new_id)) =
                         (r.u32(), r.string(), r.u32(), r.u32())
                     else {
                         return Ok(());
                     };
+                    let expected_iface = match name {
+                        GLOBAL_COMPOSITOR => "wl_compositor",
+                        GLOBAL_SUBCOMPOSITOR => "wl_subcompositor",
+                        GLOBAL_SHM => "wl_shm",
+                        GLOBAL_XDG_WM_BASE => "xdg_wm_base",
+                        GLOBAL_XDG_DECORATION_MANAGER => "zxdg_decoration_manager_v1",
+                        GLOBAL_SEAT => "wl_seat",
+                        GLOBAL_OUTPUT => "wl_output",
+                        GLOBAL_DATA_DEVICE_MANAGER => "wl_data_device_manager",
+                        GLOBAL_VIEWPORTER => "wp_viewporter",
+                        _ => return Ok(()),
+                    };
+                    if iface != expected_iface {
+                        return Ok(());
+                    }
                     let disp_w = self.display_width;
                     let disp_h = self.display_height;
                     let disp_scale = self.display_scale;
                     if let Some(c) = self.clients.get_mut(&cid) {
                         match name {
                             GLOBAL_COMPOSITOR => {
-                                c.objects.insert(new_id, ObjectKind::Compositor);
-                                c.object_versions.insert(new_id, ver.clamp(1, 4));
+                                if c.alloc_client_object(new_id, ObjectKind::Compositor) {
+                                    c.object_versions.insert(new_id, ver.clamp(1, 4));
+                                }
                             }
                             GLOBAL_SHM => {
-                                c.objects.insert(new_id, ObjectKind::Shm);
-                                c.object_versions.insert(new_id, 1);
-                                c.push_event(new_id, 0, &WL_SHM_FORMAT_ARGB8888.to_ne_bytes());
-                                c.push_event(new_id, 0, &WL_SHM_FORMAT_XRGB8888.to_ne_bytes());
+                                if c.alloc_client_object(new_id, ObjectKind::Shm) {
+                                    c.object_versions.insert(new_id, 1);
+                                    c.push_event(new_id, 0, &WL_SHM_FORMAT_ARGB8888.to_ne_bytes());
+                                    c.push_event(new_id, 0, &WL_SHM_FORMAT_XRGB8888.to_ne_bytes());
+                                }
                             }
                             GLOBAL_XDG_WM_BASE => {
-                                c.objects.insert(new_id, ObjectKind::XdgWmBase);
-                                c.object_versions.insert(new_id, ver.clamp(1, 2));
+                                if c.alloc_client_object(new_id, ObjectKind::XdgWmBase) {
+                                    c.object_versions.insert(new_id, ver.clamp(1, 2));
+                                }
                             }
                             GLOBAL_SEAT => {
-                                let bound_ver = ver.clamp(1, 5);
-                                c.objects.insert(new_id, ObjectKind::Seat);
-                                c.object_versions.insert(new_id, bound_ver);
-                                let caps = WL_SEAT_CAP_POINTER | WL_SEAT_CAP_KEYBOARD;
-                                c.push_event(new_id, 0, &caps.to_ne_bytes()); // capabilities (v1+)
-                                if bound_ver >= 2 {
-                                    let mut name_ev = WlWriter::new();
-                                    name_ev.string("seat0");
-                                    c.push_event(new_id, 1, &name_ev.buf); // name (v2+)
+                                if c.alloc_client_object(new_id, ObjectKind::Seat) {
+                                    let bound_ver = ver.clamp(1, 5);
+                                    c.object_versions.insert(new_id, bound_ver);
+                                    let caps = WL_SEAT_CAP_POINTER | WL_SEAT_CAP_KEYBOARD;
+                                    c.push_event(new_id, 0, &caps.to_ne_bytes()); // capabilities (v1+)
+                                    if bound_ver >= 2 {
+                                        let mut name_ev = WlWriter::new();
+                                        name_ev.string("seat0");
+                                        c.push_event(new_id, 1, &name_ev.buf); // name (v2+)
+                                    }
                                 }
                             }
                             GLOBAL_OUTPUT => {
-                                let bound_ver = ver.clamp(1, 3);
-                                c.objects.insert(new_id, ObjectKind::Output);
-                                c.object_versions.insert(new_id, bound_ver);
-                                c.outputs.push(new_id);
-                                // wl_output.geometry(x, y, phys_w, phys_h, subpixel, make, model, transform)
-                                let mut geo = WlWriter::new();
-                                geo.i32(0);
-                                geo.i32(0);
-                                geo.i32((disp_w / 4) as i32);
-                                geo.i32((disp_h / 4) as i32);
-                                geo.i32(0); // unknown subpixel
-                                geo.string("cowsh");
-                                geo.string("macOS Display");
-                                geo.i32(0); // normal transform
-                                c.push_event(new_id, 0, &geo.buf);
-                                // wl_output.mode(flags, width, height, refresh) in physical pixels
-                                let mut mode = WlWriter::new();
-                                mode.u32(3); // current | preferred
-                                mode.i32((disp_w.saturating_mul(disp_scale)) as i32);
-                                mode.i32((disp_h.saturating_mul(disp_scale)) as i32);
-                                mode.i32(60_000);
-                                c.push_event(new_id, 1, &mode.buf);
-                                if bound_ver >= 2 {
-                                    // wl_output.scale(factor) (v2+)
-                                    c.push_event(new_id, 3, &(disp_scale as i32).to_ne_bytes());
-                                    // wl_output.done() (v2+)
-                                    c.push_event(new_id, 2, &[]);
-                                }
-                                // Notify any already-created surfaces that they are on this output
-                                // so GTK/Firefox/Qt adopt the HiDPI scale factor.
-                                let existing_surfaces: Vec<u32> =
-                                    c.surfaces.keys().copied().collect();
-                                for sid in existing_surfaces {
-                                    c.push_event(sid, 0, &new_id.to_ne_bytes()); // wl_surface.enter
+                                if c.alloc_client_object(new_id, ObjectKind::Output) {
+                                    let bound_ver = ver.clamp(1, 3);
+                                    c.object_versions.insert(new_id, bound_ver);
+                                    c.outputs.push(new_id);
+                                    // wl_output.geometry(x, y, phys_w, phys_h, subpixel, make, model, transform)
+                                    let mut geo = WlWriter::new();
+                                    geo.i32(0);
+                                    geo.i32(0);
+                                    geo.i32((disp_w / 4) as i32);
+                                    geo.i32((disp_h / 4) as i32);
+                                    geo.i32(0); // unknown subpixel
+                                    geo.string("cowsh");
+                                    geo.string("macOS Display");
+                                    geo.i32(0); // normal transform
+                                    c.push_event(new_id, 0, &geo.buf);
+                                    // wl_output.mode(flags, width, height, refresh) in physical pixels
+                                    let mut mode = WlWriter::new();
+                                    mode.u32(3); // current | preferred
+                                    mode.i32((disp_w.saturating_mul(disp_scale)) as i32);
+                                    mode.i32((disp_h.saturating_mul(disp_scale)) as i32);
+                                    mode.i32(60_000);
+                                    c.push_event(new_id, 1, &mode.buf);
+                                    if bound_ver >= 2 {
+                                        // wl_output.scale(factor) (v2+)
+                                        c.push_event(new_id, 3, &(disp_scale as i32).to_ne_bytes());
+                                        // wl_output.done() (v2+)
+                                        c.push_event(new_id, 2, &[]);
+                                    }
+                                    // Notify any already-created surfaces that they are on this output
+                                    // so GTK/Firefox/Qt adopt the HiDPI scale factor.
+                                    let existing_surfaces: Vec<u32> =
+                                        c.surfaces.keys().copied().collect();
+                                    for sid in existing_surfaces {
+                                        c.push_event(sid, 0, &new_id.to_ne_bytes()); // wl_surface.enter
+                                    }
                                 }
                             }
                             GLOBAL_DATA_DEVICE_MANAGER => {
-                                c.objects.insert(new_id, ObjectKind::DataDeviceManager);
-                                c.object_versions.insert(new_id, ver.clamp(1, 3));
+                                if c.alloc_client_object(new_id, ObjectKind::DataDeviceManager) {
+                                    c.object_versions.insert(new_id, ver.clamp(1, 3));
+                                }
                             }
                             GLOBAL_SUBCOMPOSITOR => {
-                                c.objects.insert(new_id, ObjectKind::Subcompositor);
-                                c.object_versions.insert(new_id, 1);
+                                if c.alloc_client_object(new_id, ObjectKind::Subcompositor) {
+                                    c.object_versions.insert(new_id, 1);
+                                }
                             }
                             GLOBAL_XDG_DECORATION_MANAGER => {
-                                c.objects.insert(new_id, ObjectKind::XdgDecorationManager);
-                                c.object_versions.insert(new_id, 1);
+                                if c.alloc_client_object(new_id, ObjectKind::XdgDecorationManager) {
+                                    c.object_versions.insert(new_id, 1);
+                                }
                             }
-                            GLOBAL_VIEWPORTER => {
-                                c.objects.insert(new_id, ObjectKind::Viewporter);
+                            GLOBAL_VIEWPORTER
+                                if c.alloc_client_object(new_id, ObjectKind::Viewporter) =>
+                            {
                                 c.object_versions.insert(new_id, 1);
                             }
                             _ => {}
@@ -1183,8 +1573,9 @@ impl WaylandServer {
                 0 => {
                     // create_surface(id)
                     let Some(sid) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(sid, ObjectKind::Surface);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(sid, ObjectKind::Surface)
+                    {
                         c.surfaces.insert(sid, SurfaceState::default());
                         let outs = c.outputs.clone();
                         for out_id in outs {
@@ -1196,7 +1587,7 @@ impl WaylandServer {
                     // create_region(id)
                     let Some(rid) = r.u32() else { return Ok(()) };
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(rid, ObjectKind::Region);
+                        c.alloc_client_object(rid, ObjectKind::Region);
                     }
                 }
                 _ => {}
@@ -1214,8 +1605,45 @@ impl WaylandServer {
                     else {
                         return Ok(());
                     };
+                    if surf_id == parent_id {
+                        return Ok(());
+                    }
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(sub_id, ObjectKind::Subsurface);
+                        if !c.surfaces.contains_key(&surf_id)
+                            || !c.surfaces.contains_key(&parent_id)
+                        {
+                            return Ok(());
+                        }
+                        if c.surfaces
+                            .get(&surf_id)
+                            .is_some_and(|s| s.subsurface_id.is_some())
+                        {
+                            return Ok(());
+                        }
+                        // Reject cycles: walk parent ancestors to ensure surf_id is not above parent_id.
+                        let mut cur = parent_id;
+                        let mut seen = HashSet::new();
+                        let mut depth = 0usize;
+                        while depth < 64 && seen.insert(cur) {
+                            let Some(psub_id) = c.surfaces.get(&cur).and_then(|s| s.subsurface_id)
+                            else {
+                                break;
+                            };
+                            let Some(psub) = c.subsurfaces.get(&psub_id) else {
+                                break;
+                            };
+                            if psub.parent_id == surf_id {
+                                return Ok(());
+                            }
+                            cur = psub.parent_id;
+                            depth += 1;
+                        }
+                        if depth >= 64 {
+                            return Ok(());
+                        }
+                        if !c.alloc_client_object(sub_id, ObjectKind::Subsurface) {
+                            return Ok(());
+                        }
                         c.subsurfaces.insert(
                             sub_id,
                             SubsurfaceState {
@@ -1338,16 +1766,21 @@ impl WaylandServer {
             }
             ObjectKind::Shm => {
                 if opcode == 0 {
+                    // Always pop and drop any accompanying FD even if arguments are malformed.
+                    let popped_fd = self
+                        .clients
+                        .get_mut(&cid)
+                        .and_then(|c| c.in_fds.pop_front());
                     // create_pool(id: new_id, fd: fd, size: i32)
                     let (Some(pool_id), Some(size)) = (r.u32(), r.i32()) else {
                         return Ok(());
                     };
                     if let Some(c) = self.clients.get_mut(&cid)
-                        && let Some(fd) = c.in_fds.pop_front()
+                        && let Some(fd) = popped_fd
                         && size > 0
                         && let Ok(pool) = ShmPool::new(fd, size as usize)
+                        && c.alloc_client_object(pool_id, ObjectKind::ShmPool)
                     {
-                        c.objects.insert(pool_id, ObjectKind::ShmPool);
                         c.pools.insert(pool_id, Rc::new(RefCell::new(pool)));
                     }
                 }
@@ -1366,14 +1799,18 @@ impl WaylandServer {
                     else {
                         return Ok(());
                     };
+                    let min_stride = i64::from(width).checked_mul(4);
                     if offset >= 0
                         && width > 0
                         && height > 0
-                        && stride >= width * 4
+                        && (width as u32) <= GUI_MAX_DIMENSION
+                        && (height as u32) <= GUI_MAX_DIMENSION
+                        && min_stride.is_some_and(|ms| i64::from(stride) >= ms)
+                        && matches!(format, WL_SHM_FORMAT_ARGB8888 | WL_SHM_FORMAT_XRGB8888)
                         && let Some(c) = self.clients.get_mut(&cid)
                         && let Some(pool) = c.pools.get(&obj_id).cloned()
+                        && c.alloc_client_object(buf_id, ObjectKind::Buffer)
                     {
-                        c.objects.insert(buf_id, ObjectKind::Buffer);
                         c.buffers.insert(
                             buf_id,
                             BufferState {
@@ -1390,7 +1827,7 @@ impl WaylandServer {
                     }
                 }
                 1 => {
-                    // destroy (existing wl_buffers keep the mmap alive via Rc; drop FD immediately)
+                    // destroy (existing wl_buffers keep the pool alive via Rc; drop FD if sealed)
                     if let Some(c) = self.clients.get_mut(&cid) {
                         if let Some(pool) = c.pools.remove(&obj_id) {
                             pool.borrow_mut().close_fd();
@@ -1426,12 +1863,37 @@ impl WaylandServer {
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
                         c.delete_client_object(obj_id);
                         c.non_window_surfaces.remove(&obj_id);
+                        c.viewports.retain(|_, &mut sid| sid != obj_id);
+                        let xdg_ids: Vec<u32> = c
+                            .xdg_surfaces
+                            .iter()
+                            .filter(|(_, xs)| xs.surface_id == obj_id)
+                            .map(|(&id, _)| id)
+                            .collect();
+                        for xid in xdg_ids {
+                            if let Some(xs) = c.xdg_surfaces.remove(&xid) {
+                                if let Some(tl_id) = xs.toplevel_id {
+                                    c.toplevels.remove(&tl_id);
+                                    c.decorations.retain(|_, &mut t| t != tl_id);
+                                }
+                                if let Some(pop_id) = xs.popup_id {
+                                    c.popups.remove(&pop_id);
+                                }
+                            }
+                        }
                         let removed = c.surfaces.remove(&obj_id)?;
                         if let Some(sub_id) = removed.subsurface_id
                             && let Some(sub) = c.subsurfaces.remove(&sub_id)
                             && let Some(parent) = c.surfaces.get_mut(&sub.parent_id)
                         {
                             parent.children.retain(|&id| id != sub_id);
+                        }
+                        for child_sub in removed.children {
+                            if let Some(sub) = c.subsurfaces.remove(&child_sub)
+                                && let Some(cs) = c.surfaces.get_mut(&sub.surface_id)
+                            {
+                                cs.subsurface_id = None;
+                            }
                         }
                         removed.host_window_id
                     });
@@ -1455,6 +1917,9 @@ impl WaylandServer {
                     // frame(callback: new_id)
                     let Some(cb_id) = r.u32() else { return Ok(()) };
                     if let Some(c) = self.clients.get_mut(&cid)
+                        && let Some(surf) = c.surfaces.get(&obj_id)
+                        && surf.pending_frame_cbs.len() < MAX_PENDING_FRAME_CBS
+                        && c.alloc_client_object(cb_id, ObjectKind::Callback)
                         && let Some(surf) = c.surfaces.get_mut(&obj_id)
                     {
                         surf.pending_frame_cbs.push(cb_id);
@@ -1471,7 +1936,7 @@ impl WaylandServer {
                         && let Some(c) = self.clients.get_mut(&cid)
                         && let Some(surf) = c.surfaces.get_mut(&obj_id)
                     {
-                        surf.buffer_scale = scale as u32;
+                        surf.buffer_scale = (scale as u32).clamp(1, 4);
                     }
                 }
                 _ => {}
@@ -1485,8 +1950,9 @@ impl WaylandServer {
                 1 => {
                     // create_positioner(id)
                     let Some(pid) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(pid, ObjectKind::XdgPositioner);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(pid, ObjectKind::XdgPositioner)
+                    {
                         c.positioners.insert(pid, PositionerState::default());
                     }
                 }
@@ -1495,8 +1961,10 @@ impl WaylandServer {
                     let (Some(xdg_id), Some(surf_id)) = (r.u32(), r.u32()) else {
                         return Ok(());
                     };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(xdg_id, ObjectKind::XdgSurface);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.surfaces.contains_key(&surf_id)
+                        && c.alloc_client_object(xdg_id, ObjectKind::XdgSurface)
+                    {
                         c.xdg_surfaces.insert(
                             xdg_id,
                             XdgSurfaceState {
@@ -1561,7 +2029,20 @@ impl WaylandServer {
             ObjectKind::XdgSurface => match opcode {
                 0 => {
                     if let Some(c) = self.clients.get_mut(&cid) {
-                        c.xdg_surfaces.remove(&obj_id);
+                        if let Some(xs) = c.xdg_surfaces.remove(&obj_id) {
+                            if let Some(surf) = c.surfaces.get_mut(&xs.surface_id)
+                                && surf.xdg_surface_id == Some(obj_id)
+                            {
+                                surf.xdg_surface_id = None;
+                            }
+                            if let Some(tl_id) = xs.toplevel_id {
+                                c.toplevels.remove(&tl_id);
+                                c.decorations.retain(|_, &mut t| t != tl_id);
+                            }
+                            if let Some(pop_id) = xs.popup_id {
+                                c.popups.remove(&pop_id);
+                            }
+                        }
                         c.delete_client_object(obj_id);
                     }
                 }
@@ -1569,11 +2050,12 @@ impl WaylandServer {
                     // get_toplevel(id)
                     let Some(tl_id) = r.u32() else { return Ok(()) };
                     if let Some(c) = self.clients.get_mut(&cid)
-                        && let Some(xs) = c.xdg_surfaces.get_mut(&obj_id)
+                        && let Some(surf_id) = c.xdg_surfaces.get(&obj_id).map(|xs| xs.surface_id)
+                        && c.alloc_client_object(tl_id, ObjectKind::XdgToplevel)
                     {
-                        let surf_id = xs.surface_id;
-                        xs.toplevel_id = Some(tl_id);
-                        c.objects.insert(tl_id, ObjectKind::XdgToplevel);
+                        if let Some(xs) = c.xdg_surfaces.get_mut(&obj_id) {
+                            xs.toplevel_id = Some(tl_id);
+                        }
                         c.toplevels.insert(
                             tl_id,
                             XdgToplevelState {
@@ -1592,19 +2074,21 @@ impl WaylandServer {
                     };
                     if let Some(c) = self.clients.get_mut(&cid) {
                         let pos = c.positioners.get(&pos_id).cloned().unwrap_or_default();
-                        if let Some(xs) = c.xdg_surfaces.get_mut(&obj_id) {
-                            let surf_id = xs.surface_id;
-                            xs.popup_id = Some(pop_id);
-                            c.objects.insert(pop_id, ObjectKind::XdgPopup);
+                        if let Some(surf_id) = c.xdg_surfaces.get(&obj_id).map(|xs| xs.surface_id)
+                            && c.alloc_client_object(pop_id, ObjectKind::XdgPopup)
+                        {
+                            if let Some(xs) = c.xdg_surfaces.get_mut(&obj_id) {
+                                xs.popup_id = Some(pop_id);
+                            }
                             c.popups.insert(
                                 pop_id,
                                 XdgPopupState {
                                     surface_id: surf_id,
                                     parent_xdg_surface_id: parent_id,
-                                    x: pos.anchor_x + pos.offset_x,
-                                    y: pos.anchor_y + pos.offset_y,
-                                    width: pos.width.max(1) as u32,
-                                    height: pos.height.max(1) as u32,
+                                    x: pos.anchor_x.saturating_add(pos.offset_x),
+                                    y: pos.anchor_y.saturating_add(pos.offset_y),
+                                    width: (pos.width.max(1) as u32).min(GUI_MAX_DIMENSION),
+                                    height: (pos.height.max(1) as u32).min(GUI_MAX_DIMENSION),
                                 },
                             );
                         }
@@ -1617,7 +2101,13 @@ impl WaylandServer {
                     // destroy
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
                         c.delete_client_object(obj_id);
+                        c.decorations.retain(|_, &mut t| t != obj_id);
                         let tl = c.toplevels.remove(&obj_id)?;
+                        for xs in c.xdg_surfaces.values_mut() {
+                            if xs.toplevel_id == Some(obj_id) {
+                                xs.toplevel_id = None;
+                            }
+                        }
                         c.surfaces
                             .get_mut(&tl.surface_id)
                             .and_then(|s| s.host_window_id.take())
@@ -1630,9 +2120,10 @@ impl WaylandServer {
                 }
                 2 => {
                     // set_title(title)
-                    let Some(title) = r.string() else {
+                    let Some(raw_title) = r.string() else {
                         return Ok(());
                     };
+                    let title = truncate_utf8(&raw_title, MAX_TITLE_BYTES).to_owned();
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
                         let tl = c.toplevels.get_mut(&obj_id)?;
                         tl.title = title.clone();
@@ -1647,9 +2138,10 @@ impl WaylandServer {
                 }
                 3 => {
                     // set_app_id(app_id)
-                    let Some(app_id) = r.string() else {
+                    let Some(raw_app_id) = r.string() else {
                         return Ok(());
                     };
+                    let app_id = truncate_utf8(&raw_app_id, MAX_APP_ID_BYTES).to_owned();
                     if let Some(c) = self.clients.get_mut(&cid)
                         && let Some(tl) = c.toplevels.get_mut(&obj_id)
                     {
@@ -1677,6 +2169,11 @@ impl WaylandServer {
                     let host_wid = self.clients.get_mut(&cid).and_then(|c| {
                         c.delete_client_object(obj_id);
                         let pop = c.popups.remove(&obj_id)?;
+                        for xs in c.xdg_surfaces.values_mut() {
+                            if xs.popup_id == Some(obj_id) {
+                                xs.popup_id = None;
+                            }
+                        }
                         c.surfaces
                             .get_mut(&pop.surface_id)
                             .and_then(|s| s.host_window_id.take())
@@ -1699,8 +2196,10 @@ impl WaylandServer {
                     let (Some(vp_id), Some(surf_id)) = (r.u32(), r.u32()) else {
                         return Ok(());
                     };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(vp_id, ObjectKind::Viewport);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.surfaces.contains_key(&surf_id)
+                        && c.alloc_client_object(vp_id, ObjectKind::Viewport)
+                    {
                         c.viewports.insert(vp_id, surf_id);
                     }
                 }
@@ -1726,7 +2225,9 @@ impl WaylandServer {
                         && let Some(surf) = c.surfaces.get_mut(&surf_id)
                     {
                         if w > 0 && h > 0 {
-                            surf.pending_dst_size = Some(Some((w as u32, h as u32)));
+                            let cw = (w as u32).min(GUI_MAX_DIMENSION);
+                            let ch = (h as u32).min(GUI_MAX_DIMENSION);
+                            surf.pending_dst_size = Some(Some((cw, ch)));
                         } else if w == -1 && h == -1 {
                             surf.pending_dst_size = Some(None);
                         }
@@ -1745,8 +2246,10 @@ impl WaylandServer {
                     let (Some(dec_id), Some(tl_id)) = (r.u32(), r.u32()) else {
                         return Ok(());
                     };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(dec_id, ObjectKind::XdgToplevelDecoration);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.toplevels.contains_key(&tl_id)
+                        && c.alloc_client_object(dec_id, ObjectKind::XdgToplevelDecoration)
+                    {
                         c.decorations.insert(dec_id, tl_id);
                         // Tell the client that macOS draws server-side window decorations.
                         c.push_event(dec_id, 0, &ZXDG_DECORATION_MODE_SERVER_SIDE.to_ne_bytes());
@@ -1784,9 +2287,10 @@ impl WaylandServer {
                 0 => {
                     // get_pointer(id)
                     let Some(pid) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(pid, ObjectKind::Pointer)
+                    {
                         let seat_ver = c.object_version(obj_id);
-                        c.objects.insert(pid, ObjectKind::Pointer);
                         c.object_versions.insert(pid, seat_ver);
                         c.pointers.push(pid);
                     }
@@ -1794,9 +2298,10 @@ impl WaylandServer {
                 1 => {
                     // get_keyboard(id)
                     let Some(kid) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(kid, ObjectKind::Keyboard)
+                    {
                         let seat_ver = c.object_version(obj_id);
-                        c.objects.insert(kid, ObjectKind::Keyboard);
                         c.object_versions.insert(kid, seat_ver);
                         c.keyboards.push(kid);
                         // Send wl_keyboard.keymap(format=1, fd, size) (v1+)
@@ -1818,9 +2323,10 @@ impl WaylandServer {
                 2 => {
                     // get_touch(id)
                     let Some(tid) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(tid, ObjectKind::Touch)
+                    {
                         let seat_ver = c.object_version(obj_id);
-                        c.objects.insert(tid, ObjectKind::Touch);
                         c.object_versions.insert(tid, seat_ver);
                     }
                 }
@@ -1870,7 +2376,14 @@ impl WaylandServer {
                     c.delete_client_object(obj_id);
                 }
             }
-            ObjectKind::Touch | ObjectKind::Output => {
+            ObjectKind::Touch => {
+                if opcode == 0
+                    && let Some(c) = self.clients.get_mut(&cid)
+                {
+                    c.delete_client_object(obj_id);
+                }
+            }
+            ObjectKind::Output => {
                 if opcode == 0
                     && let Some(c) = self.clients.get_mut(&cid)
                 {
@@ -1878,20 +2391,23 @@ impl WaylandServer {
                     c.delete_client_object(obj_id);
                 }
             }
+            ObjectKind::Callback => {}
             ObjectKind::DataDeviceManager => match opcode {
                 0 => {
                     // create_data_source(id)
                     let Some(ds_id) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(ds_id, ObjectKind::DataSource);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(ds_id, ObjectKind::DataSource)
+                    {
                         c.data_sources.insert(ds_id, Vec::new());
                     }
                 }
                 1 => {
                     // get_data_device(id, seat)
                     let Some(dd_id) = r.u32() else { return Ok(()) };
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.objects.insert(dd_id, ObjectKind::DataDevice);
+                    if let Some(c) = self.clients.get_mut(&cid)
+                        && c.alloc_client_object(dd_id, ObjectKind::DataDevice)
+                    {
                         c.data_devices.push(dd_id);
                     }
                     if !self.clipboard_text.is_empty() {
@@ -1906,8 +2422,12 @@ impl WaylandServer {
                     let Some(mime) = r.string() else {
                         return Ok(());
                     };
+                    if mime.len() > MAX_MIME_BYTES {
+                        return Ok(());
+                    }
                     if let Some(c) = self.clients.get_mut(&cid)
                         && let Some(mimes) = c.data_sources.get_mut(&obj_id)
+                        && mimes.len() < MAX_MIMES_PER_SOURCE
                     {
                         mimes.push(mime);
                     }
@@ -1947,54 +2467,92 @@ impl WaylandServer {
                     let Some(source_id) = r.u32() else {
                         return Ok(());
                     };
-                    if source_id != 0
-                        && let Some(c) = self.clients.get_mut(&cid)
-                        && let Some(mimes) = c.data_sources.get(&source_id)
-                    {
-                        let chosen = mimes
-                            .iter()
-                            .find(|m| m.as_str() == "text/plain;charset=utf-8")
-                            .or_else(|| mimes.iter().find(|m| m.as_str() == "text/plain"))
-                            .or_else(|| mimes.iter().find(|m| m.as_str() == "UTF8_STRING"))
-                            .cloned();
-                        if let Some(mime) = chosen
-                            && let Ok((rd, wr)) = make_pipe()
+                    if source_id != 0 && self.clipboard_reads.len() < MAX_CLIPBOARD_OPS {
+                        let clip_id = self.next_clip_id();
+                        if let Some(c) = self.clients.get_mut(&cid)
+                            && let Some(mimes) = c.data_sources.get(&source_id)
                         {
-                            let mut ev = WlWriter::new();
-                            ev.string(&mime);
-                            c.push_event_with_fds(source_id, 1, &ev.buf, vec![wr]); // wl_data_source.send
-                            self.clipboard_reads.push(ClipboardRead {
-                                fd: rd,
-                                buf: Vec::new(),
-                            });
+                            let chosen = mimes
+                                .iter()
+                                .find(|m| m.as_str() == "text/plain;charset=utf-8")
+                                .or_else(|| mimes.iter().find(|m| m.as_str() == "text/plain"))
+                                .or_else(|| mimes.iter().find(|m| m.as_str() == "UTF8_STRING"))
+                                .cloned();
+                            if let Some(mime) = chosen
+                                && let Ok((rd, wr)) = make_pipe()
+                            {
+                                let mut ev = WlWriter::new();
+                                ev.string(&mime);
+                                c.push_event_with_fds(source_id, 1, &ev.buf, vec![wr]); // wl_data_source.send
+                                self.clipboard_reads.push(ClipboardRead {
+                                    id: clip_id,
+                                    client_id: cid,
+                                    fd: rd,
+                                    buf: Vec::new(),
+                                });
+                            }
                         }
                     }
+                } else if opcode == 2
+                    && let Some(c) = self.clients.get_mut(&cid)
+                {
+                    // release (v2+)
+                    c.data_devices.retain(|&id| id != obj_id);
+                    c.delete_client_object(obj_id);
                 }
             }
             ObjectKind::DataOffer => match opcode {
                 1 => {
+                    // Always pop and drop any accompanying FD even if arguments are malformed.
+                    let popped_fd = self
+                        .clients
+                        .get_mut(&cid)
+                        .and_then(|c| c.in_fds.pop_front());
                     // receive(mime_type: string, fd: fd)
-                    let _mime = r.string();
-                    if let Some(c) = self.clients.get_mut(&cid)
-                        && let Some(fd) = c.in_fds.pop_front()
+                    let Some(_mime) = r.string() else {
+                        return Ok(());
+                    };
+                    if let Some(fd) = popped_fd
+                        && self.clipboard_writes.len() < MAX_CLIPBOARD_OPS
+                        && set_nonblock(fd.as_raw_fd()).is_ok()
                     {
-                        let _ = set_nonblock(fd.as_raw_fd());
-                        let bytes = self.clipboard_text.as_bytes();
-                        let mut off = 0;
-                        while off < bytes.len() {
+                        let clip_id = self.next_clip_id();
+                        let data = self.clipboard_text.as_bytes().to_vec();
+                        let mut off = 0usize;
+                        let mut done = data.is_empty();
+                        while off < data.len() {
                             let rc = unsafe {
                                 libc::write(
                                     fd.as_raw_fd(),
-                                    bytes[off..].as_ptr().cast(),
-                                    bytes.len() - off,
+                                    data[off..].as_ptr().cast(),
+                                    data.len() - off,
                                 )
                             };
-                            if rc <= 0 {
+                            if rc > 0 {
+                                off += rc as usize;
+                            } else if rc == 0 {
+                                done = true;
+                                break;
+                            } else {
+                                let err = io::Error::last_os_error();
+                                if err.kind() == io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                if err.kind() != io::ErrorKind::WouldBlock {
+                                    done = true;
+                                }
                                 break;
                             }
-                            off += rc as usize;
                         }
-                        drop(fd);
+                        if !done && off < data.len() {
+                            self.clipboard_writes.push(ClipboardWrite {
+                                id: clip_id,
+                                client_id: cid,
+                                fd,
+                                data,
+                                off,
+                            });
+                        }
                     }
                 }
                 2 => {
@@ -2077,7 +2635,7 @@ impl WaylandServer {
                 if let Some(buf_id) = pending_buf {
                     if let Some((w, h, bgra)) = c.buffers.get(&buf_id).cloned().and_then(|buf| {
                         let pool = buf.pool.borrow();
-                        let bgra = copy_shm_to_bgra(pool.slice(), &buf.layout)?;
+                        let bgra = pool.copy_to_bgra(&buf.layout)?;
                         Some((buf.layout.width, buf.layout.height, bgra))
                     }) && let Some(surf) = c.surfaces.get_mut(&surface_id)
                     {
@@ -2097,7 +2655,11 @@ impl WaylandServer {
             let mut root_id = surface_id;
             let mut is_subsurface = false;
             let mut effectively_sync = false;
+            let mut seen_parents = HashSet::new();
             for _ in 0..16 {
+                if !seen_parents.insert(root_id) {
+                    break;
+                }
                 let Some(sub_id) = c.surfaces.get(&root_id).and_then(|s| s.subsurface_id) else {
                     break;
                 };
@@ -2144,6 +2706,12 @@ impl WaylandServer {
 
         // 3. Queue frame callbacks for 60 Hz pacing so multi-tab clients do not spin-flood vsock.
         for cb_id in pending_cbs {
+            if self.pending_frame_callbacks.len() >= MAX_PENDING_FRAME_CBS {
+                if let Some(c) = self.clients.get_mut(&cid) {
+                    c.delete_client_object(cb_id);
+                }
+                continue;
+            }
             self.pending_frame_callbacks.push((cid, cb_id));
         }
 
@@ -2235,6 +2803,7 @@ impl WaylandServer {
         let callbacks = std::mem::take(&mut self.pending_frame_callbacks);
         for (cid, cb_id) in callbacks {
             if let Some(c) = self.clients.get_mut(&cid) {
+                c.objects.remove(&cb_id);
                 c.push_event(cb_id, 0, &now.to_ne_bytes()); // wl_callback.done
                 c.push_event(1, 1, &cb_id.to_ne_bytes()); // wl_display.delete_id
             }
@@ -2418,8 +2987,8 @@ impl WaylandServer {
                 let mut ev = WlWriter::new();
                 ev.u32(serial);
                 ev.u32(surf_id);
-                ev.i32(x << 8);
-                ev.i32(y << 8);
+                ev.i32(x.saturating_mul(256));
+                ev.i32(y.saturating_mul(256));
                 c.push_event(pid, 0, &ev.buf); // wl_pointer.enter
                 if c.object_version(pid) >= 5 {
                     c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
@@ -2458,8 +3027,8 @@ impl WaylandServer {
             for pid in ptrs {
                 let mut ev = WlWriter::new();
                 ev.u32(time_ms);
-                ev.i32(x << 8);
-                ev.i32(y << 8);
+                ev.i32(x.saturating_mul(256));
+                ev.i32(y.saturating_mul(256));
                 c.push_event(pid, 2, &ev.buf); // wl_pointer.motion
                 if c.object_version(pid) >= 5 {
                     c.push_event(pid, 5, &[]); // wl_pointer.frame (v5+)
@@ -2502,14 +3071,20 @@ impl WaylandServer {
                     let mut ev = WlWriter::new();
                     ev.u32(time_ms);
                     ev.u32(0); // vertical scroll
-                    ev.i32((dy_tenths * 256) / 10);
+                    let val = ((i64::from(dy_tenths) * 256) / 10)
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                        as i32;
+                    ev.i32(val);
                     c.push_event(pid, 4, &ev.buf); // wl_pointer.axis
                 }
                 if dx_tenths != 0 {
                     let mut ev = WlWriter::new();
                     ev.u32(time_ms);
                     ev.u32(1); // horizontal scroll
-                    ev.i32((dx_tenths * 256) / 10);
+                    let val = ((i64::from(dx_tenths) * 256) / 10)
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                        as i32;
+                    ev.i32(val);
                     c.push_event(pid, 4, &ev.buf);
                 }
                 if c.object_version(pid) >= 5 {
@@ -2604,7 +3179,9 @@ impl WaylandServer {
         if let Some(c) = self.clients.get_mut(&cid) {
             let dds = c.data_devices.clone();
             for dd_id in dds {
-                let offer_id = c.alloc_server_id();
+                let Some(offer_id) = c.alloc_server_id() else {
+                    break;
+                };
                 c.objects.insert(offer_id, ObjectKind::DataOffer);
                 // wl_data_device.data_offer(offer_id)
                 c.push_event(dd_id, 0, &offer_id.to_ne_bytes());
@@ -2624,14 +3201,90 @@ impl WaylandServer {
 impl Drop for WaylandServer {
     fn drop(&mut self) {
         if let Some(mut xw) = self.xwayland.take() {
-            let _ = xw.kill();
-            let _ = xw.wait();
+            let pgid = xw.id() as libc::pid_t;
+            let exited = matches!(xw.try_wait(), Ok(Some(_)) | Err(_));
+            if !exited && pgid > 1 {
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+                let _ = xw.wait();
+            }
         }
+        let _ = fs::remove_file(WAYLAND_XAUTH_PATH);
         let _ = fs::remove_file(WAYLAND_SOCKET_PATH);
+        let _ = fs::remove_dir(WAYLAND_RUNTIME_DIR);
     }
 }
 
-fn try_start_xwayland(chroot_rootfs: bool) -> (Option<Child>, Option<String>) {
+fn ensure_private_runtime_dir(path: &str) -> io::Result<()> {
+    let c_path = CString::new(path).unwrap();
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let guard = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(guard.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_xauthority_cookie(path: &str) -> io::Result<()> {
+    let mut cookie = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < cookie.len() {
+        let rc = unsafe {
+            libc::getrandom(
+                cookie[filled..].as_mut_ptr().cast(),
+                cookie.len() - filled,
+                0,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        filled += rc as usize;
+    }
+    // RFC Xauthority binary entry: FamilyWild (0xffff), empty addr, empty display num,
+    // name = "MIT-MAGIC-COOKIE-1", data = 16 random bytes.
+    let name = b"MIT-MAGIC-COOKIE-1";
+    let mut buf = Vec::with_capacity(2 + 2 + 2 + 2 + name.len() + 2 + cookie.len());
+    buf.extend_from_slice(&0xffffu16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    buf.extend_from_slice(name);
+    buf.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&cookie);
+
+    let c_path = CString::new(path).unwrap();
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(raw) };
+    use std::io::Write as _;
+    file.write_all(&buf)?;
+    let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    Ok(())
+}
+
+fn try_start_xwayland(chroot_rootfs: bool) -> (Option<Child>, Option<String>, Option<String>) {
     let candidate = if chroot_rootfs {
         if Path::new("/mnt/usr/bin/Xwayland").is_file() {
             Some("/usr/bin/Xwayland")
@@ -2644,47 +3297,134 @@ fn try_start_xwayland(chroot_rootfs: bool) -> (Option<Child>, Option<String>) {
         None
     };
     let Some(bin) = candidate else {
-        return (None, None);
+        return (None, None, None);
     };
+    if write_xauthority_cookie(WAYLAND_XAUTH_PATH).is_err() {
+        return (None, None, None);
+    }
+    let Ok((disp_rd, disp_wr)) = make_pipe() else {
+        let _ = fs::remove_file(WAYLAND_XAUTH_PATH);
+        return (None, None, None);
+    };
+    let wr_raw = disp_wr.as_raw_fd();
+    if wr_raw <= 2 {
+        let _ = fs::remove_file(WAYLAND_XAUTH_PATH);
+        return (None, None, None);
+    }
     let mut cmd = Command::new(bin);
-    cmd.args([":0", "-rootless", "-noreset"])
-        .env("XDG_RUNTIME_DIR", WAYLAND_RUNTIME_DIR)
-        .env("WAYLAND_DISPLAY", WAYLAND_SOCKET_NAME)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if chroot_rootfs {
-        unsafe {
-            cmd.pre_exec(|| {
+    cmd.args([
+        "-rootless",
+        "-noreset",
+        "-nolisten",
+        "tcp",
+        "-displayfd",
+        &wr_raw.to_string(),
+        "-auth",
+        WAYLAND_XAUTH_PATH,
+    ])
+    .env_clear()
+    .env("XDG_RUNTIME_DIR", WAYLAND_RUNTIME_DIR)
+    .env("WAYLAND_DISPLAY", WAYLAND_SOCKET_NAME)
+    .env("PATH", "/usr/bin:/bin")
+    .env("HOME", "/root")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(move || {
+            let _ = libc::setpgid(0, 0);
+            if libc::fcntl(wr_raw, libc::F_SETFD, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if chroot_rootfs {
                 if libc::chroot(c"/mnt".as_ptr()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let _ = libc::chdir(c"/".as_ptr());
-                Ok(())
-            });
-        }
+                if libc::chdir(c"/".as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
     match cmd.spawn() {
         Ok(mut child) => {
-            let sock_path = if chroot_rootfs {
-                Path::new("/mnt/tmp/.X11-unix/X0")
-            } else {
-                Path::new("/tmp/.X11-unix/X0")
-            };
-            // Wait up to 500ms for Xwayland to create its X0 socket so X11-only apps
-            // launched immediately afterward do not hit "Cannot open display :0".
-            for _ in 0..50 {
-                if sock_path.exists() {
+            drop(disp_wr);
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut acc = Vec::with_capacity(16);
+            let mut tmp = [0u8; 16];
+            let mut display_num: Option<u32> = None;
+            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                let mut pfd = libc::pollfd {
+                    fd: disp_rd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let timeout_ms = rem.as_millis().clamp(1, 500) as libc::c_int;
+                let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     break;
                 }
-                if let Ok(Some(_)) = child.try_wait() {
-                    return (None, None);
+                if prc == 0 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    continue;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                let rc =
+                    unsafe { libc::read(disp_rd.as_raw_fd(), tmp.as_mut_ptr().cast(), tmp.len()) };
+                if rc > 0 {
+                    let take = (rc as usize).min(16usize.saturating_sub(acc.len()));
+                    acc.extend_from_slice(&tmp[..take]);
+                    if acc.contains(&b'\n') {
+                        if let Ok(s) = std::str::from_utf8(&acc)
+                            && let Ok(n) = s.trim().parse::<u32>()
+                        {
+                            display_num = Some(n);
+                        }
+                        break;
+                    }
+                } else if rc == 0 {
+                    if let Ok(s) = std::str::from_utf8(&acc)
+                        && let Ok(n) = s.trim().parse::<u32>()
+                    {
+                        display_num = Some(n);
+                    }
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted
+                        && err.kind() != io::ErrorKind::WouldBlock
+                    {
+                        break;
+                    }
+                }
             }
-            (Some(child), Some(":0".to_owned()))
+            if let Some(num) = display_num {
+                (
+                    Some(child),
+                    Some(format!(":{num}")),
+                    Some(WAYLAND_XAUTH_PATH.to_owned()),
+                )
+            } else {
+                let pgid = child.id() as libc::pid_t;
+                if pgid > 1 {
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.wait();
+                let _ = fs::remove_file(WAYLAND_XAUTH_PATH);
+                (None, None, None)
+            }
         }
-        Err(_) => (None, None),
+        Err(_) => {
+            let _ = fs::remove_file(WAYLAND_XAUTH_PATH);
+            (None, None, None)
+        }
     }
 }
 
@@ -2724,6 +3464,7 @@ fn dirty_strip_ranges(
     ranges
 }
 
+#[cfg(test)]
 fn copy_shm_to_bgra(pool: &[u8], buf: &BufferLayout) -> Option<Vec<u8>> {
     if buf.width == 0
         || buf.height == 0
@@ -2780,7 +3521,8 @@ fn composite_surface_tree(client: &WaylandClient, root_surface_id: u32) -> Optio
         height: root.height,
         scale: root.buffer_scale.max(1),
     };
-    blit_subsurfaces(client, root_surface_id, 0, 0, &mut target, 0);
+    let mut visited = HashSet::new();
+    blit_subsurfaces(client, root_surface_id, 0, 0, &mut target, 0, &mut visited);
     Some(Cow::Owned(out))
 }
 
@@ -2791,17 +3533,22 @@ fn blit_subsurfaces(
     origin_y: i32,
     target: &mut CompositeTarget<'_>,
     depth: usize,
+    visited: &mut HashSet<u32>,
 ) {
-    if depth >= 16 {
+    if depth >= 16 || !visited.insert(parent_id) {
         return;
     }
     let Some(parent) = client.surfaces.get(&parent_id) else {
+        visited.remove(&parent_id);
         return;
     };
     for &sub_id in &parent.children {
         let Some(sub) = client.subsurfaces.get(&sub_id) else {
             continue;
         };
+        if visited.contains(&sub.surface_id) {
+            continue;
+        }
         let Some(child) = client.surfaces.get(&sub.surface_id) else {
             continue;
         };
@@ -2822,8 +3569,9 @@ fn blit_subsurfaces(
                 cy,
             );
         }
-        blit_subsurfaces(client, sub.surface_id, cx, cy, target, depth + 1);
+        blit_subsurfaces(client, sub.surface_id, cx, cy, target, depth + 1, visited);
     }
+    visited.remove(&parent_id);
 }
 
 #[inline]
@@ -2936,21 +3684,54 @@ fn blit_bgra_over(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn create_keymap_fd() -> io::Result<OwnedFd> {
-    let path = "/tmp/.cowsh-xkb-keymap";
-    let mut data = Vec::with_capacity(MINIMAL_US_XKB_KEYMAP.len() + 1);
-    data.extend_from_slice(MINIMAL_US_XKB_KEYMAP);
-    data.push(0);
-    fs::write(path, &data)?;
-    let c_path = CString::new(path).unwrap();
-    let raw = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
-    let _ = fs::remove_file(path);
+    let raw = unsafe {
+        libc::memfd_create(
+            c"cowsh-xkb-keymap".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let _ = set_cloexec(fd.as_raw_fd());
+    let mut data = Vec::with_capacity(MINIMAL_US_XKB_KEYMAP.len() + 1);
+    data.extend_from_slice(MINIMAL_US_XKB_KEYMAP);
+    data.push(0);
+    let mut off = 0usize;
+    while off < data.len() {
+        let rc = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                data[off..].as_ptr().cast(),
+                data.len() - off,
+            )
+        };
+        if rc > 0 {
+            off += rc as usize;
+        } else if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(fd)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_keymap_fd() -> io::Result<OwnedFd> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "memfd_create is only supported on Linux",
+    ))
 }
 
 fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -3027,6 +3808,13 @@ fn recv_unix_chunk(
             return Err(err);
         }
         extract_fds(&msg, fds_out);
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            fds_out.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SCM_RIGHTS control message truncated",
+            ));
+        }
         if rc == 0 {
             return Ok(RecvStatus::Eof);
         }
@@ -3078,21 +3866,25 @@ fn send_unix_chunk(fd: RawFd, bytes: &[u8], fds: &[OwnedFd]) -> io::Result<usize
         let raw_fds: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
         let data_len = std::mem::size_of_val(raw_fds.as_slice()) as libc::c_uint;
         let space = unsafe { libc::CMSG_SPACE(data_len) } as usize;
-        if space <= cmsg_buf.0.len() {
-            msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
-            msg.msg_controllen = space as _;
-            unsafe {
-                let cmsg = libc::CMSG_FIRSTHDR(&msg);
-                if !cmsg.is_null() {
-                    (*cmsg).cmsg_level = libc::SOL_SOCKET;
-                    (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-                    (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
-                    std::ptr::copy_nonoverlapping(
-                        raw_fds.as_ptr().cast::<u8>(),
-                        libc::CMSG_DATA(cmsg),
-                        data_len as usize,
-                    );
-                }
+        if space > cmsg_buf.0.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many FDs for SCM_RIGHTS control buffer",
+            ));
+        }
+        msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if !cmsg.is_null() {
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(data_len) as _;
+                std::ptr::copy_nonoverlapping(
+                    raw_fds.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    data_len as usize,
+                );
             }
         }
     }
@@ -3230,6 +4022,17 @@ impl<'a> RpcReader<'a> {
     }
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn push_rpc_str(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
@@ -3248,6 +4051,8 @@ fn encode_c2h_create_window(
     title: &str,
     app_id: &str,
 ) -> Vec<u8> {
+    let title = truncate_utf8(title, MAX_TITLE_BYTES);
+    let app_id = truncate_utf8(app_id, MAX_APP_ID_BYTES);
     let mut out = Vec::with_capacity(32 + title.len() + app_id.len());
     out.push(C2H_CREATE_WINDOW);
     out.extend_from_slice(&id.to_le_bytes());
@@ -3263,6 +4068,7 @@ fn encode_c2h_create_window(
 }
 
 fn encode_c2h_set_title(id: u32, title: &str) -> Vec<u8> {
+    let title = truncate_utf8(title, MAX_TITLE_BYTES);
     let mut out = Vec::with_capacity(9 + title.len());
     out.push(C2H_SET_TITLE);
     out.extend_from_slice(&id.to_le_bytes());
@@ -3474,6 +4280,7 @@ mod tests {
             next_client_id: 2,
             next_window_id: 1,
             next_serial: 1,
+            next_clip_id: 1,
             windows: HashMap::new(),
             pending_presents: Vec::new(),
             pending_frame_callbacks: Vec::new(),
@@ -3483,8 +4290,10 @@ mod tests {
             display_scale: 2,
             clipboard_text: String::new(),
             clipboard_reads: Vec::new(),
+            clipboard_writes: Vec::new(),
             xwayland: None,
             x11_display: None,
+            x11_auth: None,
             started_at: now,
         };
         (server, 1)
@@ -3555,5 +4364,88 @@ mod tests {
             .handle_wl_request(cid, 2, 0, &bind_v2.buf, -1)
             .unwrap();
         assert_eq!(queued_opcodes(&server, cid, 21), vec![0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn alloc_client_object_rejects_reserved_duplicate_and_zero_ids() {
+        let (mut server, cid) = make_test_server_with_client();
+        let c = server.clients.get_mut(&cid).unwrap();
+        assert!(!c.alloc_client_object(0, ObjectKind::Region));
+        assert!(!c.alloc_client_object(1, ObjectKind::Region)); // wl_display
+        assert!(!c.alloc_client_object(SERVER_ID_START, ObjectKind::Region));
+        assert!(c.alloc_client_object(50, ObjectKind::Region));
+        assert!(!c.alloc_client_object(50, ObjectKind::Surface));
+        assert_eq!(c.objects.get(&1), Some(&ObjectKind::Display));
+    }
+
+    #[test]
+    fn get_subsurface_rejects_self_parenting_and_cycles() {
+        let (mut server, cid) = make_test_server_with_client();
+        {
+            let c = server.clients.get_mut(&cid).unwrap();
+            c.objects.insert(3, ObjectKind::Subcompositor);
+            c.objects.insert(10, ObjectKind::Surface);
+            c.objects.insert(11, ObjectKind::Surface);
+            c.surfaces.insert(10, SurfaceState::default());
+            c.surfaces.insert(11, SurfaceState::default());
+        }
+        // Self-parenting (10 -> 10) must be rejected.
+        let mut self_req = WlWriter::new();
+        self_req.u32(20);
+        self_req.u32(10);
+        self_req.u32(10);
+        server
+            .handle_wl_request(cid, 3, 1, &self_req.buf, -1)
+            .unwrap();
+        assert!(
+            !server
+                .clients
+                .get(&cid)
+                .unwrap()
+                .subsurfaces
+                .contains_key(&20)
+        );
+
+        // 11 child of 10 allowed.
+        let mut ok_req = WlWriter::new();
+        ok_req.u32(21);
+        ok_req.u32(11);
+        ok_req.u32(10);
+        server
+            .handle_wl_request(cid, 3, 1, &ok_req.buf, -1)
+            .unwrap();
+        assert!(
+            server
+                .clients
+                .get(&cid)
+                .unwrap()
+                .subsurfaces
+                .contains_key(&21)
+        );
+
+        // 10 child of 11 (cycle) must be rejected.
+        let mut cyc_req = WlWriter::new();
+        cyc_req.u32(22);
+        cyc_req.u32(10);
+        cyc_req.u32(11);
+        server
+            .handle_wl_request(cid, 3, 1, &cyc_req.buf, -1)
+            .unwrap();
+        assert!(
+            !server
+                .clients
+                .get(&cid)
+                .unwrap()
+                .subsurfaces
+                .contains_key(&22)
+        );
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        let s = "héllo";
+        assert_eq!(truncate_utf8(s, 2), "h");
+        assert_eq!(truncate_utf8(s, 3), "hé");
+        assert_eq!(truncate_utf8(s, 10), "héllo");
     }
 }

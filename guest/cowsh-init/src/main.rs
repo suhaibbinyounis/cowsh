@@ -6,11 +6,12 @@ use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering, fence};
+use std::time::{Duration, Instant};
 
 use protocol::{
     FREEZE_MAGIC, MAILBOX_DOORBELL, MAILBOX_EXIT_DOORBELL, MAILBOX_MAGIC, MAILBOX_WAKE_OFFSET,
@@ -27,7 +28,8 @@ fn main() {
         .open("/dev/ttyAMA1")
         .ok();
     let mut vsock_conn: Option<OwnedFd> = None;
-    if let Err(error) = run(&mut control, &mut vsock_conn) {
+    let mut disk_mode = DiskMode::None;
+    if let Err(error) = run(&mut control, &mut vsock_conn, &mut disk_mode) {
         let msg = format!("cowsh-init: {error}\n");
         let mut reported = false;
         if let Some(ref conn) = vsock_conn {
@@ -59,11 +61,22 @@ fn main() {
                 }
             }
         }
+        if disk_mode != DiskMode::None {
+            teardown_block_disk(disk_mode);
+        } else {
+            unsafe {
+                libc::sync();
+            }
+        }
         poweroff();
     }
 }
 
-fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) -> io::Result<()> {
+fn run(
+    control_slot: &mut Option<fs::File>,
+    vsock_slot: &mut Option<OwnedFd>,
+    disk_mode_slot: &mut DiskMode,
+) -> io::Result<()> {
     mount_pseudo_filesystems()?;
     install_busybox_applets()?;
 
@@ -90,6 +103,7 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
     let _ = configure_console_tty_fd(console.as_raw_fd(), 1, 0, 0);
     set_default_hostname();
     let disk_mode = setup_block_disk()?;
+    *disk_mode_slot = disk_mode;
     let vsock_listener = open_vsock_listener();
 
     if vsock_listener.is_some() {
@@ -134,6 +148,7 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
             let exit_code = run_payload_vsock(&wake, conn_fd, disk_mode)?;
             if !warm_setup || exit_code != 0 {
                 teardown_block_disk(disk_mode);
+                *disk_mode_slot = DiskMode::None;
             }
             write_vsock_frame_fd(conn_fd, VS_FRAME_EXIT, &exit_code.to_le_bytes())?;
             unsafe {
@@ -177,6 +192,7 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
 
     let exit_code = run_payload(&wake, &console, disk_mode)?;
     teardown_block_disk(disk_mode);
+    *disk_mode_slot = DiskMode::None;
     unsafe {
         let _ = libc::tcdrain(console.as_raw_fd());
     }
@@ -195,6 +211,21 @@ fn run(control_slot: &mut Option<fs::File>, vsock_slot: &mut Option<OwnedFd>) ->
     poweroff();
 }
 
+struct MmapGuard {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+impl Drop for MmapGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
 struct GuestMailbox {
     ptr: *mut u8,
     size: usize,
@@ -204,10 +235,10 @@ struct GuestMailbox {
 impl GuestMailbox {
     fn allocate() -> Option<Self> {
         let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if raw_ps < 4096 {
+        if raw_ps != 4096 {
             return None;
         }
-        let page_size = raw_ps as usize;
+        let page_size = (raw_ps as usize).min(4096);
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -221,11 +252,12 @@ impl GuestMailbox {
         if ptr == libc::MAP_FAILED {
             return None;
         }
+        let mut guard = MmapGuard {
+            ptr,
+            len: page_size,
+        };
         let byte_ptr = ptr.cast::<u8>();
         if unsafe { libc::mlock(ptr, page_size) } != 0 {
-            unsafe {
-                let _ = libc::munmap(ptr, page_size);
-            }
             return None;
         }
         unsafe {
@@ -242,11 +274,9 @@ impl GuestMailbox {
         let pfn = entry & ((1u64 << 55) - 1);
         let ipa = present.then(|| pfn.checked_mul(page_size as u64))??;
         if pfn == 0 || ipa == 0 {
-            unsafe {
-                let _ = libc::munmap(ptr, page_size);
-            }
             return None;
         }
+        guard.ptr = std::ptr::null_mut();
         Some(Self {
             ptr: byte_ptr,
             size: page_size,
@@ -282,21 +312,45 @@ impl Drop for GuestMailbox {
 }
 
 fn mount_pseudo_filesystems() -> io::Result<()> {
-    for (target, kind) in [
-        ("/proc", "proc"),
-        ("/sys", "sysfs"),
-        ("/dev", "devtmpfs"),
-        ("/tmp", "tmpfs"),
-        ("/run", "tmpfs"),
+    for (target, kind, flags, data) in [
+        ("/proc", "proc", 0, None),
+        ("/sys", "sysfs", 0, None),
+        ("/dev", "devtmpfs", 0, None),
+        (
+            "/tmp",
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=1777"),
+        ),
+        (
+            "/run",
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0755"),
+        ),
     ] {
         fs::create_dir_all(target)?;
-        mount_fs(kind, target, kind, true)?;
+        mount_fs_opts(kind, target, kind, flags, data, true)?;
     }
 
     let _ = fs::create_dir_all("/dev/pts");
-    let _ = mount_fs("devpts", "/dev/pts", "devpts", false);
+    let _ = mount_fs_opts(
+        "devpts",
+        "/dev/pts",
+        "devpts",
+        0,
+        Some("gid=5,mode=620,ptmxmode=0666"),
+        false,
+    );
     let _ = fs::create_dir_all("/dev/shm");
-    let _ = mount_fs("tmpfs", "/dev/shm", "tmpfs", false);
+    let _ = mount_fs_opts(
+        "tmpfs",
+        "/dev/shm",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=1777"),
+        false,
+    );
 
     for (target, link) in [
         ("/proc/self/fd", "/dev/fd"),
@@ -311,10 +365,6 @@ fn mount_pseudo_filesystems() -> io::Result<()> {
     Ok(())
 }
 
-fn mount_fs(source: &str, target: &str, kind: &str, required: bool) -> io::Result<()> {
-    mount_fs_flags(source, target, kind, 0, required)
-}
-
 fn mount_fs_flags(
     source: &str,
     target: &str,
@@ -322,16 +372,31 @@ fn mount_fs_flags(
     flags: libc::c_ulong,
     required: bool,
 ) -> io::Result<()> {
+    mount_fs_opts(source, target, kind, flags, None, required)
+}
+
+fn mount_fs_opts(
+    source: &str,
+    target: &str,
+    kind: &str,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+    required: bool,
+) -> io::Result<()> {
     let source_c = CString::new(source).unwrap();
     let target_c = CString::new(target).unwrap();
     let kind_c = CString::new(kind).unwrap();
+    let data_c = data.map(|d| CString::new(d).unwrap());
+    let data_ptr = data_c
+        .as_ref()
+        .map_or(std::ptr::null(), |c| c.as_ptr().cast::<libc::c_void>());
     let rc = unsafe {
         libc::mount(
             source_c.as_ptr(),
             target_c.as_ptr(),
             kind_c.as_ptr(),
             flags,
-            std::ptr::null(),
+            data_ptr,
         )
     };
     if rc != 0 {
@@ -389,8 +454,11 @@ fn setup_block_disk() -> io::Result<DiskMode> {
     }
 
     let has_shell = Path::new("/mnt/bin/sh").exists() || Path::new("/mnt/usr/bin/sh").exists();
-    let has_rootfs_dirs = Path::new("/mnt/usr").is_dir() || Path::new("/mnt/etc").is_dir();
-    if has_shell && has_rootfs_dirs {
+    let has_etc = fs::symlink_metadata("/mnt/etc").is_ok_and(|m| m.file_type().is_dir());
+    let has_sys_dirs = Path::new("/mnt/usr").is_dir()
+        || Path::new("/mnt/lib").is_dir()
+        || Path::new("/mnt/sbin").is_dir();
+    if has_shell && has_etc && has_sys_dirs {
         for sub in ["/proc", "/sys", "/dev", "/dev/pts", "/dev/shm", "/run"] {
             let dst = format!("/mnt{sub}");
             fs::create_dir_all(&dst)?;
@@ -404,9 +472,7 @@ fn setup_block_disk() -> io::Result<DiskMode> {
             }
         }
         let mnt_hosts = Path::new("/mnt/etc/hosts");
-        if Path::new("/mnt/etc").is_dir() {
-            ensure_hosts_contains_cowsh(mnt_hosts);
-        }
+        ensure_hosts_contains_cowsh(mnt_hosts);
         Ok(DiskMode::ChrootRootfs)
     } else {
         if !Path::new("/workspace").exists() {
@@ -416,14 +482,60 @@ fn setup_block_disk() -> io::Result<DiskMode> {
     }
 }
 
+const MAX_HOSTS_FILE_BYTES: u64 = 64 * 1024;
+
+fn write_non_symlink_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing to write through symlink dir {}", parent.display()),
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.write_all(content)
+}
+
 fn ensure_hosts_contains_cowsh(hosts: &Path) {
-    let existing = match fs::read(hosts) {
-        Ok(bytes) if !bytes.is_empty() => bytes,
-        _ => {
-            let _ = fs::write(hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n");
+    let mut existing = Vec::new();
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(hosts)
+    {
+        Ok(file) => {
+            let Ok(meta) = file.metadata() else {
+                return;
+            };
+            if !meta.file_type().is_file() || meta.len() > MAX_HOSTS_FILE_BYTES {
+                return;
+            }
+            if file
+                .take(MAX_HOSTS_FILE_BYTES)
+                .read_to_end(&mut existing)
+                .is_err()
+            {
+                return;
+            }
+            if existing.is_empty() {
+                let _ =
+                    write_non_symlink_file(hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n");
+                return;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let _ = write_non_symlink_file(hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n");
             return;
         }
-    };
+        Err(_) => return,
+    }
     let text = String::from_utf8_lossy(&existing);
     let has_cowsh = text.lines().any(|line| {
         line.split('#')
@@ -435,12 +547,11 @@ fn ensure_hosts_contains_cowsh(hosts: &Path) {
     if has_cowsh {
         return;
     }
-    let mut updated = existing;
-    if !updated.ends_with(b"\n") {
-        updated.push(b'\n');
+    if !existing.ends_with(b"\n") {
+        existing.push(b'\n');
     }
-    updated.extend_from_slice(b"127.0.0.1 cowsh\n");
-    let _ = fs::write(hosts, updated);
+    existing.extend_from_slice(b"127.0.0.1 cowsh\n");
+    let _ = write_non_symlink_file(hosts, &existing);
 }
 
 fn teardown_block_disk(mode: DiskMode) {
@@ -529,10 +640,8 @@ fn reseed_kernel_rng(urandom: &fs::File, seed: &[u8; 64]) -> io::Result<()> {
     const RNDADDENTROPY: libc::Ioctl = 0x4008_5203_u32 as libc::Ioctl;
     let rc = unsafe { libc::ioctl(urandom.as_raw_fd(), RNDADDENTROPY, &info) };
     if rc != 0 {
-        return Err(io::Error::new(
-            io::Error::last_os_error().kind(),
-            format!("RNDADDENTROPY: {}", io::Error::last_os_error()),
-        ));
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(err.kind(), format!("RNDADDENTROPY: {err}")));
     }
     Ok(())
 }
@@ -639,6 +748,21 @@ fn add_default_gateway(sock: RawFd, ifname: &str, gateway: [u8; 4]) -> io::Resul
     Ok(())
 }
 
+fn delete_default_gateway(sock: RawFd, ifname: &str, gateway: [u8; 4]) {
+    let Ok(dev_c) = std::ffi::CString::new(ifname) else {
+        return;
+    };
+    let mut route: libc::rtentry = unsafe { std::mem::zeroed() };
+    route.rt_dst = inet_sockaddr([0, 0, 0, 0]);
+    route.rt_genmask = inet_sockaddr([0, 0, 0, 0]);
+    route.rt_gateway = inet_sockaddr(gateway);
+    route.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+    route.rt_dev = dev_c.as_ptr().cast_mut();
+    unsafe {
+        let _ = libc::ioctl(sock, libc::SIOCDELRT as _, &raw mut route);
+    }
+}
+
 fn configure_guest_networking(enable: bool, disk_mode: DiskMode) -> io::Result<()> {
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if sock < 0 {
@@ -647,23 +771,32 @@ fn configure_guest_networking(enable: bool, disk_mode: DiskMode) -> io::Result<(
     let _guard = unsafe { OwnedFd::from_raw_fd(sock) };
     // Always bring up loopback so distro tools can bind 127.0.0.1 even offline.
     let _ = set_if_up(sock, "lo", true);
+    let resolv_path = if disk_mode == DiskMode::ChrootRootfs {
+        Path::new("/mnt/etc/resolv.conf")
+    } else {
+        Path::new("/etc/resolv.conf")
+    };
     if enable {
         if Path::new("/sys/class/net/eth0").exists() {
             set_if_up(sock, "eth0", true)?;
             set_if_ipv4(sock, "eth0", [10, 0, 2, 15], [255, 255, 255, 0])?;
             add_default_gateway(sock, "eth0", [10, 0, 2, 2])?;
-            let resolv_path = if disk_mode == DiskMode::ChrootRootfs {
-                Path::new("/mnt/etc/resolv.conf")
-            } else {
-                Path::new("/etc/resolv.conf")
-            };
             if let Some(parent) = resolv_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            fs::write(resolv_path, b"nameserver 10.0.2.3\n")?;
+            write_non_symlink_file(resolv_path, b"nameserver 10.0.2.3\n")?;
         }
-    } else if Path::new("/sys/class/net/eth0").exists() {
-        let _ = set_if_up(sock, "eth0", false);
+    } else {
+        if Path::new("/sys/class/net/eth0").exists() {
+            delete_default_gateway(sock, "eth0", [10, 0, 2, 2]);
+            let _ = set_if_ipv4(sock, "eth0", [0, 0, 0, 0], [0, 0, 0, 0]);
+            let _ = set_if_up(sock, "eth0", false);
+        }
+        if let Ok(meta) = fs::symlink_metadata(resolv_path)
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(resolv_path);
+        }
     }
     Ok(())
 }
@@ -739,8 +872,10 @@ unsafe fn prepare_child_session(interactive: bool, chroot_rootfs: bool) -> io::R
         if unsafe { libc::chroot(c"/mnt".as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        if unsafe { libc::chdir(c"/root".as_ptr()) } != 0 {
-            let _ = unsafe { libc::chdir(c"/".as_ptr()) };
+        if unsafe { libc::chdir(c"/root".as_ptr()) } != 0
+            && unsafe { libc::chdir(c"/".as_ptr()) } != 0
+        {
+            return Err(io::Error::last_os_error());
         }
     }
     Ok(())
@@ -846,12 +981,15 @@ fn run_payload(wake: &WakePacket, console: &fs::File, disk_mode: DiskMode) -> io
 static SIGCHLD_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn sigchld_handler(_: libc::c_int) {
-    let fd = SIGCHLD_PIPE_WR.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = [1u8];
-        unsafe {
+    unsafe {
+        let errno_ptr = libc::__errno_location();
+        let saved = *errno_ptr;
+        let fd = SIGCHLD_PIPE_WR.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte = [1u8];
             let _ = libc::write(fd, byte.as_ptr().cast(), 1);
         }
+        *errno_ptr = saved;
     }
 }
 
@@ -914,16 +1052,26 @@ fn open_vsock_listener() -> Option<OwnedFd> {
 
 fn accept_vsock(listener_fd: RawFd) -> io::Result<OwnedFd> {
     loop {
+        let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
         let raw = unsafe {
             libc::accept4(
                 listener_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                (&raw mut peer).cast(),
+                &mut peer_len,
                 libc::SOCK_CLOEXEC,
             )
         };
         if raw >= 0 {
-            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            if (peer_len as usize) < std::mem::size_of::<libc::sockaddr_vm>()
+                || peer.svm_family != libc::AF_VSOCK as libc::sa_family_t
+                || peer.svm_cid != libc::VMADDR_CID_HOST
+            {
+                // Reject non-host vsock peers immediately and keep waiting.
+                continue;
+            }
+            return Ok(fd);
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
@@ -934,8 +1082,25 @@ fn accept_vsock(listener_fd: RawFd) -> io::Result<OwnedFd> {
 }
 
 fn drain_vsock_until_eof(conn_fd: RawFd) {
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut buf = [0u8; 64];
-    loop {
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        let timeout_ms = rem.as_millis().clamp(1, 2000) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: conn_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if prc == 0 {
+            break;
+        }
+        if prc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
         let rc = unsafe { libc::read(conn_fd, buf.as_mut_ptr().cast(), buf.len()) };
         if rc <= 0 {
             if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -1053,6 +1218,9 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
         if let Some(disp) = wl.x11_display() {
             command.env("DISPLAY", disp);
         }
+        if let Some(auth) = wl.x11_auth() {
+            command.env("XAUTHORITY", auth);
+        }
     }
 
     if interactive {
@@ -1110,9 +1278,57 @@ fn run_payload_vsock(wake: &WakePacket, conn_fd: RawFd, disk_mode: DiskMode) -> 
     }
 }
 
+const MAX_STDIN_BUF: usize = 1024 * 1024;
+const MAX_STDIN_BUF_HARD: usize = 4 * 1024 * 1024;
+
+fn poll_child_and_reap(
+    child_pid: libc::pid_t,
+    child_status: &mut Option<ExitStatus>,
+) -> io::Result<()> {
+    loop {
+        let mut raw_status: libc::c_int = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut raw_status, libc::WNOHANG) };
+        if pid == 0 {
+            break;
+        }
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                break;
+            }
+            return Err(err);
+        }
+        if pid == child_pid {
+            *child_status = Some(ExitStatus::from_raw(raw_status));
+        }
+        // Other pids are orphaned grandchildren; reaping them here avoids zombie buildup.
+    }
+    Ok(())
+}
+
+fn wait_for_child(child_pid: libc::pid_t) -> io::Result<ExitStatus> {
+    loop {
+        let mut raw_status: libc::c_int = 0;
+        let pid = unsafe { libc::waitpid(child_pid, &mut raw_status, 0) };
+        if pid == child_pid {
+            return Ok(ExitStatus::from_raw(raw_status));
+        }
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pump_vsock_child(
-    mut child: Child,
+    child: Child,
     conn_fd: RawFd,
     sigchld_rd: RawFd,
     mut stdin_wr: Option<OwnedFd>,
@@ -1128,13 +1344,14 @@ fn pump_vsock_child(
     let mut stdin_buf: VecDeque<u8> = VecDeque::new();
     let mut stdin_eof = false;
     let mut conn_eof = false;
-    let mut child_status: Option<ExitStatus> = child.try_wait()?;
+    let mut child_status: Option<ExitStatus> = None;
+    poll_child_and_reap(child_pid, &mut child_status)?;
 
     let mut io_buf = [0u8; 32 * 1024];
     let mut gui_pfds: Vec<libc::pollfd> = Vec::new();
     loop {
         if child_status.is_none() {
-            child_status = child.try_wait()?;
+            poll_child_and_reap(child_pid, &mut child_status)?;
         }
         let out_closed = stdout_rd.is_none() && pty_master.is_none();
         let err_closed = stderr_rd.is_none();
@@ -1149,10 +1366,11 @@ fn pump_vsock_child(
         let pty_out_raw = pty_master.as_ref().map(AsRawFd::as_raw_fd);
         let stdout_raw = stdout_rd.as_ref().map(AsRawFd::as_raw_fd);
         let stderr_raw = stderr_rd.as_ref().map(AsRawFd::as_raw_fd);
+        let stdin_full = stdin_raw.is_some() && stdin_buf.len() >= MAX_STDIN_BUF;
 
         let base_pfds = [
             libc::pollfd {
-                fd: if conn_eof { -1 } else { conn_fd },
+                fd: if conn_eof || stdin_full { -1 } else { conn_fd },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1236,13 +1454,18 @@ fn pump_vsock_child(
 
         if sigchld_revents != 0 {
             drain_nonblock_pipe(sigchld_rd);
-            if child_status.is_none() {
-                child_status = child.try_wait()?;
-            }
+            poll_child_and_reap(child_pid, &mut child_status)?;
         }
 
-        if !conn_eof && conn_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if !conn_eof
+            && !stdin_full
+            && conn_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
             loop {
+                if (stdin_wr.is_some() || pty_master.is_some()) && stdin_buf.len() >= MAX_STDIN_BUF
+                {
+                    break;
+                }
                 let n = unsafe {
                     libc::recv(
                         conn_fd,
@@ -1256,6 +1479,14 @@ fn pump_vsock_child(
                         match kind {
                             VS_FRAME_STDIN => {
                                 if stdin_wr.is_some() || pty_master.is_some() {
+                                    if stdin_buf.len().saturating_add(frame.len())
+                                        > MAX_STDIN_BUF_HARD
+                                    {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "guest stdin buffer limit exceeded",
+                                        ));
+                                    }
                                     stdin_buf.try_reserve(frame.len()).map_err(|_| {
                                         io::Error::new(
                                             io::ErrorKind::OutOfMemory,
@@ -1273,7 +1504,7 @@ fn pump_vsock_child(
                             }
                             VS_FRAME_SIGNAL if frame.len() >= 4 => {
                                 let sig = i32::from_le_bytes(frame[0..4].try_into().unwrap());
-                                if (1..=64).contains(&sig) {
+                                if child_status.is_none() && (1..=64).contains(&sig) {
                                     unsafe {
                                         let _ = libc::kill(-child_pid, sig);
                                     }
@@ -1297,6 +1528,11 @@ fn pump_vsock_child(
                     })?;
                 } else if n == 0 {
                     conn_eof = true;
+                    if child_status.is_none() {
+                        unsafe {
+                            let _ = libc::kill(-child_pid, libc::SIGTERM);
+                        }
+                    }
                     break;
                 } else {
                     let err = io::Error::last_os_error();
@@ -1307,6 +1543,11 @@ fn pump_vsock_child(
                         break;
                     }
                     conn_eof = true;
+                    if child_status.is_none() {
+                        unsafe {
+                            let _ = libc::kill(-child_pid, libc::SIGTERM);
+                        }
+                    }
                     break;
                 }
             }
@@ -1370,8 +1611,9 @@ fn pump_vsock_child(
 
     let status = match child_status {
         Some(s) => s,
-        None => child.wait()?,
+        None => wait_for_child(child_pid)?,
     };
+    drop(child);
     Ok(exit_status_code(status))
 }
 

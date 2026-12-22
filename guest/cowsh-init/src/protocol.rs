@@ -103,7 +103,8 @@ impl WakePacket {
         let cols = c.u16()?;
         let command = c.string()?;
         let env_count = c.u32()? as usize;
-        if env_count > 65_536 {
+        let max_env = (c.remaining() / 4).min(65_536);
+        if env_count > max_env {
             return Err(invalid("wake packet has too many environment entries"));
         }
         let mut env = Vec::with_capacity(env_count);
@@ -144,6 +145,9 @@ pub fn write_exit(writer: &mut impl Write, code: i32) -> io::Result<()> {
 }
 
 pub fn write_vsock_frame_fd(fd: libc::c_int, kind: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_PACKET_SIZE {
+        return Err(invalid("vsock frame payload exceeds maximum size"));
+    }
     let mut hdr = [0u8; VS_FRAME_HDR_SIZE];
     hdr[0] = kind;
     hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -182,6 +186,10 @@ pub fn write_vsock_frame_fd(fd: libc::c_int, kind: u8, payload: &[u8]) -> io::Re
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                wait_fd_writable(fd, 5_000)?;
+                continue;
+            }
             return Err(err);
         }
         if rc == 0 {
@@ -202,6 +210,38 @@ pub fn write_vsock_frame_fd(fd: libc::c_int, kind: u8, payload: &[u8]) -> io::Re
         }
     }
     Ok(())
+}
+
+fn wait_fd_writable(fd: libc::c_int, timeout_ms: libc::c_int) -> io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                && pfd.revents & libc::POLLOUT == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "vsock peer closed while waiting for write readiness",
+                ));
+            }
+            return Ok(());
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for vsock write readiness",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 pub fn read_vsock_frame_blocking(fd: libc::c_int) -> io::Result<(u8, Vec<u8>)> {
@@ -425,6 +465,9 @@ impl<'a> Cursor<'a> {
     fn is_empty(&self) -> bool {
         self.offset == self.bytes.len()
     }
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.offset)
+    }
 }
 
 #[cfg(test)]
@@ -467,5 +510,34 @@ mod tests {
             vec![(VS_FRAME_STDIN, MAX_PACKET_SIZE), (VS_FRAME_STDIN_EOF, 0)]
         );
         assert_eq!(dec.buf.len(), 0);
+    }
+
+    #[test]
+    fn write_vsock_frame_fd_rejects_oversized_payload() {
+        let huge = vec![0u8; MAX_PACKET_SIZE + 1];
+        let err = write_vsock_frame_fd(-1, VS_FRAME_STDOUT, &huge).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn wake_packet_rejects_env_count_exceeding_remaining_bytes() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0u8; 64]); // entropy
+        body.extend_from_slice(&0i64.to_le_bytes()); // unix_sec
+        body.extend_from_slice(&0u32.to_le_bytes()); // unix_nsec
+        body.push(1u8); // mode = exec
+        body.extend_from_slice(&24u16.to_le_bytes()); // rows
+        body.extend_from_slice(&80u16.to_le_bytes()); // cols
+        body.extend_from_slice(&2u32.to_le_bytes()); // cmd len
+        body.extend_from_slice(b"id");
+        body.extend_from_slice(&100u32.to_le_bytes()); // env_count = 100 with 0 bytes left
+        let mut full = Vec::new();
+        full.extend_from_slice(WAKE_MAGIC);
+        full.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        full.extend_from_slice(&body);
+        let c = crc32(&full);
+        full.extend_from_slice(&c.to_le_bytes());
+        let err = WakePacket::decode_slice(&full).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
