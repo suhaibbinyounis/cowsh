@@ -103,7 +103,7 @@ Per-target `status` is one of `passed`, `failed`, `timed_out`, `cancelled`, or `
 
 ## MCP Server for AI Agents
 
-`cowsh mcp` runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` (protocol version `2024-11-05`). It gives AI coding agents hardware-isolated ARM64 Linux sandboxes with millisecond startup, zero host filesystem exposure, automatic warm-pool dispatch, a `512 KiB` per-stream output cap, and clamped timeouts (`0.1s` to `300s`, default `30s`).
+`cowsh mcp` runs a Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` (protocol version `2024-11-05`). It gives AI coding agents hardware-isolated ARM64 Linux sandboxes with millisecond startup, no host directories exposed unless explicitly passed via `mount` or `copy`, automatic warm-pool dispatch, a `512 KiB` per-stream output cap, and clamped timeouts (`0.1s` to `300s`, default `30s`).
 
 ```bash
 cowsh mcp

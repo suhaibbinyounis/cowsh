@@ -137,4 +137,4 @@ Yes. `cowsh build` supports both `Cowfile` and standard `Dockerfile` syntax (`FR
 
 ### Can I embed `cowsh` inside a Rust, Python, or TypeScript app or AI agent?
 
-Yes. Add `cowsh-sdk = "0.10"` in Rust for programmatic snapshot execution, `2.3 ms` `PoolClient` dispatch, warm branching, `Cowfile` hashing, parallel `MatrixConfig` runs, and pure-Rust `ext4` diffs (see [Rust SDK](./sdk.md)). Zero-dependency Python and TypeScript SDKs also ship in `sdks/`, and `cowsh mcp` provides a ready-to-use JSON-RPC 2.0 MCP server for Claude Desktop, Cursor, and other AI agents (see [Matrix & MCP](./matrix-and-mcp.md)).
+Yes. Add `cowsh-sdk = "0.10"` in Rust for programmatic snapshot execution, `1.5 ms` `PoolClient` dispatch, warm branching, `Cowfile` hashing, parallel `MatrixConfig` runs, and pure-Rust `ext4` diffs (see [Rust SDK](./sdk.md)). Zero-dependency Python and TypeScript SDKs also ship in `sdks/`, and `cowsh mcp` provides a ready-to-use JSON-RPC 2.0 MCP server for Claude Desktop, Cursor, and other AI agents (see [Matrix & MCP](./matrix-and-mcp.md)).

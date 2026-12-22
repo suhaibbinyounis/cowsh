@@ -170,7 +170,7 @@ When `--net-allow` is set, private LAN and link-local/metadata ranges (`10.0.0.0
 Resize a snapshot's `ext4` image in place:
 
 ```bash
-cowsh disk resize ubuntu 24G
+cowsh disk resize ~/.cowsh/snapshots/ubuntu/base.ext4 --size 24576
 ```
 
 ### Reclaiming disk space after deleting files or uninstalling packages
@@ -178,7 +178,7 @@ cowsh disk resize ubuntu 24G
 Since `v0.10.2`, `virtio-blk` supports `VIRTIO_BLK_F_DISCARD` (`TRIM`) and `VIRTIO_BLK_F_WRITE_ZEROES` backed by macOS APFS `fcntl(F_PUNCHHOLE)`.
 
 - Inside a persistent disk session, running `fstrim -v /` punches sparse holes in the underlying `.ext4` image and returns freed 4 KiB blocks to macOS APFS immediately.
-- To clear downloaded OCI layer blobs from `~/.cowsh/oci-cache`:
+- To clear downloaded OCI layer blobs from `~/.cowsh/cache/oci/sha256/`:
 
 ```bash
 cowsh cache prune

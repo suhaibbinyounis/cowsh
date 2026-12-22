@@ -118,7 +118,7 @@ COPY --from=builder /src/target/release/myapp /usr/local/bin/myapp
 
 | Directive | Behavior |
 | --- | --- |
-| `FROM <target> [AS <alias>]` | Base snapshot name, built-in distro preset (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`), or ARM64 OCI image reference, with optional stage alias |
+| `FROM <target> [AS <alias>]` | Base snapshot name, built-in distro preset (all 12: `alpine`, `ubuntu`, `debian`, `fedora`, `kali`, `void`, `rocky`, `alma`, `opensuse`, `centos`, `amazon`, `oracle`), or ARM64 OCI image reference, with optional stage alias |
 | `NAME <snapshot>` | Default output snapshot name when `-t` is omitted |
 | `ARG <KEY>[=<default>]` | Build-time variable substituted into subsequent directives (`${KEY}` or `$KEY`), overridable with `--build-arg` |
 | `MEMORY <size>` | Guest RAM allocation (`1` to `16384` MiB; supports `M`/`MiB` and `G`/`GiB` suffixes, e.g. `512M`, `4G`) |

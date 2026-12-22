@@ -7,7 +7,7 @@
 
 ## Current implementation status
 
-`cowsh` (`0.3.0`, Milestone 003) splits embeddable VM/store/pool management into `cowsh-sdk` alongside `cowsh-hv`, `cowsh-fdt`, `cowsh-vmm`, and `cowsh-cli`. It supports `1..=8` ARM64 vCPUs with PSCI SMP (`CPU_ON`, `CPU_OFF`, `AFFINITY_INFO`), GICv3, dual emulated PL011 UARTs, three VirtIO-MMIO v2 devices (`virtio-vsock`, `virtio-blk`, and `virtio-net` user-space NAT with `--net` / `-p`), APFS `clonefile(2)` CoW writable `ext4` disks with pure-Rust formatting, inspection, diffing, commit, and discard (`cowsh diff`, `cowsh snapshot commit`, `cowsh disk discard`), warm runtime snapshots (`cowsh freeze --from-running` and `--from-snapshot`), `COWSHST7` snapshots (format v7, device layout v4), and an optional pre-warmed worker pool (`CWPL` v4). When booted with an older M1 kernel lacking VirtIO-MMIO, `cowsh` transparently falls back to the dual-PL011 console/control path.
+`cowsh` (`0.10.3`) splits embeddable VM/store/pool/GUI/OCI/Cowfile/matrix management into `cowsh-sdk` alongside `cowsh-hv`, `cowsh-fdt`, `cowsh-vmm`, and `cowsh-cli` (`cowsh`), plus the native SwiftUI companion `Cowsh.app` (`macos/`), zero-dependency Python/TypeScript SDKs (`sdks/`), and embedded Agent Skill (`skills/cowsh/`). It supports `1..=8` ARM64 vCPUs with PSCI SMP (`CPU_ON`, `CPU_OFF`, `AFFINITY_INFO`), GICv3, dual emulated PL011 UARTs, **five VirtIO-MMIO v2 devices** (`virtio-vsock` Slot 0 / SPI 16, `virtio-blk` Slot 1 / SPI 17, `virtio-net` Slot 2 / SPI 18 with user-space NAT and `--net-allow` egress allowlists, `virtio-fs` Slot 3 / SPI 19 FUSE v7.31 with FD-anchored root confinement, and `virtio-snd` Slot 4 / SPI 20 VirtIO 1.2 Sound bridged to macOS `AudioToolbox`), a built-in pure-Rust guest Wayland compositor (`guest/cowsh-init` with `Xwayland` fallback) paired with AppKit/CoreGraphics `GuiHost`, APFS `fclonefileat(2)` CoW writable `ext4` disks with pure-Rust creation/resize/diff/commit/discard, warm runtime snapshots (`--from-running` and `--from-snapshot`), `COWSHST7` snapshots (format v7, device layout v4), and an optional pre-warmed worker pool (`CWPL` v4). When booted with an older M1 kernel lacking VirtIO-MMIO, `cowsh` transparently falls back to the dual-PL011 console/control path.
 
 Authoritative snapshot fields and compatibility checks live in `crates/cowsh-vmm/src/snapshot.rs`.
 
@@ -63,7 +63,9 @@ Apple Silicon manages host virtual memory in **16 KB pages**. Every guest memory
 | `0x0A00_0000` | 16 KB | **VirtIO-MMIO Slot 0 (`virtio-vsock`)** | Stream socket transport (guest CID `3`, host CID `2`, port `1024`). SPI 16 (INTID 48) |
 | `0x0A00_4000` | 16 KB | **VirtIO-MMIO Slot 1 (`virtio-blk`)** | Exposed when a disk is attached; backed by APFS `clonefile(2)`. SPI 17 (INTID 49) |
 | `0x0A00_8000` | 16 KB | **VirtIO-MMIO Slot 2 (`virtio-net`)** | Always exposed in FDT; isolated offline by default, enabled via `--net` / `-p` pure-Rust NAT. SPI 18 (INTID 50) |
-| `0x0A00_C000`..`0x0A01_FFFF` | 5 x 16 KB slots | **Reserved VirtIO-MMIO Slots 3–7** | Future devices (`virtio-rng`, `virtio-fs`, etc.). SPIs 19–23 |
+| `0x0A00_C000` | 16 KB | **VirtIO-MMIO Slot 3 (`virtio-fs`)** | FUSE v7.31 live host directory mount (`--mount`), FD-anchored `openat(O_NOFOLLOW)` confinement. SPI 19 (INTID 51) |
+| `0x0A01_0000` | 16 KB | **VirtIO-MMIO Slot 4 (`virtio-snd`)** | Opt-in (`--gui`) VirtIO 1.2 Sound PCM playback bridged to macOS `AudioToolbox`. SPI 20 (INTID 52) |
+| `0x0A01_4000`..`0x0A01_FFFF` | 3 x 16 KB slots | **Reserved VirtIO-MMIO Slots 5–7** | Future devices (`virtio-rng`, etc.). SPIs 21–23 |
 | `0x4000_0000` | Configurable (default 128 MB = `0x0800_0000`) | **Guest RAM** | Mapped via `hv_vm_map` with `HV_MEMORY_READ \| HV_MEMORY_WRITE \| HV_MEMORY_EXEC` |
 
 #### Layout Inside Guest RAM (`0x4000_0000` to `0x4800_0000` for 128 MB default)

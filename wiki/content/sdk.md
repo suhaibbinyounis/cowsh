@@ -10,7 +10,7 @@ related:
 
 ## Overview
 
-`cowsh-sdk` exposes the full `cowsh` microVM engine as an embeddable Rust crate. You can thaw snapshots in milliseconds, dispatch `2.3 ms` commands over a pre-warmed `CWPL v4` pool, branch snapshots from running VMs, parse and hash `Cowfile` definitions, run cross-distro matrix suites, import ARM64 OCI images, and inspect pure-Rust `ext4` filesystem diffs without shelling out to the CLI.
+`cowsh-sdk` exposes the full `cowsh` microVM engine as an embeddable Rust crate. You can thaw snapshots in milliseconds, dispatch `1.5 ms` commands over a pre-warmed `CWPL v4` pool, branch snapshots from running VMs, parse and hash `Cowfile` definitions, run cross-distro matrix suites, import ARM64 OCI images, and inspect pure-Rust `ext4` filesystem diffs without shelling out to the CLI.
 
 Add `cowsh-sdk` to your `Cargo.toml`:
 
@@ -94,7 +94,7 @@ For a cold boot without a snapshot, call `sdk.cold_exec(command, &ColdOptions::d
 
 ## Sub-3 ms Execution with `PoolClient`
 
-For high-throughput workloads such as fuzzers, grading engines, or agent tool loops, connect directly to the `CWPL v4` pool socket via `cowsh_sdk::pool::PoolClient`. On Apple M4, `PoolClient::exec_once` achieves **2.3 ms median** latency (`31.5x` faster than cold boot).
+For high-throughput workloads such as fuzzers, grading engines, or agent tool loops, connect directly to the `CWPL v4` pool socket via `cowsh_sdk::pool::PoolClient`. On Apple M4, `PoolClient::exec_once` achieves **1.5 ms median** latency (`35.4x` faster than cold boot).
 
 ```rust
 use cowsh_sdk::pool::PoolClient;
@@ -151,7 +151,7 @@ fn main() -> std::io::Result<()> {
     println!("froze alpine-py ({} MiB RAM)", manifest.ram_size / (1024 * 1024));
     print!("{}", String::from_utf8_lossy(&stdout));
 
-    // Verify integrity of base.mem, state.bin, and manifest.json
+    // Verify integrity of base.mem, base.state, and manifest.json
     sdk.verify_snapshot("alpine-py")?;
     Ok(())
 }
@@ -278,7 +278,7 @@ fn main() -> std::io::Result<()> {
 
 `cowsh_sdk::oci` implements a native ARM64 OCI registry client (Docker Hub, GHCR, and private registries via `~/.docker/config.json`) with verified persistent layer caching under `$COWSH_HOME/cache/oci/sha256/`, concurrent downloads, and symlink-escaping whiteout rejection:
 
-- `lookup_distro_preset(name)` resolves built-in presets (`alpine`, `ubuntu`, `debian`, `fedora`, `rocky`, `opensuse`) to their canonical image reference, default RAM, and default disk size.
+- `lookup_distro_preset(name)` resolves all 12 built-in presets (`alpine`, `ubuntu`, `debian`, `fedora`, `kali`, `void`, `rocky`, `alma`, `opensuse`, `centos`, `amazon`, `oracle`) to their canonical image reference, default RAM, and default disk size.
 - `parse_image_ref(raw)` normalizes short names like `python:3.12-alpine` into registry, repository, and tag/digest components.
 - `import_oci_image_to_ext4(...)` pulls the `linux/arm64` manifest, verifies every layer digest with `verify_blob_digest`, applies OCI whiteouts safely, and writes a ready-to-boot sparse `ext4` rootfs.
 - `sdk.cache_info()` and `sdk.cache_prune()` inspect and reclaim cached OCI layer blobs (`OciCacheStats`).
@@ -289,7 +289,7 @@ fn main() -> std::io::Result<()> {
 
 - `GuiHost::new()` returns a `(GuiHost, GuiVmmBridge)` pair without touching AppKit; calling `GuiHost::run_event_loop(vmm_done)` on the macOS main thread creates native `NSWindow`s, blits guest Wayland BGRA8888 frames via CoreGraphics/CoreAnimation, forwards mouse/keyboard/scroll/resize/close events over `virtio-vsock`, and syncs UTF-8 text with `NSPasteboard`.
 - `parse_desktop_scan_output(...)` parses FreeDesktop `.desktop` entries exported from a snapshot, stripping `%f`/`%F`/`%u`/`%U` field codes and skipping `NoDisplay=true`/`Hidden=true` entries.
-- `install_app`, `remove_app`, `list_apps`, `get_app`, and `build_app_guest_command` manage Spotlight-indexable `.app` bundles under `~/Applications/cowsh Apps/` (or `COWSH_APPS_DIR`) and `$COWSH_HOME/apps/apps.json`.
+- `install_app`, `remove_app`, `list_apps`, `get_app`, and `build_app_guest_command` manage Spotlight-indexable `.app` bundles under `/Applications` when writable (falling back to `~/Applications/cowsh Apps/`, or `COWSH_APPS_DIR`) and `$COWSH_HOME/apps/apps.json`.
 
 ## Python & TypeScript SDKs
 

@@ -19,16 +19,16 @@ All `ext4` operations (creation from a host directory, superblock validation, im
 
 ```bash
 # Create a sparse 1 GiB ext4 disk in pure Rust
-cowsh disk create data --size 1G
+cowsh disk create data.ext4 --size 1024
 
 # Pack a host directory directly into a new sparse ext4 disk image
-cowsh disk import ./my-app --name app-disk
+cowsh disk import ./my-app app-disk.ext4
 
 # Grow an existing sparse ext4 disk image
-cowsh disk resize data --size 4G
+cowsh disk resize data.ext4 --size 4096
 
 # Attach a disk to a snapshot freeze
-cowsh freeze -s dev --disk data
+cowsh freeze -s dev --disk data.ext4
 ```
 
 ## Inspecting Changes with Diff & Commit
@@ -75,7 +75,7 @@ By default, every microVM boots completely air-gapped with no `virtio-net` devic
 
 ### Outbound User-Space NAT
 
-Pass `--net` to attach a `virtio-net` device backed by `cowsh`'s built-in user-space TCP/UDP/DNS NAT stack. Outbound connections terminate on normal unprivileged host sockets, so no root privileges, `vmnet` entitlements, or host network bridges are required. Host DNS resolvers are discovered automatically via macOS `scutil --dns` (with `/etc/resolv.conf` and `1.1.1.1` fallback), and `--net` also works over the pre-warmed worker pool (`CWPL v4`).
+Pass `--net` to attach a `virtio-net` device backed by `cowsh`'s built-in user-space TCP/UDP/DNS NAT stack. Outbound connections terminate on normal unprivileged host sockets, so no root privileges, `vmnet` entitlements, or host network bridges are required. Host DNS resolvers are discovered automatically via macOS `scutil --dns` (with `/etc/resolv.conf` and `1.1.1.1` fallback), and `--net` also works over the pre-warmed worker pool (`CWPL v4`). Note that plain `--net` (without `--net-allow`) allows connections to host loopback (`10.0.2.2 -> 127.0.0.1`) and LAN addresses.
 
 ```bash
 cowsh -s alpine --net -c "curl -sI https://cowsh.suhaib.in | head -n 5"
@@ -92,8 +92,9 @@ cowsh -s alpine --net-allow pypi.org,*.pythonhosted.org,*.github.com \
 ```
 
 When `--net-allow` is set, the in-VMM NAT stack:
-- Blocks private RFC 1918 LANs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`), CGNAT (`100.64.0.0/10`), and link-local/cloud metadata (`169.254.0.0/16`) unless explicitly allowed by IP or CIDR.
-- Snoops guest DNS A-record responses to bind resolved IPs dynamically to matching domain and wildcard (`*.example.com`) rules.
+- Rejects empty or whitespace-only rules (never fails open to unrestricted NAT).
+- Blocks private RFC 1918 LANs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`), CGNAT (`100.64.0.0/10`), benchmarking/reserved ranges (`198.18.0.0/15`, `192.0.0.0/24`, `240.0.0.0/4`), and link-local/cloud metadata (`169.254.0.0/16`) unless explicitly allowed by a specific IP or CIDR (broad wildcard CIDRs like `0.0.0.0/0` do not bypass private/metadata protection).
+- Filters UDP:53 DNS queries against allowed domain rules, blocks TCP:53 unless explicitly permitted, verifies DNS answer owner/CNAME chains matching outstanding `(txid, qname)` queries and source address, and caps dynamic IP allow TTL by `min(record_ttl, 600s)`.
 - Immediately returns a TCP `RST` for blocked outbound SYNs (and drops blocked UDP) instead of hanging until timeout.
 
 ### Host-to-Guest Port Forwarding

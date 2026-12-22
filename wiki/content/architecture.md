@@ -57,14 +57,14 @@ Snapshots live under `~/.cowsh/snapshots/<name>/` and are published atomically v
 | File | Role |
 | --- | --- |
 | `base.mem` | Sparse guest RAM file mapped with `MAP_PRIVATE` on thaw (zero-copy host page sharing until written) |
-| `state.bin` | Binary `COWSHST7` state blob: all vCPU general, system, and SIMD registers, GICv3 distributor/redistributor state, PL011 UART state, and VirtIO-MMIO v2 device rings |
+| `base.state` | Binary `COWSHST7` state blob: all vCPU general, system, and SIMD registers, GICv3 distributor/redistributor state, PL011 UART state, and VirtIO-MMIO v2 device rings |
 | `base.ext4` | Optional sparse `ext4` rootfs or data disk cloned per session via APFS `fclonefileat(2)` |
 | `manifest.json` | Snapshot metadata: RAM size, vCPU count, kernel/initramfs digests, VMM version, env vars, workdir, and disk mode |
 | `cowfile.sha256` | Optional deterministic build hash written by `cowsh build` for instant no-op cache hits |
 
 ## VirtIO-MMIO v2 Devices
 
-All guest I/O runs over five VirtIO-MMIO v2 slots (`0x0A00_0000` to `0x0A00_4000`, SPI IRQs `48` to `52`):
+All guest I/O runs over five VirtIO-MMIO v2 slots (`0x0A00_0000` to `0x0A01_3FFF`, 5 × 16 KiB, SPI IRQs `48` to `52`):
 
 - **`virtio-vsock` (Slot 0, IRQ 48):** Framed host-guest command execution, interactive PTY I/O, `SIGWINCH` terminal resize propagation, signal forwarding, GUI frame/input streaming, and exit code delivery.
 - **`virtio-blk` (Slot 1, IRQ 49):** Sparse `ext4` disk backend with APFS Copy-on-Write clones per session.
@@ -80,7 +80,7 @@ When `--gui` is active, `guest/cowsh-init` runs an embedded Wayland compositor a
 
 ## Worker Pool Wire Protocol (`CWPL v4`)
 
-When the optional worker pool is running, a lightweight coordinator listens on a Unix domain socket under `~/.cowsh/pools/<snapshot>.sock`. Standby workers pre-thaw the snapshot into private `MAP_PRIVATE` RAM, pause before running user code, and wait for a single `CWPL v4` request frame carrying the command payload, environment variables, timeout, and caller file descriptors passed via `SCM_RIGHTS`. Each worker executes once and exits so memory and disk state are never shared across invocations.
+When the optional worker pool is running, a lightweight coordinator listens on a Unix domain socket under `~/.cowsh/run/pool-<snapshot>.sock`. Standby workers pre-thaw the snapshot into private `MAP_PRIVATE` RAM, pause before running user code, and wait for a single `CWPL v4` request frame carrying the command payload, environment variables, timeout, and caller file descriptors passed via `SCM_RIGHTS`. Each worker executes once and exits so memory and disk state are never shared across invocations.
 
 ## Workspace Crates
 
@@ -96,7 +96,7 @@ When the optional worker pool is running, a lightweight coordinator listens on a
 
 ### Embed `cowsh-sdk` in Rust
 
-For full API examples covering `Cowsh::exec`, `2.3 ms` `PoolClient` dispatch, `FreezeConfig` warm branching, `Cowfile` hashing, `MatrixConfig`, and pure-Rust `ext4` diffs, see the [Rust SDK Guide](./sdk.md).
+For full API examples covering `Cowsh::exec`, `1.5 ms` `PoolClient` dispatch, `FreezeConfig` warm branching, `Cowfile` hashing, `MatrixConfig`, and pure-Rust `ext4` diffs, see the [Rust SDK Guide](./sdk.md).
 
 ```rust
 use cowsh_sdk::{Cowsh, ExecOptions};

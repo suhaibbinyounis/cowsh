@@ -119,7 +119,7 @@ export const CATEGORIES = [
         title: "Rust SDK (cowsh-sdk)",
         navLabel: "Rust SDK",
         summary:
-          "Embed millisecond Linux microVMs in Rust with Cowsh, 2.3 ms PoolClient dispatch, FreezeConfig warm branching, Cowfile hashing, MatrixConfig, OCI import, and ext4 diffs.",
+          "Embed millisecond Linux microVMs in Rust with Cowsh, 1.5 ms PoolClient dispatch, FreezeConfig warm branching, Cowfile hashing, MatrixConfig, OCI import, and ext4 diffs.",
       },
       {
         slug: "worker-pool",

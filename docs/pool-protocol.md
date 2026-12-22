@@ -26,7 +26,7 @@ Offset  Size  Field
 ### `OP_STATUS` (`op = 2`), `OP_RELOAD` (`op = 3`), `OP_STOP` (`op = 4`)
 
 Control operations carry no `SCM_RIGHTS` descriptors. `OP_STATUS` has one body byte, `reset_window` (`0` or `1`); `OP_RELOAD` and `OP_STOP` have no body:
-- `OP_STATUS` replies with `[RESP_STATUS (4)][json_bytes...]` reporting `ready`, `warming`, `busy`, `ready_pids`, `busy_pids`, startup timings (`first_ready_ms`, `full_ready_ms`), replenishment statistics (`avg_replenish_ms`, `last_replenish_ms`, `max_replenish_ms`, `replenish_samples`, `replenish_total_ms`, `window_min_ready`, `window_max_replenish_ms`), dispatch counters (`hits`, `busy_rejects`, `stale_rejects`, `worker_failures`, `client_timeouts`), and macOS `proc_pid_rusage(RUSAGE_INFO_V2)` memory accounting (`coordinator_phys_bytes`, `coordinator_rss_bytes`, `workers_phys_bytes`, `workers_rss_bytes`, `idle_worker_phys_avg_bytes`, `idle_worker_rss_avg_bytes`).
+- `OP_STATUS` replies with `[RESP_STATUS (4)][json_bytes...]` reporting `running: true`, `ready`, `warming`, `busy`, `ready_pids`, `busy_pids`, startup timings (`first_ready_ms`, `full_ready_ms`), replenishment statistics (`avg_replenish_ms`, `last_replenish_ms`, `max_replenish_ms`, `replenish_samples`, `replenish_total_ms`, `window_min_ready`, `window_max_replenish_ms`), dispatch counters (`hits`, `busy_rejects`, `stale_rejects`, `worker_failures`, `client_timeouts`), and macOS `proc_pid_rusage(RUSAGE_INFO_V2)` memory accounting (`coordinator_phys_bytes`, `coordinator_rss_bytes`, `workers_phys_bytes`, `workers_rss_bytes`, `idle_worker_phys_avg_bytes`, `idle_worker_rss_avg_bytes`).
 - `OP_RELOAD` discards stale standby workers, re-captures `manifest.json` metadata, refills to `target_size`, and replies `[RESP_OK (5)]` only when the full requested capacity is ready; otherwise it replies `[RESP_ERROR (3)]`.
 - `OP_STOP` replies `[RESP_OK (5)]`, cancels active guest commands, reaps busy workers, shuts down idle and warming standby workers, then removes socket/PID files.
 
@@ -47,7 +47,7 @@ Offset  Size  Field
 6       1     mode                      (0 = Interactive, 1 = Exec)
 7       2     rows                      (PTY rows)
 9       2     cols                      (PTY cols)
-11      1     flags                     (bit 0: enable_stdin, bit 1: has_signal_fd, bit 2: has_resize_fd)
+11      1     flags                     (bit 0: enable_stdin, bit 1: has_signal_fd, bit 2: has_resize_fd, bit 3: enable_net)
 12      8     timeout_ms                (0 = none, >0 = guest deadline in ms)
 20      1     trace_startup             (0 = disabled, 1 = collect cross-process timings)
 21      8     trace_client_ticks        (`mach_absolute_time()` captured by client before sendmsg)

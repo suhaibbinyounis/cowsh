@@ -19,7 +19,7 @@ related:
 cargo install cowsh
 ```
 
-Compiles the **CLI binary** locally from crates.io with zero macOS Gatekeeper prompts. On first run, `cowsh` automatically signs its binary with `com.apple.security.hypervisor` using macOS ad-hoc `codesign` and fetches the signed ARM64 Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/base/`.
+Compiles the **CLI binary** locally from crates.io with zero macOS Gatekeeper prompts. On first run, `cowsh` automatically signs its binary with `com.apple.security.hypervisor` using macOS ad-hoc `codesign` and fetches the signed ARM64 Linux `6.12.11` kernel and initramfs bundle into `~/.cowsh/kernels/linux-arm64/`.
 
 > [!NOTE]
 > `cargo install cowsh`, Homebrew, and the shell script install the **`cowsh` CLI only** (package registries do not ship the SwiftUI `Cowsh.app` desktop app). To install **`Cowsh.app`** without any Gatekeeper warning, follow **Build `Cowsh.app` Locally from Source** below.
