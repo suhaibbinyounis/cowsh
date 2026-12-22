@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import array
 import json
+import math
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -29,6 +31,10 @@ RESP_BUSY = 1
 RESP_STALE = 2
 RESP_ERROR = 3
 RESP_DISPATCHED = 6
+
+MAX_FRAME_LEN = 1_048_576
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 class CowshError(RuntimeError):
@@ -78,14 +84,45 @@ def _default_home() -> Path:
     return Path.home() / ".cowsh"
 
 
+def _validate_snapshot_name(snapshot: str) -> str:
+    if (
+        not snapshot
+        or snapshot.startswith(".")
+        or ".." in snapshot
+        or "/" in snapshot
+        or "\\" in snapshot
+        or "\x00" in snapshot
+        or not _SNAPSHOT_NAME_RE.match(snapshot)
+    ):
+        raise ValueError(f"invalid snapshot name: {snapshot!r}")
+    return snapshot
+
+
+def _validate_timeout_secs(timeout_secs: Optional[float]) -> Optional[float]:
+    if timeout_secs is None:
+        return None
+    if isinstance(timeout_secs, bool) or not math.isfinite(timeout_secs) or timeout_secs < 0:
+        raise ValueError(f"timeout_secs must be finite and >= 0, got {timeout_secs!r}")
+    return float(timeout_secs)
+
+
 def _normalize_env(
     env: Optional[Union[Sequence[str], Dict[str, str]]],
 ) -> List[str]:
     if not env:
         return []
-    if isinstance(env, dict):
-        return [f"{k}={v}" for k, v in env.items()]
-    return list(env)
+    pairs = (
+        [f"{k}={v}" for k, v in env.items()]
+        if isinstance(env, dict)
+        else list(env)
+    )
+    for entry in pairs:
+        if "=" not in entry:
+            raise ValueError(f"environment entry must be KEY=VALUE, got {entry!r}")
+        key = entry.split("=", 1)[0]
+        if not _ENV_KEY_RE.match(key):
+            raise ValueError(f"invalid environment variable name: {key!r}")
+    return pairs
 
 
 def _apply_workdir(command: str, workdir: Optional[str]) -> str:
@@ -108,6 +145,8 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 def _read_frame(sock: socket.socket) -> bytes:
     header = _recv_exact(sock, 4)
     (length,) = struct.unpack("<I", header)
+    if length > MAX_FRAME_LEN:
+        raise CowshError(f"pool response frame too large: {length} bytes (max {MAX_FRAME_LEN})")
     return _recv_exact(sock, length)
 
 
@@ -162,9 +201,9 @@ class PoolClient:
     """Direct Unix-socket client for a running `cowsh pool` (`CWPL` v4 + `SCM_RIGHTS`)."""
 
     def __init__(self, snapshot: str = "default", home: Optional[Union[str, Path]] = None):
-        self.snapshot = snapshot
+        self.snapshot = _validate_snapshot_name(snapshot)
         self.home = Path(home) if home is not None else _default_home()
-        self.socket_path = self.home / "pools" / f"{snapshot}.sock"
+        self.socket_path = self.home / "run" / f"pool-{self.snapshot}.sock"
         self._sock: Optional[socket.socket] = None
 
     def connect(self) -> "PoolClient":
@@ -205,21 +244,34 @@ class PoolClient:
 
         effective_cmd = _apply_workdir(command, workdir)
         env_list = _normalize_env(env)
-        timeout_ms = int(timeout_secs * 1000) if timeout_secs else 0
+        validated_timeout = _validate_timeout_secs(timeout_secs)
+        timeout_ms = int(validated_timeout * 1000) if validated_timeout is not None else 0
         stdin_bytes = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
 
-        out_r, out_w = os.pipe()
-        err_r, err_w = os.pipe()
-        cancel_r, cancel_w = os.pipe()
-        if stdin_bytes is not None:
-            in_r, in_w = os.pipe()
-            dev_null_fd = None
-        else:
-            in_r, in_w = None, None
-            dev_null_fd = os.open(os.devnull, os.O_RDONLY)
+        def _safe_close(fd: Optional[int]) -> None:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
-        stdin_fd = in_r if in_r is not None else dev_null_fd
-        assert stdin_fd is not None
+        out_r: Optional[int] = None
+        out_w: Optional[int] = None
+        err_r: Optional[int] = None
+        err_w: Optional[int] = None
+        cancel_r: Optional[int] = None
+        cancel_w: Optional[int] = None
+        in_r: Optional[int] = None
+        in_w: Optional[int] = None
+        dev_null_fd: Optional[int] = None
+
+        t_out: Optional[threading.Thread] = None
+        t_err: Optional[threading.Thread] = None
+        t_in: Optional[threading.Thread] = None
+        t_out_started = False
+        t_err_started = False
+        t_in_started = False
+        cancel_w_closed = False
 
         stdout_chunks: List[bytes] = []
         stderr_chunks: List[bytes] = []
@@ -232,7 +284,7 @@ class PoolClient:
                         break
                     sink.append(data)
             finally:
-                os.close(fd)
+                _safe_close(fd)
 
         def _feed_stdin(fd: int, payload: bytes) -> None:
             try:
@@ -243,18 +295,31 @@ class PoolClient:
             except BrokenPipeError:
                 pass
             finally:
-                os.close(fd)
-
-        t_out = threading.Thread(target=_drain, args=(out_r, stdout_chunks), daemon=True)
-        t_err = threading.Thread(target=_drain, args=(err_r, stderr_chunks), daemon=True)
-        t_out.start()
-        t_err.start()
-        t_in: Optional[threading.Thread] = None
-        if in_w is not None and stdin_bytes is not None:
-            t_in = threading.Thread(target=_feed_stdin, args=(in_w, stdin_bytes), daemon=True)
-            t_in.start()
+                _safe_close(fd)
 
         try:
+            out_r, out_w = os.pipe()
+            err_r, err_w = os.pipe()
+            cancel_r, cancel_w = os.pipe()
+            if stdin_bytes is not None:
+                in_r, in_w = os.pipe()
+            else:
+                dev_null_fd = os.open(os.devnull, os.O_RDONLY)
+
+            stdin_fd = in_r if in_r is not None else dev_null_fd
+            assert stdin_fd is not None and out_w is not None and err_w is not None and cancel_r is not None
+
+            t_out = threading.Thread(target=_drain, args=(out_r, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(err_r, stderr_chunks), daemon=True)
+            t_out.start()
+            t_out_started = True
+            t_err.start()
+            t_err_started = True
+            if in_w is not None and stdin_bytes is not None:
+                t_in = threading.Thread(target=_feed_stdin, args=(in_w, stdin_bytes), daemon=True)
+                t_in.start()
+                t_in_started = True
+
             frame = _encode_exec_request(
                 effective_cmd,
                 env_list,
@@ -267,14 +332,28 @@ class PoolClient:
                 [frame],
                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds.tobytes())],
             )
+        except BaseException:
+            if not t_out_started:
+                _safe_close(out_r)
+            if not t_err_started:
+                _safe_close(err_r)
+            if not t_in_started:
+                _safe_close(in_w)
+            _safe_close(cancel_w)
+            cancel_w_closed = True
+            if t_in is not None and t_in_started:
+                t_in.join(timeout=1.0)
+            if t_out is not None and t_out_started:
+                t_out.join(timeout=1.0)
+            if t_err is not None and t_err_started:
+                t_err.join(timeout=1.0)
+            raise
         finally:
-            os.close(out_w)
-            os.close(err_w)
-            os.close(cancel_r)
-            if in_r is not None:
-                os.close(in_r)
-            if dev_null_fd is not None:
-                os.close(dev_null_fd)
+            _safe_close(out_w)
+            _safe_close(err_w)
+            _safe_close(cancel_r)
+            _safe_close(in_r)
+            _safe_close(dev_null_fd)
 
         try:
             while True:
@@ -296,11 +375,14 @@ class PoolClient:
                     raise CowshError(msg)
                 raise CowshError(f"unexpected pool response code: {code}")
         finally:
-            os.close(cancel_w)
-            if t_in is not None:
-                t_in.join()
-            t_out.join()
-            t_err.join()
+            if not cancel_w_closed:
+                _safe_close(cancel_w)
+            if t_in is not None and t_in_started:
+                t_in.join(timeout=2.0)
+            if t_out is not None and t_out_started:
+                t_out.join(timeout=2.0)
+            if t_err is not None and t_err_started:
+                t_err.join(timeout=2.0)
 
         return ExecResult(
             exit_code=exit_code,
@@ -358,10 +440,11 @@ class Cowsh:
     ) -> ExecResult:
         """Executes `command` in a fresh Copy-on-Write Linux microVM."""
         allow_list = [r.strip() for r in (net_allow or []) if r.strip()]
-        target_snap = snapshot or "default"
+        target_snap = _validate_snapshot_name(snapshot or "default")
+        validated_timeout = _validate_timeout_secs(timeout_secs)
 
         if use_pool and not allow_list:
-            sock_path = self.home / "pools" / f"{target_snap}.sock"
+            sock_path = self.home / "run" / f"pool-{target_snap}.sock"
             if sock_path.exists():
                 try:
                     with PoolClient(target_snap, home=self.home) as client:
@@ -371,7 +454,7 @@ class Cowsh:
                             stdin=stdin,
                             workdir=workdir,
                             net=net,
-                            timeout_secs=timeout_secs,
+                            timeout_secs=validated_timeout,
                         )
                         if res is not None:
                             return res
@@ -380,13 +463,13 @@ class Cowsh:
 
         args: List[str] = []
         if snapshot:
-            args.extend(["-s", snapshot])
+            args.extend(["-s", target_snap])
         if net:
             args.append("--net")
         for rule in allow_list:
             args.extend(["--net-allow", rule])
-        if timeout_secs is not None:
-            args.extend(["-T", str(timeout_secs)])
+        if validated_timeout is not None:
+            args.extend(["-T", str(validated_timeout)])
 
         env_list = _normalize_env(env)
         effective_cmd = _apply_workdir(command, workdir)
@@ -394,7 +477,6 @@ class Cowsh:
             exports = " ".join(
                 f"export {entry.split('=', 1)[0]}='{entry.split('=', 1)[1].replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}';"
                 for entry in env_list
-                if "=" in entry
             )
             effective_cmd = f"{exports} {effective_cmd}"
 
@@ -429,8 +511,9 @@ class Cowsh:
             args.append("--auto-create")
         if net:
             args.append("--net")
-        if timeout_secs is not None:
-            args.extend(["-T", str(timeout_secs)])
+        validated_timeout = _validate_timeout_secs(timeout_secs)
+        if validated_timeout is not None:
+            args.extend(["-T", str(validated_timeout)])
         if workdir:
             args.extend(["-w", workdir])
         for entry in _normalize_env(env):
@@ -439,7 +522,10 @@ class Cowsh:
         proc = self._run_cli(args)
         if not proc.stdout.strip():
             raise CowshError(proc.stderr.decode("utf-8", errors="replace").strip() or "matrix failed")
-        data = json.loads(proc.stdout.decode("utf-8"))
+        try:
+            data = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise CowshError(f"failed to parse matrix JSON output: {exc}") from exc
         return MatrixReport(
             total=data["total"],
             passed=data["passed"],
@@ -467,7 +553,10 @@ class Cowsh:
         proc = self._run_cli(args)
         if proc.returncode != 0:
             raise CowshError(proc.stderr.decode("utf-8", errors="replace").strip())
-        return json.loads(proc.stdout.decode("utf-8"))
+        try:
+            return json.loads(proc.stdout.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            raise CowshError(f"failed to parse pool status JSON: {exc}") from exc
 
     def pool_start(self, snapshot: Optional[str] = None, size: int = 4) -> None:
         args = ["pool", "start", "--size", str(size)]

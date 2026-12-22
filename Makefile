@@ -40,6 +40,7 @@ test-e2e:
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m1_thaw_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_vsock_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m2_blk_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-vmm --test m5_virtio_fs_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh-sdk --test sdk_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test pool_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test self_manage_e2e -- --nocapture
@@ -48,6 +49,8 @@ test-e2e:
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m3_smp_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m3_net_e2e -- --nocapture
 	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m4_matrix_cowfile_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m5_app_e2e -- --nocapture
+	COWSH_REQUIRE_E2E=1 cargo test -p cowsh --test m5_shim_e2e -- --nocapture
 
 test-release-pool: build
 	COWSH_REQUIRE_E2E=1 COWSH_TEST_BIN="$(BIN_RELEASE)" COWSH_TEST_SKIP_FAULT_INJECTION=1 cargo test -p cowsh --test pool_e2e -- --nocapture
@@ -64,6 +67,7 @@ fmt:
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
+	cd guest/cowsh-init && cargo clippy --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 
 clean:
 	cargo clean

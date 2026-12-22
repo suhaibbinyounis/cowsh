@@ -32,11 +32,9 @@ format_bytes() {
 }
 
 validate_version_tag() {
-    case "$1" in
-        ""|-*|.*|*..*|*/*|*" "*)
-            die "invalid COWSH_VERSION: $1"
-            ;;
-    esac
+    if ! printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        die "invalid COWSH_VERSION: $1 (expected vX.Y.Z)"
+    fi
 }
 
 # Resolve the newest non-draft, non-prerelease v* release that has cowsh-darwin-arm64.tar.gz.
@@ -144,7 +142,7 @@ if [ "${ASSET_SIZE:-0}" -eq 0 ]; then
     PROBED_SIZE="$(curl -fsSLI --connect-timeout 15 \
         -H "Cache-Control: no-cache" \
         "${ASSET_URL}" 2>/dev/null \
-        | awk 'tolower($1) == "content-length:" { val = $2 } END { gsub(/\r/, "", val); print val }')"
+        | awk 'tolower($1) == "content-length:" { val = $2 } END { gsub(/\r/, "", val); print val }' || true)"
     case "${PROBED_SIZE}" in
         ""|*[!0-9]*) ASSET_SIZE=0 ;;
         *) ASSET_SIZE="${PROBED_SIZE}" ;;
@@ -182,15 +180,30 @@ curl -fsSL --retry 2 --connect-timeout 15 \
 
 # 4. Verify SHA-256 and inspect/extract tarball
 step 4 "Verifying SHA-256 checksum and extracting archive..."
-EXPECTED_SHA="$(awk '{print $1}' "${SHA_PATH}")"
-ACTUAL_SHA="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print $1}')"
-if [ -z "${EXPECTED_SHA}" ] || [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then
+SHA_LINES="$(awk 'NF > 0 { n++ } END { print n+0 }' "${SHA_PATH}")"
+if [ "${SHA_LINES}" -ne 1 ]; then
+    die "SHA-256 checksum file must contain exactly one entry (found ${SHA_LINES})"
+fi
+EXPECTED_SHA="$(awk 'NF > 0 { print tolower($1); exit }' "${SHA_PATH}")"
+if ! printf '%s\n' "${EXPECTED_SHA}" | grep -Eq '^[0-9a-f]{64}$'; then
+    die "SHA-256 checksum file contains invalid digest: ${EXPECTED_SHA}"
+fi
+ACTUAL_SHA="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print tolower($1)}')"
+if [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then
     die "SHA-256 verification failed (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
 fi
 info "SHA-256 verified (${ACTUAL_SHA})"
 
-# Validate tarball entries before extracting (no path traversal, nested paths, or symlinks).
+# Validate tarball entries before extracting (no path traversal, nested paths, control chars, or symlinks).
 TAR_LIST="$(tar -tzf "${ARCHIVE_PATH}")"
+if printf '%s' "${TAR_LIST}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "release tarball contains entry with control characters"
+fi
+TAR_LIST_LINES="$(printf '%s\n' "${TAR_LIST}" | awk 'NF > 0 { n++ } END { print n+0 }')"
+TAR_VERBOSE_LINES="$(tar -tvzf "${ARCHIVE_PATH}" | awk 'NF > 0 { n++ } END { print n+0 }')"
+if [ "${TAR_LIST_LINES}" -ne "${TAR_VERBOSE_LINES}" ]; then
+    die "release tarball contains entry with embedded newlines"
+fi
 SAW_BIN=0
 while IFS= read -r member; do
     [ -z "${member}" ] && continue
@@ -264,16 +277,45 @@ if [ -x "${INSTALL_DIR}/cowsh" ]; then
     fi
 fi
 
-if [ -w "${INSTALL_DIR}" ]; then
-    cp "${EXTRACT_DIR}/cowsh" "${INSTALL_DIR}/.cowsh.tmp.$$"
-    chmod 755 "${INSTALL_DIR}/.cowsh.tmp.$$"
-    mv -f "${INSTALL_DIR}/.cowsh.tmp.$$" "${INSTALL_DIR}/cowsh"
+find_existing_ancestor() {
+    p="$1"
+    while [ ! -e "${p}" ]; do
+        parent="$(dirname "${p}")"
+        if [ "${parent}" = "${p}" ]; then
+            break
+        fi
+        p="${parent}"
+    done
+    printf '%s\n' "${p}"
+}
+
+CAN_WRITE_INSTALL=0
+if [ -d "${INSTALL_DIR}" ]; then
+    if [ -w "${INSTALL_DIR}" ]; then
+        CAN_WRITE_INSTALL=1
+    fi
+else
+    ANCESTOR="$(find_existing_ancestor "${INSTALL_DIR}")"
+    if [ -d "${ANCESTOR}" ] && [ -w "${ANCESTOR}" ]; then
+        mkdir -p "${INSTALL_DIR}"
+        CAN_WRITE_INSTALL=1
+    fi
+fi
+
+if [ "${CAN_WRITE_INSTALL}" -eq 1 ]; then
+    TMP_BIN="$(mktemp "${INSTALL_DIR}/.cowsh.XXXXXX")"
+    if ! cp "${EXTRACT_DIR}/cowsh" "${TMP_BIN}" || ! chmod 755 "${TMP_BIN}" || ! mv -f "${TMP_BIN}" "${INSTALL_DIR}/cowsh"; then
+        rm -f "${TMP_BIN}"
+        die "failed to install cowsh into ${INSTALL_DIR}"
+    fi
 else
     info "Administrator permission required to write to ${INSTALL_DIR} (sudo)"
     sudo mkdir -p "${INSTALL_DIR}"
-    sudo cp "${EXTRACT_DIR}/cowsh" "${INSTALL_DIR}/.cowsh.tmp.$$"
-    sudo chmod 755 "${INSTALL_DIR}/.cowsh.tmp.$$"
-    sudo mv -f "${INSTALL_DIR}/.cowsh.tmp.$$" "${INSTALL_DIR}/cowsh"
+    TMP_BIN="$(sudo mktemp "${INSTALL_DIR}/.cowsh.XXXXXX")"
+    if ! sudo cp "${EXTRACT_DIR}/cowsh" "${TMP_BIN}" || ! sudo chmod 755 "${TMP_BIN}" || ! sudo mv -f "${TMP_BIN}" "${INSTALL_DIR}/cowsh"; then
+        sudo rm -f "${TMP_BIN}"
+        die "failed to install cowsh into ${INSTALL_DIR}"
+    fi
 fi
 
 INSTALLED_VER="$("${INSTALL_DIR}/cowsh" --version 2>/dev/null | head -n 1 || echo "cowsh ${RESOLVED_VERSION}")"

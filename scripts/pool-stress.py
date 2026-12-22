@@ -446,10 +446,12 @@ def run_abrupt_termination_stress(
 
 
 def main() -> None:
+    default_kernel = ROOT / "build/Image"
+    default_initrd = ROOT / "build/initramfs.cpio.gz"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/cowsh")
-    parser.add_argument("--kernel", type=Path, default=ROOT / "build/Image")
-    parser.add_argument("--initrd", type=Path, default=ROOT / "build/initramfs.cpio.gz")
+    parser.add_argument("--kernel", type=Path, default=default_kernel)
+    parser.add_argument("--initrd", type=Path, default=default_initrd)
     parser.add_argument("--pool-size", type=int, default=4)
     parser.add_argument("--execs", type=int, default=1000)
     parser.add_argument("--cycles", type=int, default=100)
@@ -459,7 +461,15 @@ def main() -> None:
 
     binary = args.bin.resolve()
     kernel = args.kernel.resolve()
+    if not kernel.is_file() and args.kernel == default_kernel:
+        fallback_kernel = ROOT / "build/m2-artifact/Image"
+        if fallback_kernel.is_file():
+            kernel = fallback_kernel.resolve()
     initrd = args.initrd.resolve()
+    if not initrd.is_file() and args.initrd == default_initrd:
+        fallback_initrd = ROOT / "build/m2-artifact/initramfs.cpio.gz"
+        if fallback_initrd.is_file():
+            initrd = fallback_initrd.resolve()
     if not binary.is_file() or not kernel.is_file() or not initrd.is_file():
         raise SystemExit("release binary, guest kernel, and initrd must all exist")
 

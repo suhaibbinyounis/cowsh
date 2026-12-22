@@ -16,5 +16,5 @@ if [[ ! -e "${TARGET}" ]]; then
 fi
 
 codesign --force --sign - --entitlements "${ENTITLEMENTS}" "${TARGET}"
-codesign -d --entitlements - "${TARGET}" 2>/dev/null | grep -q "com.apple.security.hypervisor"
+codesign -d --entitlements :- "${TARGET}" 2>/dev/null | grep -q "com.apple.security.hypervisor"
 echo "Signed ${TARGET} with com.apple.security.hypervisor"

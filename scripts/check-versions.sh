@@ -36,10 +36,19 @@ if lock_path.exists():
         if cm and cm.group(1) != ver:
             errors.append(f"Cargo.lock: {crate} is {cm.group(1)}, expected {ver}")
 
-# 2. README.md current-release references (leaves historical milestone links untouched)
+# 3. README.md current-release references (leaves historical milestone links untouched)
 readme_path = root / "README.md"
 if readme_path.exists():
     readme = readme_path.read_text()
+    for cm in re.finditer(r'<code>v([0-9]+\.[0-9]+\.[0-9]+)</code>', readme):
+        if cm.group(1) != ver:
+            errors.append(f"README.md: hero version badge is v{cm.group(1)}, expected v{ver}")
+    for rm in re.finditer(r'docs/release-([0-9]+\.[0-9]+\.[0-9]+)\.md', readme):
+        if rm.group(1) != ver:
+            errors.append(f"README.md: release notes link is {rm.group(1)}, expected {ver}")
+    for rm in re.finditer(r'Release v([0-9]+\.[0-9]+\.[0-9]+)', readme):
+        if rm.group(1) != ver:
+            errors.append(f"README.md: release label is v{rm.group(1)}, expected v{ver}")
     for bm in re.finditer(r'badge/latest%20release-v([0-9]+\.[0-9]+\.[0-9]+)', readme):
         if bm.group(1) != ver:
             errors.append(f"README.md: latest-release badge is v{bm.group(1)}, expected v{ver}")
@@ -55,8 +64,49 @@ if readme_path.exists():
     for cm in re.finditer(r'`cowsh` \(`([0-9]+\.[0-9]+\.[0-9]+)`\)', readme):
         if cm.group(1) != ver:
             errors.append(f"README.md: cowsh version label is {cm.group(1)}, expected {ver}")
+    for cm in re.finditer(r'published on crates\.io \(`([0-9]+\.[0-9]+\.[0-9]+)`\)', readme):
+        if cm.group(1) != ver:
+            errors.append(f"README.md: crates.io version label is {cm.group(1)}, expected {ver}")
 
-# 3. Release notes doc exists
+# 4. SDK versions
+py_proj = root / "sdks" / "python" / "pyproject.toml"
+if py_proj.exists():
+    pm = re.search(r'(?ms)^\[project\].*?^version\s*=\s*"([^"]+)"', py_proj.read_text())
+    if not pm:
+        errors.append("sdks/python/pyproject.toml: missing [project] version")
+    elif pm.group(1) != ver:
+        errors.append(f"sdks/python/pyproject.toml: version is {pm.group(1)}, expected {ver}")
+
+ts_pkg = root / "sdks" / "typescript" / "package.json"
+if ts_pkg.exists():
+    tm = re.search(r'(?m)^\s*"version"\s*:\s*"([^"]+)"', ts_pkg.read_text())
+    if not tm:
+        errors.append("sdks/typescript/package.json: missing version")
+    elif tm.group(1) != ver:
+        errors.append(f"sdks/typescript/package.json: version is {tm.group(1)}, expected {ver}")
+
+# 5. wiki/site.config.mjs reads Cargo.toml dynamically (or pins explicit version)
+wiki_cfg = root / "wiki" / "site.config.mjs"
+if wiki_cfg.exists():
+    wc = wiki_cfg.read_text()
+    if "readWorkspaceVersion()" not in wc:
+        wm = re.search(r'version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"', wc)
+        if not wm:
+            errors.append("wiki/site.config.mjs: missing version or readWorkspaceVersion()")
+        elif wm.group(1) != ver:
+            errors.append(f"wiki/site.config.mjs: version is {wm.group(1)}, expected {ver}")
+
+# 6. Formula/cowsh.rb (warning only; release.yml updates dist/cowsh.rb + tap with verified tarball sha256)
+formula_path = root / "Formula" / "cowsh.rb"
+if formula_path.exists():
+    fm = re.search(r'(?m)^\s*version\s+"([^"]+)"', formula_path.read_text())
+    if fm and fm.group(1) != ver:
+        print(
+            f"check-versions: warning: Formula/cowsh.rb is {fm.group(1)} (Cargo.toml is {ver}; release.yml updates dist/cowsh.rb with the verified release sha256)",
+            file=sys.stderr,
+        )
+
+# 7. Release notes doc exists
 release_doc = root / "docs" / f"release-{ver}.md"
 if not release_doc.exists():
     errors.append(f"docs/release-{ver}.md is missing")

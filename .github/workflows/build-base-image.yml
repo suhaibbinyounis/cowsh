@@ -26,7 +26,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev cpio gzip curl xz-utils busybox-static
       - name: Build kernel Image
-        run: ./guest/kernel/build-kernel.sh "${{ github.event.inputs.kernel_version || '6.12.11' }}"
+        env:
+          KERNEL_VERSION: ${{ github.event.inputs.kernel_version || '6.12.11' }}
+        run: |
+          if ! [[ "${KERNEL_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "error: invalid kernel_version '${KERNEL_VERSION}' (expected X.Y or X.Y.Z)" >&2
+            exit 1
+          fi
+          ./guest/kernel/build-kernel.sh "${KERNEL_VERSION}"
       - name: Build cowsh-init
         run: |
           cd guest/cowsh-init

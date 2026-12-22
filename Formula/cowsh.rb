@@ -28,7 +28,7 @@ class Cowsh < Formula
   def caveats
     <<~EOS
       On first run, `cowsh` downloads the pinned ARM64 Linux kernel + BusyBox
-      base bundle into ~/.cowsh/base and freezes ~/.cowsh/snapshots/default.
+      base bundle into ~/.cowsh/kernels/linux-arm64/ and freezes ~/.cowsh/snapshots/default.
       Verify your environment at any time with:
         cowsh doctor
     EOS

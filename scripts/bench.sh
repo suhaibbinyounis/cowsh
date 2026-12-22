@@ -42,7 +42,13 @@ trap 'rm -rf "${TMP_HOME}"' EXIT
 
 export COWSH_HOME="${TMP_HOME}"
 KERNEL_PATH="${ROOT_DIR}/build/Image"
+if [[ ! -f "${KERNEL_PATH}" && -f "${ROOT_DIR}/build/m2-artifact/Image" ]]; then
+    KERNEL_PATH="${ROOT_DIR}/build/m2-artifact/Image"
+fi
 INITRD_PATH="${ROOT_DIR}/build/initramfs.cpio.gz"
+if [[ ! -f "${INITRD_PATH}" && -f "${ROOT_DIR}/build/m2-artifact/initramfs.cpio.gz" ]]; then
+    INITRD_PATH="${ROOT_DIR}/build/m2-artifact/initramfs.cpio.gz"
+fi
 if [[ -f "${KERNEL_PATH}" && -f "${INITRD_PATH}" ]]; then
     export COWSH_KERNEL="${KERNEL_PATH}"
     export COWSH_INITRD="${INITRD_PATH}"
@@ -100,13 +106,14 @@ if not (freeze_m and cold_m and thaw_m and thaw_speedup_m and pool_cli_m and poo
     raise SystemExit(f"failed to parse freeze/bench output:\n{freeze_out}\n{bench_out}")
 
 block = f"""<!-- BENCHMARKS:START -->
-> **Latest Benchmark Callout** (`cowsh v{pkg_ver}`, `{chip}`, macOS `{macos_ver}`, `{date_utc}`):
-> - **Pooled direct socket (`cowsh pool` worker):** **{pool_direct_m.group(1)} ms** median / **{pool_direct_m.group(2)} ms** p95 / **{pool_direct_m.group(3)} ms** p99 (**{pool_speedup_m.group(4)}x** faster than cold boot, `n={pool_direct_m.group(4)}`, `{pool_speedup_m.group(1)}/{pool_speedup_m.group(2)}` pool hits)
-> - **Pooled CLI (`cowsh -s default -c true` with active pool):** **{pool_cli_m.group(1)} ms** median / **{pool_cli_m.group(2)} ms** p95 / **{pool_cli_m.group(3)} ms** p99 (**{pool_speedup_m.group(3)}x** faster than cold boot, `n={pool_cli_m.group(4)}`)
-> - **Daemonless CoW thaw (`COWSH_NO_POOL=1 cowsh -s default -c true`):** **{thaw_m.group(1)} ms** median / **{thaw_m.group(2)} ms** p95 / **{thaw_m.group(3)} ms** p99 (**{thaw_speedup_m.group(1)}x** faster than cold boot, `n={thaw_m.group(4)}`)
-> - **Cold boot (`cowsh --cold -c true`):** **{cold_m.group(1)} ms** median / **{cold_m.group(2)} ms** p95 / **{cold_m.group(3)} ms** p99 (`n={cold_m.group(4)}`)
-> - **Initial snapshot freeze (`cowsh freeze`):** **{freeze_m.group(1)} ms** one-time setup (sparse `base.mem`: `{mem_disk}` on disk for 128 MiB guest RAM; excludes initial one-time bundle download)
-> - Raw samples: [`{os.path.basename(raw_csv_rel)}`]({raw_csv_rel}) (cold, thaw, pool CLI, direct pool); run metadata: [`{os.path.basename(metadata_rel)}`]({metadata_rel})
+Measured on {chip} (`cowsh {pkg_ver}`, `macOS {macos_ver}`, `{date_utc}`, `128 MiB` RAM, `-c true`, `n={pool_direct_m.group(4)}` interleaved runs, initial freeze `{freeze_m.group(1)} ms`, sparse `base.mem`: `{mem_disk}`, [`{os.path.basename(raw_csv_rel)}`]({raw_csv_rel}), [`{os.path.basename(metadata_rel)}`]({metadata_rel})):
+
+| Mode | Median | p95 | p99 | Speedup vs Cold |
+| --- | ---: | ---: | ---: | ---: |
+| **Pooled Direct (`PoolClient`)** | **{pool_direct_m.group(1)} ms** | {pool_direct_m.group(2)} ms | {pool_direct_m.group(3)} ms | **{pool_speedup_m.group(4)}x** |
+| **Pooled CLI (`cowsh -s default -c true`)** | **{pool_cli_m.group(1)} ms** | {pool_cli_m.group(2)} ms | {pool_cli_m.group(3)} ms | **{pool_speedup_m.group(3)}x** |
+| **Daemonless CoW Thaw (`COWSH_NO_POOL=1`)** | **{thaw_m.group(1)} ms** | {thaw_m.group(2)} ms | {thaw_m.group(3)} ms | **{thaw_speedup_m.group(1)}x** |
+| **Cold Boot (`cowsh --cold -c true`)** | **{cold_m.group(1)} ms** | {cold_m.group(2)} ms | {cold_m.group(3)} ms | 1.0x |
 <!-- BENCHMARKS:END -->"""
 
 content = open(readme_path, "r", encoding="utf-8").read()

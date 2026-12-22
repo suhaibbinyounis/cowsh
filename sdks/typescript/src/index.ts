@@ -68,10 +68,32 @@ export class CowshError extends Error {
   }
 }
 
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function validateTimeoutSecs(timeoutSecs?: number): number | undefined {
+  if (timeoutSecs === undefined) return undefined;
+  if (!Number.isFinite(timeoutSecs) || timeoutSecs < 0) {
+    throw new CowshError(`timeoutSecs must be finite and >= 0, got ${timeoutSecs}`);
+  }
+  return timeoutSecs;
+}
+
 function normalizeEnv(env?: Record<string, string> | string[]): string[] {
   if (!env) return [];
-  if (Array.isArray(env)) return env;
-  return Object.entries(env).map(([k, v]) => `${k}=${v}`);
+  const pairs = Array.isArray(env)
+    ? env
+    : Object.entries(env).map(([k, v]) => `${k}=${v}`);
+  for (const entry of pairs) {
+    const idx = entry.indexOf("=");
+    if (idx === -1) {
+      throw new CowshError(`environment entry must be KEY=VALUE, got ${JSON.stringify(entry)}`);
+    }
+    const key = entry.slice(0, idx);
+    if (!ENV_KEY_RE.test(key)) {
+      throw new CowshError(`invalid environment variable name: ${JSON.stringify(key)}`);
+    }
+  }
+  return pairs;
 }
 
 function shellSingleQuote(value: string): string {
@@ -89,7 +111,6 @@ function applyWorkdirAndEnv(
   const pairs = normalizeEnv(env);
   if (pairs.length > 0) {
     const exports = pairs
-      .filter((entry) => entry.includes("="))
       .map((entry) => {
         const idx = entry.indexOf("=");
         const key = entry.slice(0, idx);
@@ -119,7 +140,7 @@ export class Cowsh {
   ): Promise<ExecResult> {
     return new Promise((resolve, reject) => {
       const env = { ...process.env };
-      if (this.home) {
+      if (this.home !== undefined) {
         env.COWSH_HOME = this.home;
       }
       const child = spawn(this.binary, args, {
@@ -138,6 +159,7 @@ export class Cowsh {
           stderr: Buffer.concat(stderrChunks).toString("utf8"),
         });
       });
+      child.stdin.on("error", () => {});
       if (stdin !== undefined) {
         child.stdin.write(stdin);
       }
@@ -159,8 +181,9 @@ export class Cowsh {
         args.push("--net-allow", trimmed);
       }
     }
-    if (options.timeoutSecs !== undefined) {
-      args.push("-T", String(options.timeoutSecs));
+    const timeoutSecs = validateTimeoutSecs(options.timeoutSecs);
+    if (timeoutSecs !== undefined) {
+      args.push("-T", String(timeoutSecs));
     }
     const effective = applyWorkdirAndEnv(command, options.workdir, options.env);
     args.push("-c", effective);
@@ -185,8 +208,9 @@ export class Cowsh {
     if (options.net) {
       args.push("--net");
     }
-    if (options.timeoutSecs !== undefined) {
-      args.push("-T", String(options.timeoutSecs));
+    const timeoutSecs = validateTimeoutSecs(options.timeoutSecs);
+    if (timeoutSecs !== undefined) {
+      args.push("-T", String(timeoutSecs));
     }
     if (options.workdir) {
       args.push("-w", options.workdir);
@@ -199,7 +223,12 @@ export class Cowsh {
     if (!res.stdout.trim()) {
       throw new CowshError(res.stderr.trim() || "cowsh matrix failed");
     }
-    return JSON.parse(res.stdout) as MatrixReport;
+    try {
+      return JSON.parse(res.stdout) as MatrixReport;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new CowshError(`failed to parse matrix JSON output: ${msg}`);
+    }
   }
 
   async poolStatus(snapshot?: string): Promise<Record<string, unknown>> {
@@ -211,7 +240,12 @@ export class Cowsh {
     if (res.exitCode !== 0) {
       throw new CowshError(res.stderr.trim() || "cowsh pool status failed");
     }
-    return JSON.parse(res.stdout) as Record<string, unknown>;
+    try {
+      return JSON.parse(res.stdout) as Record<string, unknown>;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new CowshError(`failed to parse pool status JSON: ${msg}`);
+    }
   }
 
   async poolStart(snapshot?: string, size = 4): Promise<void> {

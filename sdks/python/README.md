@@ -32,7 +32,8 @@ res = vm.exec(
 with PoolClient("default") as pool:
     for i in range(10):
         out = pool.exec(f"echo run-{i}")
-        print(out.stdout.strip())
+        if out is not None:
+            print(out.stdout.strip())
 
 # Parallel cross-distro matrix
 report = vm.matrix(["alpine", "ubuntu"], "uname -r")
