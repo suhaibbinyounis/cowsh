@@ -98,6 +98,7 @@ CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
 CONFIG_PANIC_ON_OOPS=y
 
 # Strip unnecessary hardware subsystems for fast boot and small Image
+CONFIG_EXPERT=y
 # CONFIG_DEVMEM is not set
 # CONFIG_DEBUG_FS is not set
 # CONFIG_KEXEC is not set
