@@ -1,7 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -58,14 +58,25 @@ struct UdpKey {
     remote_port: u16,
 }
 
+struct PendingDnsQuery {
+    txid: u16,
+    qname: String,
+    expires_at: Instant,
+}
+
 struct UdpFlow {
     socket: UdpSocket,
     last_active: Instant,
+    pending_dns: VecDeque<PendingDnsQuery>,
 }
+
+const MAX_PENDING_DNS_QUERIES: usize = 64;
+const PENDING_DNS_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpPhase {
     Connecting,
+    SynReceived,
     InboundSynSent,
     Established,
     FinWaitGuest,
@@ -82,6 +93,8 @@ struct TcpConn {
     guest_window: u32,
     host_eof: bool,
     fin_sent_to_guest: bool,
+    guest_fin_seen: bool,
+    wr_shutdown_sent: bool,
     to_host: VecDeque<u8>,
     last_active: Instant,
 }
@@ -175,11 +188,19 @@ impl NetPolicy {
         !self.allow.is_empty() || self.block_private_lan
     }
 
-    fn matches_explicit_ip(&self, ip: Ipv4Addr) -> bool {
+    fn matches_explicit_ip(&self, ip: Ipv4Addr, is_private: bool) -> bool {
         let bits = u32::from(ip);
         self.allow.iter().any(|rule| match rule {
             NetAllowRule::Ip(allowed) => *allowed == ip,
-            NetAllowRule::Cidr { network, mask } => (bits & *mask) == *network,
+            // Broad wildcards like `0.0.0.0/0` (prefix < 8) must never silently disable
+            // `block_private_lan` protection for private LAN or cloud metadata ranges.
+            NetAllowRule::Cidr { network, mask } => {
+                if is_private && mask.count_ones() < 8 {
+                    false
+                } else {
+                    (bits & *mask) == *network
+                }
+            }
             NetAllowRule::Domain(_) => false,
         })
     }
@@ -208,14 +229,17 @@ fn domain_matches(pattern: &str, host: &str) -> bool {
 }
 
 pub fn is_private_or_metadata_ip(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_loopback()
         || ip.is_link_local()
         || a == 0
         || a == 10
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (18..=19).contains(&b))
         || (a == 100 && (64..=127).contains(&b))
+        || a >= 240
 }
 
 const MAX_RESOLVED_ALLOW_IPS: usize = 1024;
@@ -258,24 +282,33 @@ impl NetNat {
             udp_flows: HashMap::with_capacity(16),
             forwards,
             next_inbound_port: 40_000,
-            seq_seed: 0x1020_3040,
+            seq_seed: random_seq_seed(),
             ip_ident: 1,
         })
     }
 
+    #[cfg(test)]
     fn is_egress_allowed(&self, dst_ip: Ipv4Addr, dst_port: u16) -> bool {
+        self.is_egress_allowed_proto(dst_ip, dst_port, false)
+    }
+
+    fn is_egress_allowed_proto(&self, dst_ip: Ipv4Addr, dst_port: u16, is_tcp: bool) -> bool {
         if !self.policy.is_restricted() {
             return true;
         }
         if dst_ip == DNS_IP && dst_port == 53 {
+            // When an allowlist is active, only filtered UDP:53 DNS queries are permitted;
+            // TCP:53 is blocked unless DNS_IP is explicitly allowlisted to prevent bypass/exfil.
+            if !is_tcp {
+                return true;
+            }
+            return self.policy.matches_explicit_ip(dst_ip, true);
+        }
+        let is_priv = is_private_or_metadata_ip(dst_ip) || dst_ip == GATEWAY_IP || dst_ip == DNS_IP;
+        if self.policy.matches_explicit_ip(dst_ip, is_priv) {
             return true;
         }
-        if self.policy.matches_explicit_ip(dst_ip) {
-            return true;
-        }
-        if self.policy.block_private_lan
-            && (is_private_or_metadata_ip(dst_ip) || dst_ip == GATEWAY_IP || dst_ip == DNS_IP)
-        {
+        if self.policy.block_private_lan && is_priv {
             return false;
         }
         if self.policy.allow.is_empty() {
@@ -287,25 +320,37 @@ impl NetNat {
             .is_some_and(|&exp| exp > now)
     }
 
-    fn snoop_dns_response(&mut self, payload: &[u8]) {
+    fn snoop_dns_response(&mut self, payload: &[u8], pending: &mut VecDeque<PendingDnsQuery>) {
         if self.policy.allow.is_empty() {
             return;
         }
-        let Some((qname, addrs)) = parse_dns_a_records(payload) else {
+        let now = Instant::now();
+        pending.retain(|q| q.expires_at > now);
+        let Some((txid, qname, records)) = parse_dns_a_records(payload) else {
             return;
         };
+        let Some(pos) = pending
+            .iter()
+            .position(|q| q.txid == txid && q.qname == qname)
+        else {
+            return;
+        };
+        pending.remove(pos);
         if !self.policy.matches_domain(&qname) {
             return;
         }
-        let now = Instant::now();
-        let expiry = now + RESOLVED_ALLOW_TTL;
         if self.allowed_resolved_ips.len() >= MAX_RESOLVED_ALLOW_IPS {
             self.allowed_resolved_ips.retain(|_, exp| *exp > now);
         }
-        for ip in addrs {
+        for (ip, rr_ttl_secs) in records {
             if self.policy.block_private_lan && is_private_or_metadata_ip(ip) {
                 continue;
             }
+            let ttl = Duration::from_secs(u64::from(rr_ttl_secs)).min(RESOLVED_ALLOW_TTL);
+            if ttl.is_zero() {
+                continue;
+            }
+            let expiry = now + ttl;
             if self.allowed_resolved_ips.len() < MAX_RESOLVED_ALLOW_IPS
                 || self.allowed_resolved_ips.contains_key(&ip)
             {
@@ -333,7 +378,7 @@ impl NetNat {
         for conn in self.tcp_conns.values() {
             let mut events = 0i16;
             match conn.phase {
-                TcpPhase::Connecting => {
+                TcpPhase::Connecting | TcpPhase::SynReceived => {
                     events |= libc::POLLOUT | libc::POLLERR | libc::POLLHUP;
                 }
                 TcpPhase::InboundSynSent => {
@@ -442,6 +487,11 @@ impl NetNat {
         if ihl < 20 || total_len < ihl || total_len > ip.len() {
             return;
         }
+        // Drop fragmented IPv4 packets (MF flag or non-zero fragment offset).
+        let flags_frag = u16::from_be_bytes([ip[6], ip[7]]);
+        if (flags_frag & 0x3fff) != 0 {
+            return;
+        }
         let proto = ip[9];
         let src_ip = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
         let dst_ip = Ipv4Addr::new(ip[16], ip[17], ip[18], ip[19]);
@@ -456,10 +506,13 @@ impl NetNat {
     }
 
     fn handle_icmp(&mut self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, icmp: &[u8]) {
-        if icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
+        if src_ip != GUEST_IP || icmp.len() < 8 || icmp[0] != 8 || icmp[1] != 0 {
             return;
         }
         if dst_ip != GATEWAY_IP && dst_ip != DNS_IP {
+            return;
+        }
+        if internet_checksum(icmp) != 0 {
             return;
         }
         let mut reply = icmp.to_vec();
@@ -488,10 +541,14 @@ impl NetNat {
             self.handle_dhcp(data);
             return;
         }
-        if src_ip != GUEST_IP || dst_ip.is_broadcast() || dst_ip.is_multicast() {
+        if src_ip != GUEST_IP
+            || dst_ip.is_unspecified()
+            || dst_ip.is_broadcast()
+            || dst_ip.is_multicast()
+        {
             return;
         }
-        if !self.is_egress_allowed(dst_ip, dst_port) {
+        if !self.is_egress_allowed_proto(dst_ip, dst_port, false) {
             if trace_net_enabled() {
                 eprintln!(
                     "[cowsh-net] udp policy reject {}:{} -> {}:{}",
@@ -500,6 +557,26 @@ impl NetNat {
             }
             return;
         }
+
+        let dns_query_info = if dst_ip == DNS_IP && dst_port == 53 && !self.policy.allow.is_empty()
+        {
+            match parse_dns_query(data) {
+                Some((txid, qname)) if self.policy.matches_domain(&qname) => Some((txid, qname)),
+                _ => {
+                    if let Some(refused) = build_dns_refused_response(data)
+                        && let Some(udp) =
+                            build_udp_segment_opt(DNS_IP, GUEST_IP, 53, src_port, &refused)
+                        && let Some(frame) =
+                            self.build_ipv4_frame_opt(DNS_IP, GUEST_IP, IP_PROTO_UDP, &udp)
+                    {
+                        self.push_rx(frame);
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         let key = UdpKey {
             guest_port: src_port,
@@ -521,12 +598,25 @@ impl NetNat {
                 UdpFlow {
                     socket,
                     last_active: Instant::now(),
+                    pending_dns: VecDeque::new(),
                 },
             );
         }
         let target_ip = self.map_target_ip(dst_ip, dst_port);
         if let Some(flow) = self.udp_flows.get_mut(&key) {
-            flow.last_active = Instant::now();
+            let now = Instant::now();
+            flow.last_active = now;
+            if let Some((txid, qname)) = dns_query_info {
+                flow.pending_dns.retain(|q| q.expires_at > now);
+                if flow.pending_dns.len() >= MAX_PENDING_DNS_QUERIES {
+                    flow.pending_dns.pop_front();
+                }
+                flow.pending_dns.push_back(PendingDnsQuery {
+                    txid,
+                    qname,
+                    expires_at: now + PENDING_DNS_TTL,
+                });
+            }
             let _ = flow
                 .socket
                 .send_to(data, SocketAddrV4::new(target_ip, dst_port));
@@ -602,13 +692,21 @@ impl NetNat {
     }
 
     fn evict_oldest_udp(&mut self) {
-        if let Some(oldest_key) = self
+        // Prefer evicting non-DNS flows before DNS flows so packet floods cannot starve DNS.
+        let oldest_non_dns = self
             .udp_flows
             .iter()
+            .filter(|(k, _)| !(k.remote_ip == DNS_IP && k.remote_port == 53))
             .min_by_key(|(_, flow)| flow.last_active)
-            .map(|(k, _)| *k)
-        {
-            self.udp_flows.remove(&oldest_key);
+            .map(|(k, _)| *k);
+        let victim = oldest_non_dns.or_else(|| {
+            self.udp_flows
+                .iter()
+                .min_by_key(|(_, flow)| flow.last_active)
+                .map(|(k, _)| *k)
+        });
+        if let Some(key) = victim {
+            self.udp_flows.remove(&key);
         }
     }
 
@@ -616,14 +714,45 @@ impl NetNat {
         let now = Instant::now();
         self.udp_flows
             .retain(|_, flow| now.saturating_duration_since(flow.last_active) < UDP_IDLE_TIMEOUT);
-        let keys: Vec<UdpKey> = self.udp_flows.keys().copied().collect();
+        if self.udp_flows.is_empty() {
+            return;
+        }
+        let entries: Vec<(UdpKey, RawFd)> = self
+            .udp_flows
+            .iter()
+            .map(|(k, f)| (*k, f.socket.as_raw_fd()))
+            .collect();
+        let mut pfds: Vec<libc::pollfd> = entries
+            .iter()
+            .map(|&(_, fd)| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) };
+        if ready <= 0 {
+            return;
+        }
         let mut buf = [0u8; MAX_UDP_RX_PAYLOAD + 1];
-        for key in keys {
+        for ((key, _), pfd) in entries.into_iter().zip(pfds) {
+            if (pfd.revents & libc::POLLIN) == 0 {
+                continue;
+            }
+            let expected_peer = SocketAddr::V4(SocketAddrV4::new(
+                self.map_target_ip(key.remote_ip, key.remote_port),
+                key.remote_port,
+            ));
             let mut responses = Vec::new();
+            let mut pending_dns = VecDeque::new();
             if let Some(flow) = self.udp_flows.get_mut(&key) {
                 while self.rx_frames.len() + responses.len() < MAX_RX_FRAMES {
                     match flow.socket.recv_from(&mut buf) {
-                        Ok((n, _)) => {
+                        Ok((n, peer)) => {
+                            // Drop forged datagrams not originating from the expected remote endpoint.
+                            if peer != expected_peer {
+                                continue;
+                            }
                             flow.last_active = now;
                             if n <= MAX_UDP_RX_PAYLOAD {
                                 responses.push(buf[..n].to_vec());
@@ -633,20 +762,32 @@ impl NetNat {
                         Err(_) => break,
                     }
                 }
-            }
-            for payload in responses {
-                if key.remote_ip == DNS_IP && key.remote_port == 53 {
-                    self.snoop_dns_response(&payload);
+                if key.remote_ip == DNS_IP && key.remote_port == 53 && !responses.is_empty() {
+                    pending_dns = std::mem::take(&mut flow.pending_dns);
                 }
-                let udp = build_udp_segment(
+            }
+            let is_dns = key.remote_ip == DNS_IP && key.remote_port == 53;
+            for payload in responses {
+                if is_dns {
+                    self.snoop_dns_response(&payload, &mut pending_dns);
+                }
+                if let Some(udp) = build_udp_segment_opt(
                     key.remote_ip,
                     GUEST_IP,
                     key.remote_port,
                     key.guest_port,
                     &payload,
-                );
-                let frame = self.build_ipv4_frame(key.remote_ip, GUEST_IP, IP_PROTO_UDP, &udp);
-                self.push_rx(frame);
+                ) && let Some(frame) =
+                    self.build_ipv4_frame_opt(key.remote_ip, GUEST_IP, IP_PROTO_UDP, &udp)
+                {
+                    self.push_rx(frame);
+                }
+            }
+            if is_dns
+                && !pending_dns.is_empty()
+                && let Some(flow) = self.udp_flows.get_mut(&key)
+            {
+                flow.pending_dns = pending_dns;
             }
         }
     }
@@ -698,6 +839,8 @@ impl NetNat {
                         guest_window: 65535,
                         host_eof: false,
                         fin_sent_to_guest: false,
+                        guest_fin_seen: false,
+                        wr_shutdown_sent: false,
                         to_host: VecDeque::new(),
                         last_active: Instant::now(),
                     },
@@ -742,7 +885,12 @@ impl NetNat {
         };
 
         if flags & TCP_RST != 0 {
-            self.tcp_conns.remove(&key);
+            if let Some(conn) = self.tcp_conns.get(&key) {
+                let valid_rst = conn.guest_next_seq == 0 || seq == conn.guest_next_seq;
+                if valid_rst {
+                    self.tcp_conns.remove(&key);
+                }
+            }
             return;
         }
 
@@ -755,6 +903,63 @@ impl NetNat {
                     }
                     self.send_tcp_rst(key, ack, seq);
                     self.tcp_conns.remove(&key);
+                }
+                TcpPhase::SynReceived => {
+                    if flags & TCP_SYN != 0 && seq.wrapping_add(1) == conn.guest_next_seq {
+                        return;
+                    }
+                    if flags & TCP_ACK != 0 && ack == conn.host_seq {
+                        conn.guest_acked_seq = ack;
+                        conn.guest_window = window;
+                        conn.phase = TcpPhase::Established;
+                        // Fall through to handle optional piggybacked payload/FIN.
+                    } else {
+                        return;
+                    }
+                    let mut need_ack = false;
+                    if !payload.is_empty() && seq == conn.guest_next_seq {
+                        let room = TCP_HOST_BUF_CAP.saturating_sub(conn.to_host.len());
+                        let take = payload.len().min(room);
+                        conn.to_host.extend(&payload[..take]);
+                        conn.guest_next_seq = conn.guest_next_seq.wrapping_add(take as u32);
+                        need_ack = true;
+                    }
+                    if flags & TCP_FIN != 0
+                        && !conn.guest_fin_seen
+                        && seq.wrapping_add(payload.len() as u32) == conn.guest_next_seq
+                    {
+                        conn.guest_fin_seen = true;
+                        conn.guest_next_seq = conn.guest_next_seq.wrapping_add(1);
+                        conn.phase = TcpPhase::CloseWaitGuest;
+                        need_ack = true;
+                    }
+                    let _ = flush_tcp_to_host(conn);
+                    if conn.phase == TcpPhase::CloseWaitGuest
+                        && conn.to_host.is_empty()
+                        && !conn.wr_shutdown_sent
+                    {
+                        conn.wr_shutdown_sent = true;
+                        unsafe {
+                            let _ = libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR);
+                        }
+                    }
+                    if need_ack {
+                        let seg = build_tcp_segment(
+                            key.remote_ip,
+                            GUEST_IP,
+                            key.remote_port,
+                            key.guest_port,
+                            conn.host_seq,
+                            conn.guest_next_seq,
+                            TCP_ACK,
+                            conn.host_rx_window(),
+                            None,
+                            &[],
+                        );
+                        let frame =
+                            self.build_ipv4_frame(key.remote_ip, GUEST_IP, IP_PROTO_TCP, &seg);
+                        self.push_rx(frame);
+                    }
                 }
                 TcpPhase::InboundSynSent => {
                     if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && ack == conn.host_seq
@@ -784,13 +989,12 @@ impl NetNat {
                     }
                 }
                 TcpPhase::Established | TcpPhase::FinWaitGuest | TcpPhase::CloseWaitGuest => {
-                    if flags & TCP_ACK != 0
-                        && seq_gt(ack, conn.guest_acked_seq)
-                        && !seq_gt(ack, conn.host_seq)
-                    {
-                        conn.guest_acked_seq = ack;
+                    if flags & TCP_ACK != 0 && !seq_gt(ack, conn.host_seq) {
+                        if seq_gt(ack, conn.guest_acked_seq) {
+                            conn.guest_acked_seq = ack;
+                        }
+                        conn.guest_window = window;
                     }
-                    conn.guest_window = window;
 
                     let mut need_ack = false;
                     if !payload.is_empty() {
@@ -806,9 +1010,10 @@ impl NetNat {
                     }
 
                     let mut close_now = false;
-                    if flags & TCP_FIN != 0 {
+                    if flags & TCP_FIN != 0 && !conn.guest_fin_seen {
                         let fin_seq = seq.wrapping_add(payload.len() as u32);
                         if fin_seq == conn.guest_next_seq {
+                            conn.guest_fin_seen = true;
                             conn.guest_next_seq = conn.guest_next_seq.wrapping_add(1);
                             need_ack = true;
                             if conn.phase == TcpPhase::FinWaitGuest {
@@ -842,7 +1047,11 @@ impl NetNat {
                         self.tcp_conns.remove(&key);
                         return;
                     }
-                    if conn.phase == TcpPhase::CloseWaitGuest && conn.to_host.is_empty() {
+                    if conn.phase == TcpPhase::CloseWaitGuest
+                        && conn.to_host.is_empty()
+                        && !conn.wr_shutdown_sent
+                    {
+                        conn.wr_shutdown_sent = true;
                         unsafe {
                             let _ = libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR);
                         }
@@ -873,14 +1082,15 @@ impl NetNat {
             return;
         }
 
-        if (flags & TCP_SYN) == 0 || (flags & TCP_ACK) != 0 {
+        if (flags & TCP_SYN) == 0 || (flags & (TCP_ACK | TCP_FIN)) != 0 {
             self.send_tcp_rst(key, ack, seq.wrapping_add(payload.len() as u32));
             return;
         }
         if self.tcp_conns.len() >= MAX_TCP_CONNS
+            || dst_ip.is_unspecified()
             || dst_ip.is_multicast()
             || dst_ip.is_broadcast()
-            || !self.is_egress_allowed(dst_ip, dst_port)
+            || !self.is_egress_allowed_proto(dst_ip, dst_port, true)
         {
             if trace_net_enabled() {
                 eprintln!(
@@ -910,7 +1120,7 @@ impl NetNat {
                     key,
                     fd,
                     phase: if connected_now {
-                        TcpPhase::Established
+                        TcpPhase::SynReceived
                     } else {
                         TcpPhase::Connecting
                     },
@@ -920,6 +1130,8 @@ impl NetNat {
                     guest_window: window.max(1024),
                     host_eof: false,
                     fin_sent_to_guest: false,
+                    guest_fin_seen: false,
+                    wr_shutdown_sent: false,
                     to_host: VecDeque::new(),
                     last_active: Instant::now(),
                 };
@@ -961,7 +1173,9 @@ impl NetNat {
             };
             let idle = now.saturating_duration_since(conn.last_active);
             let timeout = match conn.phase {
-                TcpPhase::Connecting | TcpPhase::InboundSynSent => TCP_HANDSHAKE_TIMEOUT,
+                TcpPhase::Connecting | TcpPhase::SynReceived | TcpPhase::InboundSynSent => {
+                    TCP_HANDSHAKE_TIMEOUT
+                }
                 TcpPhase::FinWaitGuest => TCP_FIN_WAIT_TIMEOUT,
                 TcpPhase::Established | TcpPhase::CloseWaitGuest => TCP_IDLE_TIMEOUT,
             };
@@ -991,7 +1205,7 @@ impl NetNat {
                             )
                         };
                         if grc == 0 && so_err == 0 {
-                            conn.phase = TcpPhase::Established;
+                            conn.phase = TcpPhase::SynReceived;
                             conn.last_active = now;
                             let isn = conn.host_seq.wrapping_sub(1);
                             let seg = build_tcp_segment(
@@ -1015,7 +1229,19 @@ impl NetNat {
                         }
                     }
                 }
-                TcpPhase::InboundSynSent => {}
+                TcpPhase::SynReceived => {}
+                TcpPhase::InboundSynSent => {
+                    let mut pfd = libc::pollfd {
+                        fd: conn.fd.as_raw_fd(),
+                        events: libc::POLLERR | libc::POLLHUP,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+                    if rc > 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                        self.send_tcp_rst(key, conn.host_seq, conn.guest_next_seq);
+                        keep = false;
+                    }
+                }
                 TcpPhase::Established | TcpPhase::CloseWaitGuest | TcpPhase::FinWaitGuest => {
                     let prev_len = conn.to_host.len();
                     if !conn.to_host.is_empty() && flush_tcp_to_host(&mut conn).is_err() {
@@ -1024,7 +1250,12 @@ impl NetNat {
                     } else if conn.to_host.len() < prev_len {
                         conn.last_active = now;
                     }
-                    if keep && conn.phase == TcpPhase::CloseWaitGuest && conn.to_host.is_empty() {
+                    if keep
+                        && conn.phase == TcpPhase::CloseWaitGuest
+                        && conn.to_host.is_empty()
+                        && !conn.wr_shutdown_sent
+                    {
+                        conn.wr_shutdown_sent = true;
                         unsafe {
                             let _ = libc::shutdown(conn.fd.as_raw_fd(), libc::SHUT_WR);
                         }
@@ -1075,6 +1306,9 @@ impl NetNat {
                 let frame = self.build_ipv4_frame(conn.key.remote_ip, GUEST_IP, IP_PROTO_TCP, &seg);
                 self.push_rx(frame);
             } else if n == 0 {
+                if self.rx_frames.len() >= MAX_RX_FRAMES {
+                    break;
+                }
                 conn.host_eof = true;
                 if !conn.fin_sent_to_guest {
                     conn.fin_sent_to_guest = true;
@@ -1156,7 +1390,18 @@ impl NetNat {
         proto: u8,
         payload: &[u8],
     ) -> Vec<u8> {
-        let total_len = (20 + payload.len()) as u16;
+        self.build_ipv4_frame_opt(src_ip, dst_ip, proto, payload)
+            .unwrap_or_default()
+    }
+
+    fn build_ipv4_frame_opt(
+        &mut self,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        proto: u8,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let total_len = u16::try_from(20usize.checked_add(payload.len())?).ok()?;
         let ident = self.ip_ident;
         self.ip_ident = self.ip_ident.wrapping_add(1);
 
@@ -1185,7 +1430,7 @@ impl NetNat {
         let csum = internet_checksum(&out[ip_start..ip_start + 20]);
         out[ip_start + 10..ip_start + 12].copy_from_slice(&csum.to_be_bytes());
         out.extend_from_slice(payload);
-        out
+        Some(out)
     }
 }
 
@@ -1199,6 +1444,16 @@ impl TcpConn {
     fn can_send_to_guest(&self) -> usize {
         let in_flight = self.host_seq.wrapping_sub(self.guest_acked_seq);
         self.guest_window.saturating_sub(in_flight) as usize
+    }
+}
+
+fn random_seq_seed() -> u32 {
+    let mut bytes = [0u8; 4];
+    let rc = unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) };
+    if rc == 0 {
+        u32::from_ne_bytes(bytes)
+    } else {
+        0x1020_3040
     }
 }
 
@@ -1315,6 +1570,7 @@ fn parse_resolv_conf_dns(text: &str) -> Option<Ipv4Addr> {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("nameserver")
+            && rest.starts_with(char::is_whitespace)
             && let Some(token) = rest.split_whitespace().next()
             && let Ok(ip) = token.parse::<Ipv4Addr>()
             && !ip.is_unspecified()
@@ -1366,7 +1622,7 @@ fn decode_dns_name(pkt: &[u8], offset: &mut usize) -> Option<String> {
         if (len & 0xc0) == 0xc0 {
             let &next = pkt.get(cur + 1)?;
             let ptr = (usize::from(len & 0x3f) << 8) | usize::from(next);
-            if ptr >= pkt.len() || jumps >= 16 {
+            if ptr >= pkt.len() || jumps >= 8 {
                 return None;
             }
             if !jumped {
@@ -1382,8 +1638,23 @@ fn decode_dns_name(pkt: &[u8], offset: &mut usize) -> Option<String> {
         }
         let label_len = usize::from(len);
         let start = cur + 1;
-        let end = start + label_len;
-        let label = std::str::from_utf8(pkt.get(start..end)?).ok()?;
+        let end = start.checked_add(label_len)?;
+        let label_bytes = pkt.get(start..end)?;
+        if !label_bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        let label = std::str::from_utf8(label_bytes).ok()?;
+        let added = if name.is_empty() {
+            label.len()
+        } else {
+            label.len() + 1
+        };
+        if name.len().checked_add(added)? > 255 {
+            return None;
+        }
         if !name.is_empty() {
             name.push('.');
         }
@@ -1396,17 +1667,60 @@ fn decode_dns_name(pkt: &[u8], offset: &mut usize) -> Option<String> {
     Some(name)
 }
 
-fn parse_dns_a_records(pkt: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
+fn parse_dns_query(pkt: &[u8]) -> Option<(u16, String)> {
     if pkt.len() < 12 {
         return None;
     }
-    // QR=1 (response), RCODE=0 (NOERROR)
-    if (pkt[2] & 0x80) == 0 || (pkt[3] & 0x0f) != 0 {
+    // QR=0 (query), OPCODE=0 (standard query)
+    if (pkt[2] & 0x80) != 0 || ((pkt[2] >> 3) & 0x0f) != 0 {
         return None;
     }
+    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    if qdcount != 1 {
+        return None;
+    }
+    let mut off = 12usize;
+    let qname = decode_dns_name(pkt, &mut off)?;
+    if off.checked_add(4)? > pkt.len() {
+        return None;
+    }
+    let qclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+    if qclass != 1 {
+        return None;
+    }
+    Some((txid, qname))
+}
+
+fn build_dns_refused_response(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let mut resp = query.to_vec();
+    resp[2] = (resp[2] & 0x79) | 0x80; // QR=1, keep RD, clear TC/AA
+    resp[3] = 0x85; // RA=1, RCODE=5 (REFUSED)
+    resp[6..12].fill(0); // zero an/ns/ar counts
+    Some(resp)
+}
+
+type ParsedDnsARecords = (u16, String, Vec<(Ipv4Addr, u32)>);
+
+fn parse_dns_a_records(pkt: &[u8]) -> Option<ParsedDnsARecords> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    // QR=1 (response), OPCODE=0 (standard), TC=0 (not truncated), RCODE=0 (NOERROR)
+    if (pkt[2] & 0x80) == 0
+        || ((pkt[2] >> 3) & 0x0f) != 0
+        || (pkt[2] & 0x02) != 0
+        || (pkt[3] & 0x0f) != 0
+    {
+        return None;
+    }
+    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
-    if qdcount == 0 || ancount == 0 {
+    if qdcount != 1 || ancount == 0 {
         return None;
     }
     let mut off = 12usize;
@@ -1415,37 +1729,39 @@ fn parse_dns_a_records(pkt: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
     if off > pkt.len() {
         return None;
     }
-    for _ in 1..qdcount {
-        let _ = decode_dns_name(pkt, &mut off)?;
-        off = off.checked_add(4)?;
-        if off > pkt.len() {
-            return None;
-        }
-    }
-    let mut ips = Vec::new();
+    let mut allowed_owners: HashSet<String> = HashSet::new();
+    allowed_owners.insert(qname.clone());
+    let mut records = Vec::new();
     for _ in 0..ancount {
-        let _ = decode_dns_name(pkt, &mut off)?;
-        if off + 10 > pkt.len() {
+        let owner = decode_dns_name(pkt, &mut off)?;
+        if off.checked_add(10)? > pkt.len() {
             break;
         }
         let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
         let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
         let rdlen = usize::from(u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]));
         off += 10;
-        if off + rdlen > pkt.len() {
+        let rdata_end = off.checked_add(rdlen)?;
+        if rdata_end > pkt.len() {
             break;
         }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            ips.push(Ipv4Addr::new(
-                pkt[off],
-                pkt[off + 1],
-                pkt[off + 2],
-                pkt[off + 3],
-            ));
+        if rclass == 1 && allowed_owners.contains(&owner) {
+            if rtype == 5 {
+                let mut cname_off = off;
+                if let Some(target) = decode_dns_name(pkt, &mut cname_off) {
+                    allowed_owners.insert(target);
+                }
+            } else if rtype == 1 && rdlen == 4 {
+                records.push((
+                    Ipv4Addr::new(pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]),
+                    ttl,
+                ));
+            }
         }
-        off += rdlen;
+        off = rdata_end;
     }
-    Some((qname, ips))
+    Some((txid, qname, records))
 }
 
 fn sum_16bit_words(data: &[u8]) -> u32 {
@@ -1486,7 +1802,17 @@ fn build_udp_segment(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let len = (8 + payload.len()) as u16;
+    build_udp_segment_opt(src_ip, dst_ip, src_port, dst_port, payload).unwrap_or_default()
+}
+
+fn build_udp_segment_opt(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let len = u16::try_from(8usize.checked_add(payload.len())?).ok()?;
     let mut seg = Vec::with_capacity(usize::from(len));
     seg.extend_from_slice(&src_port.to_be_bytes());
     seg.extend_from_slice(&dst_port.to_be_bytes());
@@ -1496,7 +1822,7 @@ fn build_udp_segment(
     let csum = transport_checksum(src_ip, dst_ip, IP_PROTO_UDP, &seg);
     let final_csum = if csum == 0 { 0xffff } else { csum };
     seg[6..8].copy_from_slice(&final_csum.to_be_bytes());
-    seg
+    Some(seg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1735,6 +2061,8 @@ mod tests {
                 guest_window: 65535,
                 host_eof: false,
                 fin_sent_to_guest: false,
+                guest_fin_seen: false,
+                wr_shutdown_sent: false,
                 to_host: VecDeque::new(),
                 last_active: Instant::now(),
             },
@@ -1798,24 +2126,35 @@ mod tests {
         assert!(policy.block_private_lan);
 
         let mut nat = NetNat::with_policy(&[], policy).unwrap();
-        // DNS to 10.0.2.3:53 is always allowed.
-        assert!(nat.is_egress_allowed(DNS_IP, 53));
+        // UDP:53 is allowed for filtered queries; TCP:53 is blocked unless DNS_IP is explicit.
+        assert!(nat.is_egress_allowed_proto(DNS_IP, 53, false));
+        assert!(!nat.is_egress_allowed_proto(DNS_IP, 53, true));
         // Explicit IP and CIDR allowed.
         assert!(nat.is_egress_allowed(Ipv4Addr::new(1, 1, 1, 1), 443));
         assert!(nat.is_egress_allowed(Ipv4Addr::new(203, 0, 113, 42), 80));
-        // Private LAN and cloud metadata blocked.
+        // Private LAN, benchmarking, reserved, and cloud metadata blocked.
         assert!(!nat.is_egress_allowed(Ipv4Addr::new(169, 254, 169, 254), 80));
         assert!(!nat.is_egress_allowed(Ipv4Addr::new(192, 168, 1, 10), 80));
+        assert!(!nat.is_egress_allowed(Ipv4Addr::new(198, 18, 0, 1), 80));
+        assert!(!nat.is_egress_allowed(Ipv4Addr::new(240, 0, 0, 1), 80));
         assert!(!nat.is_egress_allowed(Ipv4Addr::new(127, 0, 0, 1), 8080));
         assert!(!nat.is_egress_allowed(GATEWAY_IP, 8080));
         // Unlisted public IP blocked until DNS resolves an allowed domain to it.
         let gh_ip = Ipv4Addr::new(140, 82, 114, 4);
+        let spoof_ip = Ipv4Addr::new(198, 51, 100, 9);
         assert!(!nat.is_egress_allowed(gh_ip, 443));
 
-        // Synthesize DNS A response for api.github.com -> 140.82.114.4 + rebinding attempt 169.254.169.254.
+        // 0.0.0.0/0 must not bypass private/metadata protection.
+        let broad = NetPolicy::from_allowlist(&["0.0.0.0/0".to_owned()]).unwrap();
+        let nat_broad = NetNat::with_policy(&[], broad).unwrap();
+        assert!(!nat_broad.is_egress_allowed(Ipv4Addr::new(169, 254, 169, 254), 80));
+        assert!(nat_broad.is_egress_allowed(Ipv4Addr::new(8, 8, 8, 8), 53));
+
+        // Synthesize DNS A response for api.github.com -> 140.82.114.4 + rebinding attempt 169.254.169.254
+        // + piggybacked unrelated owner evil.example -> 198.51.100.9 (must be ignored).
         let mut dns = vec![
             0x12, 0x34, 0x81, 0x80, // id, QR=1, NOERROR
-            0x00, 0x01, 0x00, 0x02, // qdcount=1, ancount=2
+            0x00, 0x01, 0x00, 0x03, // qdcount=1, ancount=3
             0x00, 0x00, 0x00, 0x00,
         ];
         // question: api.github.com
@@ -1829,9 +2168,26 @@ mod tests {
         dns.extend_from_slice(&[
             0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 169, 254, 169, 254,
         ]);
+        // answer 3: unrelated owner evil.example -> 198.51.100.9
+        dns.extend_from_slice(&[
+            4, b'e', b'v', b'i', b'l', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,
+            0, 0, 0, 60, 0, 4, 198, 51, 100, 9,
+        ]);
 
-        nat.snoop_dns_response(&dns);
+        // Without a matching pending query, response must be ignored.
+        let mut pending = VecDeque::new();
+        nat.snoop_dns_response(&dns, &mut pending);
+        assert!(!nat.is_egress_allowed(gh_ip, 443));
+
+        pending.push_back(PendingDnsQuery {
+            txid: 0x1234,
+            qname: "api.github.com".to_owned(),
+            expires_at: Instant::now() + PENDING_DNS_TTL,
+        });
+        nat.snoop_dns_response(&dns, &mut pending);
         assert!(nat.is_egress_allowed(gh_ip, 443));
+        assert!(!nat.is_egress_allowed(spoof_ip, 443));
         assert!(!nat.is_egress_allowed(Ipv4Addr::new(169, 254, 169, 254), 80));
+        assert!(pending.is_empty());
     }
 }

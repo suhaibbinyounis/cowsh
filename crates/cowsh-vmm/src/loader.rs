@@ -32,6 +32,12 @@ impl Arm64ImageHeader {
         let raw_text_offset = u64::from_le_bytes(image[0x08..0x10].try_into().unwrap());
         let image_size = u64::from_le_bytes(image[0x10..0x18].try_into().unwrap());
         let flags = u64::from_le_bytes(image[0x18..0x20].try_into().unwrap());
+        if flags & 1 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "big-endian ARM64 kernel Images are unsupported",
+            ));
+        }
         let text_offset = if image_size == 0 {
             0x8_0000
         } else {

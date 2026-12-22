@@ -53,8 +53,8 @@ fn app_add_bundle_launch_mounts_home_and_rewrites_host_paths() {
     let work =
         std::env::temp_dir().join(format!("cowsh-m5-app-e2e-{}-{nanos}", std::process::id()));
     let _cleanup = TempDirCleanup(work.clone());
-    let cowsh_home = work.join("cowsh-home");
     let fake_home = work.join("user-home");
+    let cowsh_home = fake_home.join(".cowsh");
     let apps_dir = work.join("Applications");
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&apps_dir).unwrap();

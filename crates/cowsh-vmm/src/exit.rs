@@ -32,6 +32,7 @@ const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 const PSCI_FEATURES: u64 = 0x8400_000a;
 const PSCI_NOT_SUPPORTED: u64 = u64::MAX;
+const PSCI_INVALID_PARAMETERS: u64 = (-2i64) as u64;
 
 const VTIMER_PPI_BIT: u64 = 1 << 27;
 
@@ -42,6 +43,7 @@ pub struct MmioAccess {
     pub target_register: u8,
     pub is_write: bool,
     pub sign_extend: bool,
+    pub sf: bool,
 }
 
 impl MmioAccess {
@@ -61,6 +63,7 @@ impl MmioAccess {
             target_register: ((syndrome >> 16) & 0x1f) as u8,
             is_write: syndrome & (1 << 6) != 0,
             sign_extend: syndrome & (1 << 21) != 0,
+            sf: syndrome & (1 << 15) != 0,
         })
     }
 }
@@ -167,12 +170,18 @@ pub fn handle_exit(
                     dev.sync_irqs(gic).map_err(io::Error::other)?;
                     if dev.uart1.take_freeze_requested() {
                         dev.vsock.flush_outputs();
-                        let _ = dev.blk.flush_backing();
+                        if let Err(err) = dev.blk.flush_backing() {
+                            eprintln!("cowsh: virtio-blk flush error on freeze: {err}");
+                            return Err(err);
+                        }
                         return Ok(Some(RunExit::Freeze));
                     }
                     if let Some(code) = dev.vsock.exit_code() {
                         dev.vsock.flush_outputs();
-                        let _ = dev.blk.flush_backing();
+                        if let Err(err) = dev.blk.flush_backing() {
+                            eprintln!("cowsh: virtio-blk flush error on shutdown: {err}");
+                            return Err(err);
+                        }
                         if warm_setup_active && code == 0 {
                             dev.vsock.clear_exit_code();
                         } else {
@@ -206,15 +215,25 @@ pub fn handle_exit(
                             }
                         }
                         PSCI_CPU_ON_32 | PSCI_CPU_ON_64 => {
-                            let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
-                            let entry = vcpu.get_reg(Reg::X2).map_err(io::Error::other)?;
-                            let ctx = vcpu.get_reg(Reg::X3).map_err(io::Error::other)?;
+                            let is_32 = function_id == PSCI_CPU_ON_32;
+                            let mask = if is_32 { 0xffff_ffff } else { u64::MAX };
+                            let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)? & mask;
+                            let entry = vcpu.get_reg(Reg::X2).map_err(io::Error::other)? & mask;
+                            let ctx = vcpu.get_reg(Reg::X3).map_err(io::Error::other)? & mask;
                             let ret = psci.cpu_on(target, entry, ctx);
                             vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
                         }
                         PSCI_AFFINITY_INFO_32 | PSCI_AFFINITY_INFO_64 => {
-                            let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)?;
-                            let ret = psci.affinity_info(target);
+                            let is_32 = function_id == PSCI_AFFINITY_INFO_32;
+                            let mask = if is_32 { 0xffff_ffff } else { u64::MAX };
+                            let target = vcpu.get_reg(Reg::X1).map_err(io::Error::other)? & mask;
+                            let lowest_affinity_level =
+                                vcpu.get_reg(Reg::X2).map_err(io::Error::other)? & mask;
+                            let ret = if lowest_affinity_level != 0 {
+                                PSCI_INVALID_PARAMETERS
+                            } else {
+                                psci.affinity_info(target)
+                            };
                             vcpu.set_reg(Reg::X0, ret).map_err(io::Error::other)?;
                         }
                         PSCI_MIGRATE_INFO_TYPE => {
@@ -248,7 +267,10 @@ pub fn handle_exit(
                             let mut dev = devices.lock().unwrap();
                             dev.process_virtio(memory)?;
                             dev.vsock.flush_outputs();
-                            let _ = dev.blk.flush_backing();
+                            if let Err(err) = dev.blk.flush_backing() {
+                                eprintln!("cowsh: virtio-blk flush error on system off: {err}");
+                                return Err(err);
+                            }
                             let code = dev
                                 .vsock
                                 .exit_code()
@@ -392,16 +414,16 @@ fn wait_for_wfi_or_timer(
     if (ctl & 0x3) == 0x1 {
         let cval = vcpu.get_sys_reg(sys_reg::CNTV_CVAL_EL0).unwrap_or(0);
         let offset = vcpu.get_vtimer_offset().unwrap_or(0);
-        let guest_now = host_ticks().saturating_sub(offset);
-        if guest_now >= cval {
+        let guest_now = host_ticks().wrapping_sub(offset);
+        let delta = cval.wrapping_sub(guest_now) as i64;
+        if delta <= 0 {
             return;
         }
         let freq = vcpu
             .get_sys_reg(sys_reg::CNTFRQ_EL0)
             .unwrap_or(24_000_000)
             .max(1);
-        let remaining_ns =
-            ((cval - guest_now) as u128).saturating_mul(1_000_000_000) / (freq as u128);
+        let remaining_ns = (delta as u64 as u128).saturating_mul(1_000_000_000) / (freq as u128);
         let cap_ns = u128::from(wfi_wait_cap_ns(is_smp, consecutive_wfi, true));
         let wait = Duration::from_nanos(remaining_ns.min(cap_ns) as u64);
         if !wait.is_zero() {
@@ -470,7 +492,7 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
             ));
         };
         if let Some(reg) = reg {
-            let value = if access.sign_extend && access.width < 8 {
+            let mut value = if access.sign_extend && access.width < 8 {
                 let shift = 64 - access.width * 8;
                 (((value << shift) as i64) >> shift) as u64
             } else if access.width < 8 {
@@ -478,6 +500,9 @@ fn emulate_mmio(access: MmioAccess, vcpu: &Vcpu, devices: &mut DeviceBus) -> io:
             } else {
                 value
             };
+            if !access.sf {
+                value &= 0xffff_ffff;
+            }
             vcpu.set_reg(reg, value).map_err(io::Error::other)?;
         }
     }
@@ -503,12 +528,18 @@ mod tests {
 
     #[test]
     fn decodes_valid_mmio_syndrome() {
-        // ISV=1 (bit 24), SAS=2 (4 bytes, bits 23:22=10), SRT=3 (bits 20:16), WNR=1 (bit 6)
-        let syndrome = (1u64 << 24) | (2u64 << 22) | (3u64 << 16) | (1u64 << 6);
+        // ISV=1 (bit 24), SAS=2 (4 bytes, bits 23:22=10), SRT=3 (bits 20:16), SF=1 (bit 15), WNR=1 (bit 6)
+        let syndrome = (1u64 << 24) | (2u64 << 22) | (3u64 << 16) | (1u64 << 15) | (1u64 << 6);
         let access = MmioAccess::decode(syndrome, crate::layout::UART0_BASE).unwrap();
         assert_eq!(access.width, 4);
         assert_eq!(access.target_register, 3);
         assert!(access.is_write);
+        assert!(access.sf);
+
+        let syndrome_32 = (1u64 << 24) | (1u64 << 21) | (2u64 << 16);
+        let access_32 = MmioAccess::decode(syndrome_32, crate::layout::UART0_BASE).unwrap();
+        assert!(access_32.sign_extend);
+        assert!(!access_32.sf);
     }
 
     #[test]

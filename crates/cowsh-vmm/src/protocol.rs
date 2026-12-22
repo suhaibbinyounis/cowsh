@@ -13,6 +13,9 @@ pub const EXIT_MAGIC: &[u8; 8] = b"COWSHEX1";
 
 pub const VS_FRAME_HDR_SIZE: usize = 5;
 pub const VS_FRAME_MAX_PAYLOAD: usize = 4 * 1024 * 1024;
+pub const MAX_WAKE_PACKET_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_WAKE_ENV_COUNT: usize = 65_536;
+const MAX_STREAM_BUFFER_BYTES: usize = VS_FRAME_HDR_SIZE + VS_FRAME_MAX_PAYLOAD;
 pub const VS_FRAME_WAKE: u8 = 1;
 pub const VS_FRAME_STDIN: u8 = 2;
 pub const VS_FRAME_STDIN_EOF: u8 = 3;
@@ -25,6 +28,11 @@ pub const VS_FRAME_GUI_C2H: u8 = 9;
 pub const VS_FRAME_GUI_H2C: u8 = 10;
 
 pub fn encode_vsock_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() <= VS_FRAME_MAX_PAYLOAD,
+        "vsock frame payload length {} exceeds limit {VS_FRAME_MAX_PAYLOAD}",
+        payload.len()
+    );
     let mut out = Vec::with_capacity(VS_FRAME_HDR_SIZE + payload.len());
     out.push(kind);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -68,7 +76,23 @@ impl VsockStreamDecoder {
             return Ok(());
         }
         self.reset_if_empty();
-        if self.offset >= 4096 {
+        let avail = self.buf.len().saturating_sub(self.offset);
+        if avail
+            .checked_add(data.len())
+            .is_none_or(|n| n > MAX_STREAM_BUFFER_BYTES)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vsock stream buffer exceeds maximum frame size",
+            ));
+        }
+        if self.offset >= 4096
+            || self
+                .buf
+                .len()
+                .checked_add(data.len())
+                .is_none_or(|n| n > MAX_STREAM_BUFFER_BYTES)
+        {
             self.buf.drain(..self.offset);
             self.offset = 0;
         }
@@ -82,11 +106,13 @@ impl VsockStreamDecoder {
         Ok(())
     }
 
+    pub fn push_checked(&mut self, data: &[u8]) -> io::Result<()> {
+        self.append_checked(data)
+    }
+
     pub fn push(&mut self, data: &[u8]) {
-        if !data.is_empty() {
-            self.reset_if_empty();
-            self.buf.extend_from_slice(data);
-        }
+        self.append_checked(data)
+            .expect("vsock stream decoder buffer limit exceeded");
     }
 
     /// Incrementally feeds incoming bytes into the frame stream and invokes `on_frame`
@@ -284,7 +310,18 @@ impl WakePacket {
             ));
         }
         let payload_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let expected_total = 12 + payload_len + 4;
+        if payload_len > MAX_WAKE_PACKET_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WakePacket payload length {payload_len} exceeds limit"),
+            ));
+        }
+        let payload_end = 12usize.checked_add(payload_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WakePacket length overflow")
+        })?;
+        let expected_total = payload_end.checked_add(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WakePacket length overflow")
+        })?;
         if bytes.len() != expected_total {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -295,8 +332,8 @@ impl WakePacket {
             ));
         }
         let expected_crc =
-            u32::from_le_bytes(bytes[12 + payload_len..expected_total].try_into().unwrap());
-        let actual_crc = crc32(&bytes[..12 + payload_len]);
+            u32::from_le_bytes(bytes[payload_end..expected_total].try_into().unwrap());
+        let actual_crc = crc32(&bytes[..payload_end]);
         if expected_crc != actual_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -304,17 +341,20 @@ impl WakePacket {
             ));
         }
 
-        let p = &bytes[12..12 + payload_len];
+        let p = &bytes[12..payload_end];
         let mut cursor = 0usize;
         let read_exact = |c: &mut usize, n: usize| -> io::Result<&[u8]> {
-            if *c + n > p.len() {
+            let end = c.checked_add(n).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "WakePacket offset overflow")
+            })?;
+            if end > p.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "WakePacket truncated payload",
                 ));
             }
-            let slice = &p[*c..*c + n];
-            *c += n;
+            let slice = &p[*c..end];
+            *c = end;
             Ok(slice)
         };
 
@@ -322,6 +362,12 @@ impl WakePacket {
         entropy.copy_from_slice(read_exact(&mut cursor, 64)?);
         let unix_sec = i64::from_le_bytes(read_exact(&mut cursor, 8)?.try_into().unwrap());
         let unix_nsec = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap());
+        if unix_nsec >= 1_000_000_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WakePacket unix_nsec out of range",
+            ));
+        }
         let mode_byte = read_exact(&mut cursor, 1)?[0];
         let net = (mode_byte & WAKE_MODE_NET_BIT) != 0;
         let gui = (mode_byte & WAKE_MODE_GUI_BIT) != 0;
@@ -330,17 +376,54 @@ impl WakePacket {
         let cols = u16::from_le_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
 
         let cmd_len = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap()) as usize;
-        let command = String::from_utf8(read_exact(&mut cursor, cmd_len)?.to_vec())
+        let cmd_slice = read_exact(&mut cursor, cmd_len)?;
+        let mut cmd_buf = Vec::new();
+        cmd_buf.try_reserve(cmd_slice.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "WakePacket command allocation failed",
+            )
+        })?;
+        cmd_buf.extend_from_slice(cmd_slice);
+        let command = String::from_utf8(cmd_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let env_count =
             u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap()) as usize;
-        let mut env = Vec::with_capacity(env_count);
+        let remaining = p.len().saturating_sub(cursor);
+        if env_count > MAX_WAKE_ENV_COUNT || env_count > remaining / 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WakePacket env_count exceeds limit",
+            ));
+        }
+        let mut env = Vec::new();
+        env.try_reserve(env_count).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "WakePacket env allocation failed",
+            )
+        })?;
         for _ in 0..env_count {
             let len = u32::from_le_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap()) as usize;
-            let s = String::from_utf8(read_exact(&mut cursor, len)?.to_vec())
+            let entry_slice = read_exact(&mut cursor, len)?;
+            let mut entry_buf = Vec::new();
+            entry_buf.try_reserve(entry_slice.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "WakePacket env entry allocation failed",
+                )
+            })?;
+            entry_buf.extend_from_slice(entry_slice);
+            let s = String::from_utf8(entry_buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             env.push(s);
+        }
+        if cursor != p.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WakePacket has unexpected trailing bytes",
+            ));
         }
 
         Ok(Self {
@@ -609,5 +692,45 @@ mod tests {
         let err = dec_bad.feed(&bogus_hdr, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(dec_bad.buf.len() <= VS_FRAME_HDR_SIZE);
+    }
+
+    #[test]
+    fn wake_packet_rejects_bad_nsec_trailing_bytes_and_bogus_env_count() {
+        let base = WakePacket {
+            entropy: [0u8; 64],
+            unix_sec: 100,
+            unix_nsec: 0,
+            mode: WakeMode::Exec,
+            net: false,
+            gui: false,
+            rows: 24,
+            cols: 80,
+            command: "true".into(),
+            env: Vec::new(),
+        };
+
+        let mut bad_nsec = base.clone();
+        bad_nsec.unix_nsec = 1_000_000_000;
+        assert!(WakePacket::decode(&bad_nsec.encode()).is_err());
+
+        // Append trailing byte inside payload and recompute length + CRC32.
+        let mut encoded = base.encode();
+        let payload_len = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) + 1;
+        encoded[8..12].copy_from_slice(&payload_len.to_le_bytes());
+        let crc_pos = encoded.len() - 4;
+        encoded.insert(crc_pos, 0xaa);
+        let crc = crc32(&encoded[..encoded.len() - 4]);
+        let end = encoded.len() - 4;
+        encoded[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(WakePacket::decode(&encoded).is_err());
+
+        // Inflate env_count beyond remaining payload bytes.
+        let mut bad_env = base.encode();
+        let env_count_off = bad_env.len() - 8;
+        bad_env[env_count_off..env_count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let crc = crc32(&bad_env[..bad_env.len() - 4]);
+        let end = bad_env.len() - 4;
+        bad_env[end..].copy_from_slice(&crc.to_le_bytes());
+        assert!(WakePacket::decode(&bad_env).is_err());
     }
 }

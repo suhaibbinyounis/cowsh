@@ -146,10 +146,14 @@ impl GuestMemory {
         self.ptr.as_ptr().cast()
     }
 
+    /// Returns a shared slice over all guest RAM.
+    ///
+    /// Callers must ensure no guest vCPU or other host thread mutates this memory concurrently.
     pub fn as_slice(&self) -> &[u8] {
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
     }
 
+    /// Returns a mutable slice over all guest RAM.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.size) }
     }
@@ -164,13 +168,20 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Writes DMA payload or virtqueue ring bytes into guest RAM without emitting a fence.
+    /// Writes DMA payload or virtqueue ring bytes into guest RAM using volatile raw-pointer
+    /// stores without creating a Rust slice alias over live guest RAM or emitting a fence.
     /// Callers batching multiple writes must emit `fence(Ordering::Release)` before publishing
     /// the completion index to the guest.
+    ///
+    /// If `data` somehow aliases the destination guest range, the copy falls back to
+    /// direction-aware volatile byte transfers to avoid overlapping-copy UB.
     pub fn write_dma_relaxed_at_ipa(&self, ipa: u64, data: &[u8]) -> io::Result<()> {
         let off = self.checked_offset(ipa, data.len())?;
+        if data.is_empty() {
+            return Ok(());
+        }
         unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(off), data.len());
+            volatile_write_to_guest(self.ptr.as_ptr().add(off), data.as_ptr(), data.len());
         }
         Ok(())
     }
@@ -184,15 +195,23 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Reads bytes from live guest RAM into `out` using volatile raw-pointer loads without
+    /// creating a Rust `&[u8]` over guest memory. Overlap-safe via direction-aware byte fallback.
     pub fn read_at_ipa(&self, ipa: u64, out: &mut [u8]) -> io::Result<()> {
         let off = self.checked_offset(ipa, out.len())?;
+        if out.is_empty() {
+            return Ok(());
+        }
         unsafe {
-            ptr::copy_nonoverlapping(self.ptr.as_ptr().add(off), out.as_mut_ptr(), out.len());
+            volatile_read_from_guest(self.ptr.as_ptr().add(off), out.as_mut_ptr(), out.len());
         }
         Ok(())
     }
 
     /// Returns a validated host byte slice backing `[ipa, ipa + len)` in guest RAM.
+    ///
+    /// Callers must ensure no guest vCPU or other host thread concurrently mutates the range
+    /// while the returned slice is alive; prefer `read_at_ipa` for live shared buffers.
     pub fn host_slice_at_ipa(&self, ipa: u64, len: usize) -> io::Result<&[u8]> {
         let off = self.checked_offset(ipa, len)?;
         Ok(unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(off), len) })
@@ -249,6 +268,86 @@ fn validate_alignment(base_ipa: u64, size: usize) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn ranges_overlap(a: usize, b: usize, len: usize) -> bool {
+    if a <= b { b - a < len } else { a - b < len }
+}
+
+unsafe fn volatile_copy_overlapping(src: *const u8, dst: *mut u8, len: usize) {
+    if dst.addr() > src.addr() {
+        for i in (0..len).rev() {
+            unsafe {
+                ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+            }
+        }
+    } else {
+        for i in 0..len {
+            unsafe {
+                ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+            }
+        }
+    }
+}
+
+unsafe fn volatile_read_from_guest(src: *const u8, dst: *mut u8, len: usize) {
+    if ranges_overlap(src.addr(), dst.addr(), len) {
+        unsafe {
+            volatile_copy_overlapping(src, dst, len);
+        }
+        return;
+    }
+    let mut off = 0usize;
+    let align_pad = src.align_offset(align_of::<u64>()).min(len);
+    while off < align_pad {
+        unsafe {
+            ptr::write(dst.add(off), ptr::read_volatile(src.add(off)));
+        }
+        off += 1;
+    }
+    while len - off >= size_of::<u64>() {
+        let word = unsafe { ptr::read_volatile(src.add(off).cast::<u64>()) };
+        unsafe {
+            ptr::write_unaligned(dst.add(off).cast::<u64>(), word);
+        }
+        off += size_of::<u64>();
+    }
+    while off < len {
+        unsafe {
+            ptr::write(dst.add(off), ptr::read_volatile(src.add(off)));
+        }
+        off += 1;
+    }
+}
+
+unsafe fn volatile_write_to_guest(dst: *mut u8, src: *const u8, len: usize) {
+    if ranges_overlap(src.addr(), dst.addr(), len) {
+        unsafe {
+            volatile_copy_overlapping(src, dst, len);
+        }
+        return;
+    }
+    let mut off = 0usize;
+    let align_pad = dst.align_offset(align_of::<u64>()).min(len);
+    while off < align_pad {
+        unsafe {
+            ptr::write_volatile(dst.add(off), ptr::read(src.add(off)));
+        }
+        off += 1;
+    }
+    while len - off >= size_of::<u64>() {
+        let word = unsafe { ptr::read_unaligned(src.add(off).cast::<u64>()) };
+        unsafe {
+            ptr::write_volatile(dst.add(off).cast::<u64>(), word);
+        }
+        off += size_of::<u64>();
+    }
+    while off < len {
+        unsafe {
+            ptr::write_volatile(dst.add(off), ptr::read(src.add(off)));
+        }
+        off += 1;
+    }
 }
 
 /// Instantaneous APFS copy-on-write file clone via `clonefile(2)`.

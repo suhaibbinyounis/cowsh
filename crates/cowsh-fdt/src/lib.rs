@@ -29,11 +29,12 @@ impl FdtBuilder {
     }
 
     pub fn begin_node(&mut self, name: &str) {
+        assert_no_nul(name, "FDT node name");
         self.push_struct_u32(FDT_BEGIN_NODE);
         self.struct_buf.extend_from_slice(name.as_bytes());
         self.struct_buf.push(0);
         self.align_struct(4);
-        self.depth += 1;
+        self.depth = self.depth.checked_add(1).expect("FDT node depth overflow");
     }
 
     pub fn end_node(&mut self) {
@@ -43,9 +44,10 @@ impl FdtBuilder {
     }
 
     pub fn prop_bytes(&mut self, name: &str, data: &[u8]) {
+        let len = u32::try_from(data.len()).expect("FDT property length exceeds u32");
         let name_off = self.intern_string(name);
         self.push_struct_u32(FDT_PROP);
-        self.push_struct_u32(data.len() as u32);
+        self.push_struct_u32(len);
         self.push_struct_u32(name_off);
         self.struct_buf.extend_from_slice(data);
         self.align_struct(4);
@@ -80,6 +82,7 @@ impl FdtBuilder {
     }
 
     pub fn prop_str(&mut self, name: &str, val: &str) {
+        assert_no_nul(val, "FDT string property");
         let mut buf = Vec::with_capacity(val.len() + 1);
         buf.extend_from_slice(val.as_bytes());
         buf.push(0);
@@ -89,6 +92,7 @@ impl FdtBuilder {
     pub fn prop_str_list(&mut self, name: &str, vals: &[&str]) {
         let mut buf = Vec::new();
         for s in vals {
+            assert_no_nul(s, "FDT string list entry");
             buf.extend_from_slice(s.as_bytes());
             buf.push(0);
         }
@@ -101,13 +105,31 @@ impl FdtBuilder {
 
         let header_size = 40u32;
         let off_mem_rsvmap = header_size; // 40 is 8-byte aligned
-        let rsv_entries_len = ((self.mem_rsvmap.len() + 1) * 16) as u32;
-        let off_dt_struct = off_mem_rsvmap + rsv_entries_len;
-        let size_dt_struct = self.struct_buf.len() as u32;
-        let off_dt_strings = off_dt_struct + size_dt_struct;
-        let size_dt_strings = self.strings_buf.len() as u32;
-        let unaligned_total = off_dt_strings + size_dt_strings;
-        let totalsize = (unaligned_total + 7) & !7;
+        let rsv_entries_len = u32::try_from(
+            self.mem_rsvmap
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(16))
+                .expect("FDT mem_rsvmap overflow"),
+        )
+        .expect("FDT mem_rsvmap exceeds u32");
+        let off_dt_struct = off_mem_rsvmap
+            .checked_add(rsv_entries_len)
+            .expect("FDT struct offset overflow");
+        let size_dt_struct =
+            u32::try_from(self.struct_buf.len()).expect("FDT struct section exceeds u32");
+        let off_dt_strings = off_dt_struct
+            .checked_add(size_dt_struct)
+            .expect("FDT strings offset overflow");
+        let size_dt_strings =
+            u32::try_from(self.strings_buf.len()).expect("FDT strings section exceeds u32");
+        let unaligned_total = off_dt_strings
+            .checked_add(size_dt_strings)
+            .expect("FDT total size overflow");
+        let totalsize = unaligned_total
+            .checked_add(7)
+            .expect("FDT aligned total size overflow")
+            & !7;
 
         let mut out = Vec::with_capacity(totalsize as usize);
         out.extend_from_slice(&FDT_MAGIC.to_be_bytes());
@@ -147,17 +169,22 @@ impl FdtBuilder {
     }
 
     fn intern_string(&mut self, s: &str) -> u32 {
+        assert_no_nul(s, "FDT property name");
         for (existing, off) in &self.string_offsets {
             if existing == s {
                 return *off;
             }
         }
-        let off = self.strings_buf.len() as u32;
+        let off = u32::try_from(self.strings_buf.len()).expect("FDT strings offset exceeds u32");
         self.strings_buf.extend_from_slice(s.as_bytes());
         self.strings_buf.push(0);
         self.string_offsets.push((s.to_owned(), off));
         off
     }
+}
+
+fn assert_no_nul(value: &str, kind: &str) {
+    assert!(!value.contains('\0'), "{kind} must not contain NUL bytes");
 }
 
 #[cfg(test)]
@@ -179,5 +206,20 @@ mod tests {
         assert_eq!(dtb.len() % 8, 0);
         let version = u32::from_be_bytes(dtb[20..24].try_into().unwrap());
         assert_eq!(version, 17);
+    }
+
+    #[test]
+    #[should_panic(expected = "NUL")]
+    fn rejects_interior_nul_in_node_name() {
+        let mut b = FdtBuilder::new();
+        b.begin_node("bad\0name");
+    }
+
+    #[test]
+    #[should_panic(expected = "NUL")]
+    fn rejects_interior_nul_in_prop_str() {
+        let mut b = FdtBuilder::new();
+        b.begin_node("");
+        b.prop_str("bootargs", "ok\0bad");
     }
 }

@@ -78,7 +78,11 @@ pub fn sha256_reader_hex<R: Read>(reader: &mut R) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let read = reader.read(&mut buf)?;
+        let read = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if read == 0 {
             break;
         }

@@ -1,20 +1,66 @@
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cowsh_vmm::ext4::create_ext4_from_dir;
-use cowsh_vmm::sha256::sha256_file_hex;
+use cowsh_vmm::sha256::{Sha256, sha256_file_hex, sha256_hex};
 use serde_json::Value;
 
-use crate::store::Store;
+use crate::store::{Store, next_temp_nonce, read_regular_file_bounded};
 
 const DOCKER_HUB_REGISTRY: &str = "registry-1.docker.io";
 const MAX_CONCURRENT_LAYER_PULLS: usize = 4;
+const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LAYER_COUNT: usize = 256;
+const MAX_LAYER_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_LAYER_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_LAYER_ENTRIES: usize = 200_000;
+const MAX_TAR_META_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HOSTS_BYTES: u64 = 1024 * 1024;
+const MAX_DOCKER_CONFIG_BYTES: u64 = 1024 * 1024;
+
+struct WorkDirGuard(PathBuf);
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        remove_tree_force(&self.0);
+    }
+}
+
+fn create_private_temp_dir(label: &str) -> io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir();
+    let mut attempt = 0u32;
+    loop {
+        let nonce = next_temp_nonce();
+        let candidate = base.join(format!(
+            "cowsh-{label}-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// Built-in curated Linux distribution preset backed by an official `linux/arm64` OCI image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +189,59 @@ impl OciImageRef {
     }
 }
 
+fn validate_oci_registry(reg: &str) -> bool {
+    if reg.is_empty()
+        || reg.starts_with('.')
+        || reg.ends_with('.')
+        || reg.starts_with(':')
+        || reg.contains("..")
+    {
+        return false;
+    }
+    let (host, port) = if let Some((h, p)) = reg.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        let Ok(port_num) = p.parse::<u16>() else {
+            return false;
+        };
+        if port_num == 0 {
+            return false;
+        }
+        (h, Some(port_num))
+    } else {
+        (reg, None)
+    };
+    let _ = port;
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn validate_oci_repository(repo: &str) -> bool {
+    if repo.is_empty() || repo.starts_with('/') || repo.ends_with('/') {
+        return false;
+    }
+    repo.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+fn validate_oci_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference != "."
+        && reference != ".."
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+}
+
 /// Parses a Docker / OCI image reference (e.g. `alpine:3.20`, `ubuntu:24.04`,
 /// `ghcr.io/org/image:tag`, `quay.io/org/img@sha256:...`).
 pub fn parse_image_ref(raw: &str) -> io::Result<OciImageRef> {
@@ -150,6 +249,10 @@ pub fn parse_image_ref(raw: &str) -> io::Result<OciImageRef> {
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
         || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('%')
+        || trimmed.contains('\\')
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -205,10 +308,13 @@ pub fn parse_image_ref(raw: &str) -> io::Result<OciImageRef> {
         ),
     };
 
-    if repository.is_empty() {
+    if !validate_oci_registry(&registry)
+        || !validate_oci_repository(&repository)
+        || !validate_oci_reference(&reference)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("missing repository in OCI image reference `{raw}`"),
+            format!("invalid OCI image reference `{raw}`"),
         ));
     }
 
@@ -219,44 +325,217 @@ pub fn parse_image_ref(raw: &str) -> io::Result<OciImageRef> {
     })
 }
 
+fn validate_header_token(s: &str) -> io::Result<()> {
+    if s.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing control character in HTTP header value",
+        ));
+    }
+    Ok(())
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 /// Parses an HTTP `WWW-Authenticate: Bearer realm="...",service="...",scope="..."` challenge.
 pub fn parse_www_authenticate_bearer(
     header_value: &str,
 ) -> Option<(String, Option<String>, Option<String>)> {
     let trimmed = header_value.trim();
-    let rest = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))?;
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
     let mut realm = None;
     let mut service = None;
     let mut scope = None;
 
     let mut cur = rest;
     while !cur.is_empty() {
-        cur = cur.trim_start_matches([',', ' ']);
+        cur = cur.trim_start_matches([',', ' ', '\t']);
+        if cur.is_empty() {
+            break;
+        }
         let Some((key, after_eq)) = cur.split_once('=') else {
             break;
         };
         let key = key.trim();
         let (val, next) = if let Some(quoted) = after_eq.strip_prefix('"') {
-            let end = quoted.find('"')?;
-            (&quoted[..end], &quoted[end + 1..])
+            let mut decoded = String::new();
+            let mut chars = quoted.char_indices();
+            let mut closed = false;
+            let mut rest_idx = quoted.len();
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\\' {
+                    let (_, esc) = chars.next()?;
+                    decoded.push(esc);
+                } else if ch == '"' {
+                    rest_idx = idx + 1;
+                    closed = true;
+                    break;
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            (decoded, &quoted[rest_idx..])
         } else {
             match after_eq.find(',') {
-                Some(idx) => (&after_eq[..idx], &after_eq[idx + 1..]),
-                None => (after_eq.trim(), ""),
+                Some(idx) => (after_eq[..idx].trim().to_owned(), &after_eq[idx + 1..]),
+                None => (after_eq.trim().to_owned(), ""),
             }
         };
-        match key {
-            "realm" => realm = Some(val.to_owned()),
-            "service" => service = Some(val.to_owned()),
-            "scope" => scope = Some(val.to_owned()),
-            _ => {}
+        if validate_header_token(&val).is_err() {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("realm") {
+            realm = Some(val);
+        } else if key.eq_ignore_ascii_case("service") {
+            service = Some(val);
+        } else if key.eq_ignore_ascii_case("scope") {
+            scope = Some(val);
         }
         cur = next;
     }
 
     realm.map(|r| (r, service, scope))
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_auth_realm_url(realm: &str) -> io::Result<(String, u16)> {
+    if !realm.starts_with("https://") || realm.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing non-HTTPS or malformed OCI bearer auth realm `{realm}`"),
+        ));
+    }
+    let after = &realm["https://".len()..];
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing OCI bearer auth realm with empty host or userinfo",
+        ));
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once(']') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed IPv6 host in OCI bearer auth realm",
+            ));
+        };
+        let port = if tail.is_empty() {
+            443
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid port in auth realm")
+            })?
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed authority in auth realm",
+            ));
+        };
+        (h.to_owned(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid port in auth realm")
+        })?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), 443)
+    };
+    if host.is_empty() || port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid host or port in OCI bearer auth realm",
+        ));
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing local OCI bearer auth realm host `{host}`"),
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_disallowed_ip(ip)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing private/loopback/link-local OCI bearer auth realm `{host}`"),
+        ));
+    }
+    Ok((host, port))
+}
+
+fn resolve_and_pin_realm_host(host: &str, port: u16) -> io::Result<Option<String>> {
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("OCI bearer auth realm `{host}` did not resolve"),
+        ));
+    }
+    for addr in &addrs {
+        if is_disallowed_ip(addr.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing OCI bearer auth realm `{host}` resolving to disallowed IP {}",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(Some(format!("{host}:{port}:{}", addrs[0].ip())))
 }
 
 /// Selects the `linux/arm64` manifest digest from an OCI Image Index or Docker Manifest List v2.
@@ -289,6 +568,45 @@ pub fn select_arm64_manifest_digest(index: &Value) -> Option<String> {
     fallback_arm64
 }
 
+fn is_allowed_layer_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "application/vnd.oci.image.layer.v1.tar"
+            | "application/vnd.oci.image.layer.v1.tar+gzip"
+            | "application/vnd.oci.image.layer.v1.tar+zstd"
+            | "application/vnd.oci.image.layer.nondistributable.v1.tar"
+            | "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
+            | "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd"
+            | "application/vnd.docker.image.rootfs.diff.tar"
+            | "application/vnd.docker.image.rootfs.diff.tar.gzip"
+            | "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip"
+    )
+}
+
+fn verify_bytes_digest(bytes: &[u8], digest: &str, label: &str) -> io::Result<()> {
+    let expected = validate_sha256_digest(digest)?;
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("OCI {label} digest mismatch: expected sha256:{expected}, got sha256:{actual}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Pulls an OCI image (`linux/arm64`) using `store` for the persistent OCI layer cache and packs
+/// its flattened rootfs into a sparse ext4 image.
+pub fn import_oci_image_to_ext4_with_store(
+    store: &Store,
+    image_ref: &str,
+    dest_ext4: &Path,
+    size_bytes: Option<u64>,
+    progress: &mut dyn Write,
+) -> io::Result<(OciImageRef, u64)> {
+    import_oci_image_inner(Some(store), image_ref, dest_ext4, size_bytes, progress)
+}
+
 /// Pulls an OCI image (`linux/arm64`) and packs its flattened rootfs into a sparse ext4 image.
 /// Returns `(parsed_ref, final_disk_size_bytes)`.
 pub fn import_oci_image_to_ext4(
@@ -297,16 +615,27 @@ pub fn import_oci_image_to_ext4(
     size_bytes: Option<u64>,
     progress: &mut dyn Write,
 ) -> io::Result<(OciImageRef, u64)> {
+    let store = Store::open().ok();
+    import_oci_image_inner(store.as_ref(), image_ref, dest_ext4, size_bytes, progress)
+}
+
+fn import_oci_image_inner(
+    store: Option<&Store>,
+    image_ref: &str,
+    dest_ext4: &Path,
+    size_bytes: Option<u64>,
+    progress: &mut dyn Write,
+) -> io::Result<(OciImageRef, u64)> {
     let parsed = parse_image_ref(image_ref)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("cowsh-oci-{}-{nanos}", std::process::id()));
+    if parsed.reference.starts_with("sha256:") {
+        validate_sha256_digest(&parsed.reference)?;
+    }
+    let work_dir = create_private_temp_dir("oci")?;
+    let _work_guard = WorkDirGuard(work_dir.clone());
     let rootfs_dir = work_dir.join("rootfs");
     let blobs_dir = work_dir.join("blobs");
-    fs::create_dir_all(&rootfs_dir)?;
-    fs::create_dir_all(&blobs_dir)?;
+    DirBuilder::new().mode(0o700).create(&rootfs_dir)?;
+    DirBuilder::new().mode(0o700).create(&blobs_dir)?;
 
     let res = (|| -> io::Result<u64> {
         let _ = writeln!(progress, "Resolving OCI image {}...", parsed.display_ref());
@@ -315,7 +644,13 @@ pub fn import_oci_image_to_ext4(
             "https://{}/v2/{}/manifests/{}",
             parsed.registry, parsed.repository, parsed.reference
         );
-        let mut manifest_json = fetch_json_with_auth(&manifest_url, auth.as_ref())?;
+        let manifest_bytes =
+            fetch_json_bytes_with_auth(&manifest_url, auth.as_ref(), MAX_JSON_BYTES)?;
+        if parsed.reference.starts_with("sha256:") {
+            verify_bytes_digest(&manifest_bytes, &parsed.reference, "manifest")?;
+        }
+        let mut manifest_json: Value = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         // If this is a multi-arch index / manifest list, resolve the linux/arm64 manifest.
         if manifest_json.get("manifests").is_some() {
@@ -334,7 +669,72 @@ pub fn import_oci_image_to_ext4(
                 "https://{}/v2/{}/manifests/{digest}",
                 parsed.registry, parsed.repository
             );
-            manifest_json = fetch_json_with_auth(&arch_url, auth.as_ref())?;
+            let arch_bytes = fetch_json_bytes_with_auth(&arch_url, auth.as_ref(), MAX_JSON_BYTES)?;
+            verify_bytes_digest(&arch_bytes, &digest, "linux/arm64 manifest")?;
+            manifest_json = serde_json::from_slice(&arch_bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+
+        // Validate image config digest and confirm os=linux, architecture=arm64.
+        let config_desc = manifest_json
+            .get("config")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "OCI manifest for `{}` is missing config descriptor",
+                        parsed.display_ref()
+                    ),
+                )
+            })?;
+        let config_digest = config_desc
+            .get("digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "config missing digest"))?;
+        validate_sha256_digest(config_digest)?;
+        let config_size = config_desc.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if config_size > MAX_CONFIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("OCI image config exceeds {MAX_CONFIG_BYTES} bytes"),
+            ));
+        }
+        let config_limit = if config_size > 0 {
+            config_size
+        } else {
+            MAX_CONFIG_BYTES
+        };
+        let config_url = format!(
+            "https://{}/v2/{}/blobs/{config_digest}",
+            parsed.registry, parsed.repository
+        );
+        let config_bytes = fetch_json_bytes_with_auth(&config_url, auth.as_ref(), config_limit)?;
+        if config_size > 0 && config_bytes.len() as u64 != config_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "OCI config size mismatch: expected {config_size}, got {}",
+                    config_bytes.len()
+                ),
+            ));
+        }
+        verify_bytes_digest(&config_bytes, config_digest, "image config")?;
+        let config_json: Value = serde_json::from_slice(&config_bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let cfg_os = config_json.get("os").and_then(Value::as_str).unwrap_or("");
+        let cfg_arch = config_json
+            .get("architecture")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if cfg_os != "linux" || cfg_arch != "arm64" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "OCI image `{}` config platform is {cfg_os}/{cfg_arch} (expected linux/arm64)",
+                    parsed.display_ref()
+                ),
+            ));
         }
 
         let layers = manifest_json
@@ -349,6 +749,15 @@ pub fn import_oci_image_to_ext4(
                     ),
                 )
             })?;
+        if layers.len() > MAX_LAYER_COUNT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "OCI manifest has too many layers ({} > {MAX_LAYER_COUNT})",
+                    layers.len()
+                ),
+            ));
+        }
 
         struct LayerSpec {
             digest: String,
@@ -361,7 +770,27 @@ pub fn import_oci_image_to_ext4(
                 io::Error::new(io::ErrorKind::InvalidData, "layer missing digest")
             })?;
             validate_sha256_digest(digest)?;
+            let media_type = layer
+                .get("mediaType")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "layer missing mediaType")
+                })?;
+            if !is_allowed_layer_media_type(media_type) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported OCI layer mediaType `{media_type}`"),
+                ));
+            }
             let size = layer.get("size").and_then(Value::as_u64).unwrap_or(0);
+            if size > MAX_LAYER_BLOB_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "OCI layer {digest} exceeds maximum size ({size} > {MAX_LAYER_BLOB_BYTES})"
+                    ),
+                ));
+            }
             let url = format!(
                 "https://{}/v2/{}/blobs/{digest}",
                 parsed.registry, parsed.repository
@@ -373,11 +802,12 @@ pub fn import_oci_image_to_ext4(
             });
         }
 
-        let (cache_dir, persistent_cache) = resolve_oci_cache_dir(&blobs_dir);
+        let (cache_dir, persistent_cache) = resolve_oci_cache_dir(store, &blobs_dir);
         type LayerFetchSlot = Option<io::Result<(PathBuf, bool)>>;
         let results: Mutex<Vec<LayerFetchSlot>> =
             Mutex::new((0..layer_specs.len()).map(|_| None).collect());
         let next_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
         let worker_count = layer_specs.len().clamp(1, MAX_CONCURRENT_LAYER_PULLS);
 
         thread::scope(|scope| {
@@ -387,14 +817,22 @@ pub fn import_oci_image_to_ext4(
                 let auth_ref = auth.as_ref();
                 let next = &next_idx;
                 let out = &results;
+                let abort_ref = &abort;
                 scope.spawn(move || {
                     loop {
+                        if abort_ref.load(Ordering::Acquire) {
+                            break;
+                        }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
                         if idx >= specs.len() {
                             break;
                         }
                         let spec = &specs[idx];
-                        let res = ensure_cached_blob(cache, &spec.url, auth_ref, &spec.digest);
+                        let res =
+                            ensure_cached_blob(cache, &spec.url, auth_ref, &spec.digest, spec.size);
+                        if res.is_err() {
+                            abort_ref.store(true, Ordering::Release);
+                        }
                         if let Ok(mut guard) = out.lock() {
                             guard[idx] = Some(res);
                         }
@@ -407,10 +845,14 @@ pub fn import_oci_image_to_ext4(
             .into_inner()
             .map_err(|_| io::Error::other("OCI layer download state poisoned"))?;
         let mut resolved_blobs = Vec::with_capacity(layer_specs.len());
+        let mut blob_refcounts: HashMap<PathBuf, usize> = HashMap::new();
         for (idx, item) in fetched.into_iter().enumerate() {
             let (blob_path, was_cached) = item.ok_or_else(|| {
-                io::Error::other(format!("missing download result for OCI layer {idx}"))
+                io::Error::other(format!(
+                    "aborted or missing download result for OCI layer {idx}"
+                ))
             })??;
+            *blob_refcounts.entry(blob_path.clone()).or_insert(0) += 1;
             resolved_blobs.push((blob_path, was_cached));
         }
 
@@ -427,8 +869,11 @@ pub fn import_oci_image_to_ext4(
                 spec.digest
             );
             apply_oci_whiteouts_and_extract_layer(&blob_path, &rootfs_dir)?;
-            if !persistent_cache {
-                let _ = fs::remove_file(&blob_path);
+            if !persistent_cache && let Some(count) = blob_refcounts.get_mut(&blob_path) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    let _ = fs::remove_file(&blob_path);
+                }
             }
         }
 
@@ -441,7 +886,6 @@ pub fn import_oci_image_to_ext4(
         create_ext4_from_dir(dest_ext4, &rootfs_dir, size_bytes)
     })();
 
-    remove_tree_force(&work_dir);
     res.map(|final_size| (parsed, final_size))
 }
 
@@ -478,8 +922,7 @@ pub fn verify_blob_digest(blob_path: &Path, digest: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_tree_force(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn remove_tree_force(root: &Path) {
     fn make_dirs_writable(dir: &Path) {
         if let Ok(meta) = fs::symlink_metadata(dir) {
             if !meta.file_type().is_dir() {
@@ -663,116 +1106,273 @@ fn load_docker_basic_auth_from_config(
 
 fn load_docker_basic_auth(registry: &str) -> Option<String> {
     let path = docker_config_path()?;
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_regular_file_bounded(&path, MAX_DOCKER_CONFIG_BYTES).ok()?;
     let config: Value = serde_json::from_slice(&bytes).ok()?;
-    load_docker_basic_auth_from_config(&config, registry, true)
+    let b64 = load_docker_basic_auth_from_config(&config, registry, true)?;
+    validate_header_token(&b64).ok()?;
+    Some(b64)
+}
+
+fn escape_curl_config_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn read_stream_bounded<R: Read>(mut reader: R, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut exceeded = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if (out.len() as u64).saturating_add(n as u64) > max_bytes {
+                    exceeded = true;
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((out, exceeded))
+}
+
+fn run_curl_capture(
+    extra_args: &[String],
+    config_stdin: &str,
+    max_stdout: u64,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "5",
+        "--max-time",
+        "120",
+        "--config",
+        "-",
+    ])
+    .args(extra_args)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let cfg = config_stdin.as_bytes().to_vec();
+
+    let (out_res, err_bytes) = thread::scope(|s| {
+        let in_handle = stdin.map(|mut w| {
+            s.spawn(move || {
+                let _ = w.write_all(&cfg);
+                drop(w);
+            })
+        });
+        let err_handle = s.spawn(move || -> Vec<u8> {
+            if let Some(r) = stderr {
+                read_stream_bounded(r, 64 * 1024)
+                    .map(|(b, _)| b)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        });
+        let out_res = if let Some(r) = stdout {
+            read_stream_bounded(r, max_stdout)
+        } else {
+            Ok((Vec::new(), false))
+        };
+        if matches!(out_res, Ok((_, true))) {
+            let _ = child.kill();
+        }
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
+        let err_b = err_handle.join().unwrap_or_default();
+        (out_res, err_b)
+    });
+
+    let status = child.wait()?;
+    let (out_bytes, exceeded) = out_res?;
+    if exceeded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HTTP response exceeded {max_stdout} bytes"),
+        ));
+    }
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "curl failed ({status}): {}",
+            String::from_utf8_lossy(&err_bytes).trim()
+        )));
+    }
+    Ok((out_bytes, err_bytes))
+}
+
+fn parse_final_http_response(raw_headers: &str) -> (Option<u16>, Option<String>) {
+    let mut status_code = None;
+    let mut www_auth = None;
+    for line in raw_headers.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("HTTP/") {
+            status_code = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok());
+            www_auth = None;
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("www-authenticate")
+        {
+            www_auth = Some(v.trim().to_owned());
+        }
+    }
+    (status_code, www_auth)
 }
 
 fn fetch_registry_auth(parsed: &OciImageRef) -> io::Result<Option<RegistryAuth>> {
-    let basic_auth = load_docker_basic_auth(&parsed.registry);
     let ping_url = format!(
         "https://{}/v2/{}/manifests/{}",
         parsed.registry, parsed.repository, parsed.reference
     );
-    let output = Command::new("curl")
-        .args([
-            "-sS",
-            "-D",
-            "-",
-            "-o",
-            "/dev/null",
-            "-H",
-            &format!("Accept: {ACCEPT_MANIFEST_HEADERS}"),
-            "--",
-            &ping_url,
-        ])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "curl registry probe failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+    let config = format!(
+        "header = \"{}\"\n",
+        escape_curl_config_value(&format!("Accept: {ACCEPT_MANIFEST_HEADERS}"))
+    );
+    let args = vec![
+        "-sS".to_owned(),
+        "-D".to_owned(),
+        "-".to_owned(),
+        "-o".to_owned(),
+        "/dev/null".to_owned(),
+        "--max-filesize".to_owned(),
+        MAX_JSON_BYTES.to_string(),
+        "--".to_owned(),
+        ping_url,
+    ];
+    let (header_bytes, _) = run_curl_capture(&args, &config, 256 * 1024)?;
+    let headers = String::from_utf8_lossy(&header_bytes);
+    let (status_code, auth_header) = parse_final_http_response(&headers);
+
+    // Only forward registry Basic credentials when explicitly challenged with HTTP 401.
+    if status_code != Some(401) {
+        return Ok(None);
     }
-    let headers = String::from_utf8_lossy(&output.stdout);
-    let auth_header = headers.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        if k.trim().eq_ignore_ascii_case("www-authenticate") {
-            Some(v.trim().to_owned())
-        } else {
-            None
-        }
-    });
+    let basic_auth = load_docker_basic_auth(&parsed.registry);
     let Some(challenge) = auth_header else {
-        return Ok(basic_auth.map(RegistryAuth::Basic));
+        return Ok(None);
     };
-    let Some((realm, service, scope)) = parse_www_authenticate_bearer(&challenge) else {
+    if challenge.len() >= 5 && challenge[..5].eq_ignore_ascii_case("basic") {
         return Ok(basic_auth.map(RegistryAuth::Basic));
-    };
-    if !realm.starts_with("https://") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("refusing non-HTTPS OCI bearer auth realm `{realm}`"),
-        ));
     }
+    let Some((realm, service, scope)) = parse_www_authenticate_bearer(&challenge) else {
+        return Ok(None);
+    };
+    let (realm_host, realm_port) = validate_auth_realm_url(&realm)?;
+    let pin = resolve_and_pin_realm_host(&realm_host, realm_port)?;
 
     let mut token_url = realm;
     let mut sep = if token_url.contains('?') { '&' } else { '?' };
     if let Some(svc) = service {
         token_url.push(sep);
         token_url.push_str("service=");
-        token_url.push_str(&svc);
+        token_url.push_str(&percent_encode_query_value(&svc));
         sep = '&';
     }
     let scope_val = scope.unwrap_or_else(|| format!("repository:{}:pull", parsed.repository));
     token_url.push(sep);
     token_url.push_str("scope=");
-    token_url.push_str(&scope_val);
+    token_url.push_str(&percent_encode_query_value(&scope_val));
 
-    let mut tok_cmd = Command::new("curl");
-    tok_cmd.args(["-fsSL"]);
+    let mut tok_cfg = String::new();
     if let Some(ref b64) = basic_auth {
-        tok_cmd.args(["-H", &format!("Authorization: Basic {b64}")]);
+        validate_header_token(b64)?;
+        tok_cfg.push_str(&format!(
+            "header = \"Authorization: Basic {}\"\n",
+            escape_curl_config_value(b64)
+        ));
     }
-    tok_cmd.args(["--", &token_url]);
-    let tok_out = tok_cmd.output()?;
-    if !tok_out.status.success() {
-        return Err(io::Error::other(format!(
-            "failed to obtain OCI bearer token: {}",
-            String::from_utf8_lossy(&tok_out.stderr).trim()
-        )));
+    let mut tok_args = vec![
+        "-fsSL".to_owned(),
+        "--max-filesize".to_owned(),
+        MAX_JSON_BYTES.to_string(),
+    ];
+    if let Some(p) = pin {
+        tok_args.push("--resolve".to_owned());
+        tok_args.push(p);
     }
-    let body: Value = serde_json::from_slice(&tok_out.stdout)
+    tok_args.push("--".to_owned());
+    tok_args.push(token_url);
+    let (tok_stdout, _) = run_curl_capture(&tok_args, &tok_cfg, MAX_JSON_BYTES)?;
+    let body: Value = serde_json::from_slice(&tok_stdout)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let token = body
         .get("token")
         .or_else(|| body.get("access_token"))
-        .and_then(Value::as_str)
-        .map(|t| RegistryAuth::Bearer(t.to_owned()));
-    Ok(token)
+        .and_then(Value::as_str);
+    match token {
+        Some(t) => {
+            validate_header_token(t)?;
+            Ok(Some(RegistryAuth::Bearer(t.to_owned())))
+        }
+        None => Ok(None),
+    }
 }
 
-fn fetch_json_with_auth(url: &str, auth: Option<&RegistryAuth>) -> io::Result<Value> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "-H", &format!("Accept: {ACCEPT_MANIFEST_HEADERS}")]);
+fn fetch_json_bytes_with_auth(
+    url: &str,
+    auth: Option<&RegistryAuth>,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    let mut config = format!(
+        "header = \"{}\"\n",
+        escape_curl_config_value(&format!("Accept: {ACCEPT_MANIFEST_HEADERS}"))
+    );
     if let Some(a) = auth {
-        cmd.args(["-H", &a.header_value()]);
+        let hv = a.header_value();
+        validate_header_token(&hv)?;
+        config.push_str(&format!("header = \"{}\"\n", escape_curl_config_value(&hv)));
     }
-    cmd.arg("--").arg(url);
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "failed to fetch OCI manifest from {url}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let args = vec![
+        "-fsSL".to_owned(),
+        "--max-filesize".to_owned(),
+        max_bytes.to_string(),
+        "--".to_owned(),
+        url.to_owned(),
+    ];
+    let (stdout, _) = run_curl_capture(&args, &config, max_bytes)?;
+    Ok(stdout)
 }
 
-fn resolve_oci_cache_dir(fallback_dir: &Path) -> (PathBuf, bool) {
-    if let Ok(store) = Store::open() {
-        let dir = store.oci_cache_dir();
-        if fs::create_dir_all(&dir).is_ok() {
+fn resolve_oci_cache_dir(store: Option<&Store>, fallback_dir: &Path) -> (PathBuf, bool) {
+    if let Some(st) = store {
+        let dir = st.oci_cache_dir();
+        let ok = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta.file_type().is_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                DirBuilder::new().mode(0o700).create(&dir).is_ok()
+            }
+            Err(_) => false,
+        };
+        if ok {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             return (dir, true);
         }
     }
@@ -790,23 +1390,65 @@ fn ensure_cached_blob(
     url: &str,
     auth: Option<&RegistryAuth>,
     digest: &str,
+    expected_size: u64,
 ) -> io::Result<(PathBuf, bool)> {
     let hex = validate_sha256_digest(digest)?;
     let final_path = cache_dir.join(format!("{hex}.blob"));
-    if final_path.is_file() {
-        if verify_blob_digest(&final_path, digest).is_ok() {
-            return Ok((final_path, true));
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let size_ok = expected_size == 0 || meta.len() == expected_size;
+            if size_ok && verify_blob_digest_nofollow(&final_path, digest).is_ok() {
+                return Ok((final_path, true));
+            }
+            let _ = fs::remove_file(&final_path);
         }
-        let _ = fs::remove_file(&final_path);
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "refusing symlink or non-regular cache entry {}",
+                    final_path.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp_path = cache_dir.join(format!(".{hex}.tmp-{}-{nanos}", std::process::id()));
-    if let Err(err) =
-        download_blob(url, auth, &tmp_path).and_then(|()| verify_blob_digest(&tmp_path, digest))
-    {
+    let mut attempt = 0u32;
+    let (tmp_path, mut tmp_file) = loop {
+        let nonce = next_temp_nonce();
+        let candidate =
+            cache_dir.join(format!(".{hex}.tmp-{}-{nanos}-{nonce}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let limit = if expected_size > 0 {
+        expected_size.min(MAX_LAYER_BLOB_BYTES)
+    } else {
+        MAX_LAYER_BLOB_BYTES
+    };
+    let dl_res = download_blob_streaming(url, auth, &mut tmp_file, digest, expected_size, limit)
+        .and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(err) = dl_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -814,21 +1456,652 @@ fn ensure_cached_blob(
     Ok((final_path, false))
 }
 
-fn download_blob(url: &str, auth: Option<&RegistryAuth>, dest: &Path) -> io::Result<()> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL"]);
-    if let Some(a) = auth {
-        cmd.args(["-H", &a.header_value()]);
+fn verify_blob_digest_nofollow(blob_path: &Path, digest: &str) -> io::Result<()> {
+    let expected = validate_sha256_digest(digest)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(blob_path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", blob_path.display()),
+        ));
     }
-    cmd.arg("-o").arg(dest).arg("--").arg(url);
-    let output = cmd.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "failed to download OCI layer blob {url}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+    let actual = cowsh_vmm::sha256::sha256_reader_hex(&mut file)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "OCI layer digest mismatch for {}: expected sha256:{expected}, got sha256:{actual}",
+                blob_path.display()
+            ),
+        ));
     }
     Ok(())
+}
+
+fn download_blob_streaming(
+    url: &str,
+    auth: Option<&RegistryAuth>,
+    dest: &mut File,
+    digest: &str,
+    expected_size: u64,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let expected_hex = validate_sha256_digest(digest)?;
+    let mut config = String::new();
+    if let Some(a) = auth {
+        let hv = a.header_value();
+        validate_header_token(&hv)?;
+        config.push_str(&format!("header = \"{}\"\n", escape_curl_config_value(&hv)));
+    }
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "5",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "--config",
+        "-",
+        "--",
+        url,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let cfg = config.into_bytes();
+
+    let (stream_res, err_bytes) = thread::scope(|s| {
+        let in_handle = stdin.map(|mut w| {
+            s.spawn(move || {
+                let _ = w.write_all(&cfg);
+                drop(w);
+            })
+        });
+        let err_handle = s.spawn(move || -> Vec<u8> {
+            if let Some(r) = stderr {
+                read_stream_bounded(r, 64 * 1024)
+                    .map(|(b, _)| b)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        });
+        let stream_res = (|| -> io::Result<(u64, String)> {
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            if let Some(mut out) = stdout {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = match out.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    };
+                    total = total.checked_add(n as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "layer size overflow")
+                    })?;
+                    if total > max_bytes {
+                        let _ = child.kill();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("OCI layer blob {digest} exceeded {max_bytes} bytes"),
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
+                    dest.write_all(&buf[..n])?;
+                }
+            }
+            Ok((total, hasher.finalize_hex()))
+        })();
+        if let Some(h) = in_handle {
+            let _ = h.join();
+        }
+        let err_b = err_handle.join().unwrap_or_default();
+        (stream_res, err_b)
+    });
+
+    let status = child.wait()?;
+    let (total_bytes, actual_hex) = stream_res?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "failed to download OCI layer blob {url}: {}",
+            String::from_utf8_lossy(&err_bytes).trim()
+        )));
+    }
+    if expected_size > 0 && total_bytes != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "OCI layer blob {digest} size mismatch: expected {expected_size}, got {total_bytes}"
+            ),
+        ));
+    }
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("OCI layer digest mismatch for {digest}: got sha256:{actual_hex}"),
+        ));
+    }
+    Ok(())
+}
+
+fn decompress_to_verified_tar(layer_tar: &Path, verified_tar: &Path) -> io::Result<()> {
+    let mut src = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(layer_tar)?;
+    let meta = src.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("OCI layer {} is not a regular file", layer_tar.display()),
+        ));
+    }
+    let mut magic = [0u8; 4];
+    let n = src.read(&mut magic)?;
+    src.seek(SeekFrom::Start(0))?;
+
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(verified_tar)?;
+
+    let copy_capped = |reader: &mut dyn Read, writer: &mut File| -> io::Result<bool> {
+        let mut total = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let read_n = match reader.read(&mut buf) {
+                Ok(0) => return Ok(false),
+                Ok(k) => k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            total = total.checked_add(read_n as u64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "decompressed size overflow")
+            })?;
+            if total > MAX_LAYER_DECOMPRESSED_BYTES {
+                return Ok(true);
+            }
+            writer.write_all(&buf[..read_n])?;
+        }
+    };
+
+    let decompressor: Option<(&str, &[&str])> = if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        Some(("/usr/bin/gzip", &["-dc"]))
+    } else if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        if Path::new("/opt/homebrew/bin/zstd").is_file() {
+            Some(("/opt/homebrew/bin/zstd", &["-dc"]))
+        } else if Path::new("/usr/local/bin/zstd").is_file() {
+            Some(("/usr/local/bin/zstd", &["-dc"]))
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "zstd OCI layer requires zstd installed at /opt/homebrew/bin/zstd or /usr/local/bin/zstd",
+            ));
+        }
+    } else {
+        None
+    };
+
+    if let Some((bin, args)) = decompressor {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::from(src))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (copy_res, err_bytes) = thread::scope(|s| {
+            let err_handle = s.spawn(move || -> Vec<u8> {
+                if let Some(r) = stderr {
+                    read_stream_bounded(r, 64 * 1024)
+                        .map(|(b, _)| b)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
+            let copy_res = if let Some(mut out) = stdout {
+                copy_capped(&mut out, &mut dst)
+            } else {
+                Ok(false)
+            };
+            if matches!(copy_res, Ok(true)) {
+                let _ = child.kill();
+            }
+            let err_b = err_handle.join().unwrap_or_default();
+            (copy_res, err_b)
+        });
+        let status = child.wait()?;
+        let exceeded = copy_res?;
+        if exceeded {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "OCI layer {} exceeds decompressed cap ({MAX_LAYER_DECOMPRESSED_BYTES} bytes)",
+                    layer_tar.display()
+                ),
+            ));
+        }
+        if !status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed decompressing OCI layer {}: {}",
+                    layer_tar.display(),
+                    String::from_utf8_lossy(&err_bytes).trim()
+                ),
+            ));
+        }
+    } else if copy_capped(&mut src, &mut dst)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "OCI layer {} exceeds decompressed cap ({MAX_LAYER_DECOMPRESSED_BYTES} bytes)",
+                layer_tar.display()
+            ),
+        ));
+    }
+    dst.sync_all()?;
+    Ok(())
+}
+
+fn parse_tar_octal(field: &[u8]) -> io::Result<u64> {
+    if field.first().copied() == Some(0x80) {
+        let mut val = 0u64;
+        for &b in &field[1..] {
+            val = val
+                .checked_shl(8)
+                .and_then(|v| v.checked_add(u64::from(b)))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tar size overflow"))?;
+        }
+        return Ok(val);
+    }
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let s = std::str::from_utf8(&field[..end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 tar number"))?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid tar octal `{s}`"),
+        )
+    })
+}
+
+fn verify_tar_header_checksum(hdr: &[u8; 512]) -> bool {
+    let Ok(expected) = parse_tar_octal(&hdr[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum: u64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (i, &b) in hdr.iter().enumerate() {
+        let byte = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned_sum += u64::from(byte);
+        signed_sum += i64::from(byte as i8);
+    }
+    expected == unsigned_sum || (signed_sum >= 0 && expected == signed_sum as u64)
+}
+
+fn tar_cstr(field: &[u8]) -> io::Result<String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end])
+        .map(str::to_owned)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 tar header string"))
+}
+
+fn parse_pax_records(data: &[u8]) -> io::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < data.len() {
+        let rem = &data[off..];
+        let Some(sp) = rem.iter().position(|&b| b == b' ') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed PAX header",
+            ));
+        };
+        let len_str = std::str::from_utf8(&rem[..sp])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid PAX length"))?;
+        let rec_len: usize = len_str
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid PAX length"))?;
+        if rec_len <= sp + 2 || rec_len > rem.len() || rem[rec_len - 1] != b'\n' {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated PAX record",
+            ));
+        }
+        let body = std::str::from_utf8(&rem[sp + 1..rec_len - 1])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 PAX record"))?;
+        let Some((k, v)) = body.split_once('=') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PAX record missing '='",
+            ));
+        };
+        out.push((k.to_owned(), v.to_owned()));
+        off += rec_len;
+    }
+    Ok(out)
+}
+
+fn normalize_tar_entry_path(raw: &str, allow_dot_dir: bool) -> io::Result<String> {
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsafe tar entry path `{raw}`"),
+        ));
+    }
+    if raw.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing absolute tar entry path `{raw}`"),
+        ));
+    }
+    let mut s = raw;
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped;
+    }
+    s = s.trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        if allow_dot_dir {
+            return Ok(".".to_owned());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing empty/dot tar entry path `{raw}`"),
+        ));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(s).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let seg_str = seg.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 tar path segment")
+                })?;
+                parts.push(seg_str);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing traversal tar entry path `{raw}`"),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        if allow_dot_dir {
+            return Ok(".".to_owned());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing empty tar entry path `{raw}`"),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn symlink_escapes_rootfs(norm_link_path: &str, target: &str) -> bool {
+    if target.starts_with('/') {
+        return true;
+    }
+    let mut depth: isize = norm_link_path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.split('/').count() as isize)
+        .unwrap_or(0);
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
+fn validate_and_collect_whiteouts(verified_tar: &Path) -> io::Result<Vec<String>> {
+    let mut file = File::open(verified_tar)?;
+    let mut hdr = [0u8; 512];
+    let mut entries = 0usize;
+    let mut total_payload = 0u64;
+    let mut gnu_long_name: Option<String> = None;
+    let mut gnu_long_link: Option<String> = None;
+    let mut pax_path: Option<String> = None;
+    let mut pax_linkpath: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut whiteouts = Vec::new();
+    let mut external_symlinks: HashSet<String> = HashSet::new();
+
+    let read_exact_or_eof = |f: &mut File, buf: &mut [u8]| -> io::Result<bool> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            match f.read(&mut buf[off..]) {
+                Ok(0) => {
+                    if off == 0 {
+                        return Ok(false);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated tar archive header",
+                    ));
+                }
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    };
+
+    while read_exact_or_eof(&mut file, &mut hdr)? {
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !verify_tar_header_checksum(&hdr) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid tar header checksum",
+            ));
+        }
+        let typeflag = hdr[156];
+        let hdr_size = parse_tar_octal(&hdr[124..136])?;
+        let size = pax_size.take().unwrap_or(hdr_size);
+        let padded = size
+            .checked_add((512 - (size % 512)) % 512)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tar entry size overflow"))?;
+
+        match typeflag {
+            b'L' | b'K' | b'x' | b'g' => {
+                if size > MAX_TAR_META_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tar metadata entry exceeds cap",
+                    ));
+                }
+                let mut meta_buf = vec![0u8; size as usize];
+                file.read_exact(&mut meta_buf)?;
+                let skip = padded - size;
+                if skip > 0 {
+                    file.seek(SeekFrom::Current(skip as i64))?;
+                }
+                match typeflag {
+                    b'L' => {
+                        let s = tar_cstr(&meta_buf)?;
+                        gnu_long_name = Some(s);
+                    }
+                    b'K' => {
+                        let s = tar_cstr(&meta_buf)?;
+                        gnu_long_link = Some(s);
+                    }
+                    b'x' => {
+                        for (k, v) in parse_pax_records(&meta_buf)? {
+                            match k.as_str() {
+                                "path" => pax_path = Some(v),
+                                "linkpath" => pax_linkpath = Some(v),
+                                "size" => {
+                                    let parsed_sz = v.parse::<u64>().map_err(|_| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "invalid PAX size",
+                                        )
+                                    })?;
+                                    pax_size = Some(parsed_sz);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    b'g' => {
+                        let _ = parse_pax_records(&meta_buf)?;
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        entries += 1;
+        if entries > MAX_LAYER_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("OCI layer exceeds maximum entry count ({MAX_LAYER_ENTRIES})"),
+            ));
+        }
+        total_payload = total_payload
+            .checked_add(size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tar total size overflow"))?;
+        if total_payload > MAX_LAYER_DECOMPRESSED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "OCI layer payload exceeds decompressed byte limit",
+            ));
+        }
+
+        let raw_name = pax_path
+            .take()
+            .or_else(|| gnu_long_name.take())
+            .map_or_else(
+                || {
+                    let name = tar_cstr(&hdr[0..100])?;
+                    let prefix = if &hdr[257..263] == b"ustar\0" || &hdr[257..262] == b"ustar" {
+                        tar_cstr(&hdr[345..500])?
+                    } else {
+                        String::new()
+                    };
+                    if prefix.is_empty() {
+                        Ok::<String, io::Error>(name)
+                    } else {
+                        Ok(format!("{prefix}/{name}"))
+                    }
+                },
+                Ok,
+            )?;
+        let raw_link = pax_linkpath
+            .take()
+            .or_else(|| gnu_long_link.take())
+            .map_or_else(|| tar_cstr(&hdr[157..257]), Ok)?;
+
+        let allow_dot = typeflag == b'5';
+        let norm_path = normalize_tar_entry_path(&raw_name, allow_dot)?;
+
+        // Reject any entry whose ancestor directory is a previously seen external symlink.
+        if norm_path != "." {
+            let mut cur = norm_path.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if external_symlinks.contains(parent) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing tar entry `{norm_path}` traversing external symlink `{parent}`"
+                        ),
+                    ));
+                }
+                cur = parent;
+            }
+        }
+
+        match typeflag {
+            b'0' | 0 | b'5' => {}
+            b'1' => {
+                // Hardlinks must stay strictly inside rootfs (no leading `/`, no `..`).
+                let _ = normalize_tar_entry_path(&raw_link, false)?;
+            }
+            b'2' => {
+                if raw_link.contains('\0') || raw_link.chars().any(char::is_control) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsafe symlink target for `{norm_path}`"),
+                    ));
+                }
+                if symlink_escapes_rootfs(&norm_path, &raw_link) {
+                    external_symlinks.insert(norm_path.clone());
+                }
+            }
+            b'3' | b'4' => {
+                // Standard distro layers may include /dev/* nodes, which tar --exclude=dev/* skips.
+                if !norm_path.starts_with("dev/") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("refusing device node `{norm_path}` in OCI layer"),
+                    ));
+                }
+            }
+            b'6' => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing FIFO `{norm_path}` in OCI layer"),
+                ));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing unsupported tar entry type {other:#x} for `{norm_path}`"),
+                ));
+            }
+        }
+
+        if let Some(fname) = Path::new(&norm_path).file_name().and_then(|s| s.to_str())
+            && fname.starts_with(".wh.")
+        {
+            whiteouts.push(norm_path);
+        }
+
+        if padded > 0 {
+            file.seek(SeekFrom::Current(padded as i64))?;
+        }
+    }
+    Ok(whiteouts)
 }
 
 /// Applies OCI whiteout markers (`.wh.<name>` and `.wh..wh..opq`) from `layer_tar` to `rootfs_dir`
@@ -837,24 +2110,22 @@ pub fn apply_oci_whiteouts_and_extract_layer(
     layer_tar: &Path,
     rootfs_dir: &Path,
 ) -> io::Result<()> {
-    let list_out = Command::new("tar").arg("-tf").arg(layer_tar).output()?;
-    if !list_out.status.success() {
-        return Err(io::Error::other(format!(
-            "tar -tf failed on OCI layer {}: {}",
-            layer_tar.display(),
-            String::from_utf8_lossy(&list_out.stderr).trim()
-        )));
-    }
-    let listing = String::from_utf8_lossy(&list_out.stdout);
-    apply_whiteout_paths(listing.lines(), rootfs_dir)?;
+    let verify_dir = create_private_temp_dir("oci-layer")?;
+    let _verify_guard = WorkDirGuard(verify_dir.clone());
+    let verified_tar = verify_dir.join("verified.tar");
+    decompress_to_verified_tar(layer_tar, &verified_tar)?;
 
-    let extract_out = Command::new("tar")
+    let whiteouts = validate_and_collect_whiteouts(&verified_tar)?;
+    apply_whiteout_paths(whiteouts.iter().map(String::as_str), rootfs_dir)?;
+
+    let extract_out = Command::new("/usr/bin/tar")
         .arg("-xf")
-        .arg(layer_tar)
+        .arg(&verified_tar)
         .arg("-C")
         .arg(rootfs_dir)
         .args([
             "--no-same-owner",
+            "--no-same-permissions",
             "--exclude=.wh.*",
             "--exclude=*/.wh.*",
             "--exclude=dev/*",
@@ -915,20 +2186,44 @@ pub fn apply_whiteout_paths<'a>(
     rootfs_dir: &Path,
 ) -> io::Result<()> {
     for raw in entries {
-        let norm = raw.trim().trim_start_matches("./").trim_end_matches('/');
-        let path = Path::new(norm);
-        if norm.is_empty()
-            || path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::RootDir
-                )
-            })
-        {
+        if raw.is_empty() {
             continue;
         }
+        let trimmed = raw.trim();
+        if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe control character in OCI whiteout path `{raw}`"),
+            ));
+        }
+        let mut norm = trimmed;
+        while let Some(stripped) = norm.strip_prefix("./") {
+            norm = stripped;
+        }
+        norm = norm.trim_end_matches('/');
+        if norm.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe empty OCI whiteout path `{raw}`"),
+            ));
+        }
+        let path = Path::new(norm);
+        if path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe OCI whiteout path `{raw}`"),
+            ));
+        }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid OCI whiteout file name in `{raw}`"),
+            ));
         };
         if fname == ".wh..wh..opq" {
             let Some(target_dir) = resolve_safe_subdir(rootfs_dir, path.parent())? else {
@@ -949,8 +2244,16 @@ pub fn apply_whiteout_paths<'a>(
                 }
             }
         } else if let Some(victim) = fname.strip_prefix(".wh.") {
-            if victim.is_empty() || victim.contains('/') || victim == ".." {
-                continue;
+            if victim.is_empty()
+                || victim == "."
+                || victim == ".."
+                || victim.contains('/')
+                || victim.starts_with(".wh.")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing unsafe OCI whiteout entry `{raw}`"),
+                ));
             }
             let Some(parent_dir) = resolve_safe_subdir(rootfs_dir, path.parent())? else {
                 continue;
@@ -968,51 +2271,154 @@ pub fn apply_whiteout_paths<'a>(
     Ok(())
 }
 
+fn open_dir_nofollow(
+    parent_fd: i32,
+    name: &str,
+    create_mode: Option<u32>,
+) -> io::Result<Option<OwnedFd>> {
+    let name_c = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid directory name"))?;
+    if let Some(mode) = create_mode {
+        let rc = unsafe { libc::mkdirat(parent_fd, name_c.as_ptr(), mode as libc::mode_t) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+    }
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) if create_mode.is_none() => Ok(None),
+            Some(libc::ELOOP) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing symlink directory `{name}` in OCI rootfs"),
+            )),
+            Some(libc::ENOTDIR) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected directory `{name}` in OCI rootfs"),
+            )),
+            _ => Err(err),
+        };
+    }
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn open_file_nofollow_at(
+    dir_fd: i32,
+    name: &str,
+    flags: libc::c_int,
+    mode: u32,
+) -> io::Result<File> {
+    let name_c = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name_c.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing symlink file `{name}` in OCI rootfs"),
+            ));
+        }
+        return Err(err);
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected regular file `{name}` in OCI rootfs"),
+        ));
+    }
+    Ok(file)
+}
+
 /// Applies small distro-compatibility fixes to an extracted OCI rootfs before packing into ext4.
 pub fn prepare_distro_rootfs(rootfs_dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    let root_c = CString::new(rootfs_dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid rootfs path"))?;
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let root_owned = unsafe { OwnedFd::from_raw_fd(root_fd) };
 
-    // Debian/Ubuntu `apt` drops privileges to `_apt` by default, which can fail when tar
-    // layers were unpacked unprivileged on macOS. Also disable heavy recommended/suggested
-    // packages and keep non-interactive conffile defaults so package installs stay fast and lean.
-    let apt_dir = rootfs_dir.join("etc/apt");
-    if apt_dir.is_dir() {
-        let conf_d = apt_dir.join("apt.conf.d");
-        fs::create_dir_all(&conf_d)?;
-        fs::write(
-            conf_d.join("99cowsh"),
-            concat!(
-                "APT::Sandbox::User \"root\";\n",
-                "APT::Install-Recommends \"false\";\n",
-                "APT::Install-Suggests \"false\";\n",
-                "Dpkg::Options {\n",
-                "    \"--force-confdef\";\n",
-                "    \"--force-confold\";\n",
-                "};\n",
-            ),
-        )?;
+    if let Some(etc_fd) = open_dir_nofollow(root_owned.as_raw_fd(), "etc", None)? {
+        // Debian/Ubuntu `apt` drops privileges to `_apt` by default, which can fail when tar
+        // layers were unpacked unprivileged on macOS.
+        if let Some(apt_fd) = open_dir_nofollow(etc_fd.as_raw_fd(), "apt", None)? {
+            let conf_d_fd = open_dir_nofollow(apt_fd.as_raw_fd(), "apt.conf.d", Some(0o755))?
+                .ok_or_else(|| io::Error::other("failed opening etc/apt/apt.conf.d"))?;
+            let mut conf_file = open_file_nofollow_at(
+                conf_d_fd.as_raw_fd(),
+                "99cowsh",
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o644,
+            )?;
+            conf_file.write_all(
+                concat!(
+                    "APT::Sandbox::User \"root\";\n",
+                    "APT::Install-Recommends \"false\";\n",
+                    "APT::Install-Suggests \"false\";\n",
+                    "Dpkg::Options {\n",
+                    "    \"--force-confdef\";\n",
+                    "    \"--force-confold\";\n",
+                    "};\n",
+                )
+                .as_bytes(),
+            )?;
+        }
+
+        // Ensure `/etc/hosts` resolves localhost and cowsh even offline.
+        ensure_hosts_contains_cowsh_at(etc_fd.as_raw_fd())?;
     }
 
-    // Ensure `/etc/hosts` resolves localhost and cowsh even offline.
-    let etc_dir = rootfs_dir.join("etc");
-    if etc_dir.is_dir() {
-        ensure_hosts_contains_cowsh(&etc_dir.join("hosts"))?;
-    }
-
-    // Ensure `/tmp` (sticky 01777) and `/root` exist.
-    let tmp_dir = rootfs_dir.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o1777));
-    let root_home = rootfs_dir.join("root");
-    fs::create_dir_all(&root_home)?;
+    // Ensure `/tmp` (sticky 01777) and `/root` exist without following symlinks.
+    let tmp_fd = open_dir_nofollow(root_owned.as_raw_fd(), "tmp", Some(0o1777))?
+        .ok_or_else(|| io::Error::other("failed opening tmp"))?;
+    let _ = unsafe { libc::fchmod(tmp_fd.as_raw_fd(), 0o1777) };
+    let _ = open_dir_nofollow(root_owned.as_raw_fd(), "root", Some(0o700))?;
     Ok(())
 }
 
-fn ensure_hosts_contains_cowsh(hosts: &Path) -> io::Result<()> {
-    let existing = match fs::read(hosts) {
-        Ok(bytes) if !bytes.is_empty() => bytes,
-        _ => return fs::write(hosts, b"127.0.0.1 localhost cowsh\n::1 localhost\n"),
-    };
+fn ensure_hosts_contains_cowsh_at(etc_fd: i32) -> io::Result<()> {
+    let mut hosts = open_file_nofollow_at(etc_fd, "hosts", libc::O_RDWR | libc::O_CREAT, 0o644)?;
+    let mut existing = Vec::new();
+    Read::by_ref(&mut hosts)
+        .take(MAX_HOSTS_BYTES.saturating_add(1))
+        .read_to_end(&mut existing)?;
+    if existing.len() as u64 > MAX_HOSTS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "etc/hosts exceeds maximum allowed size",
+        ));
+    }
+    if existing.is_empty() {
+        hosts.set_len(0)?;
+        hosts.seek(SeekFrom::Start(0))?;
+        return hosts.write_all(b"127.0.0.1 localhost cowsh\n::1 localhost\n");
+    }
     let text = String::from_utf8_lossy(&existing);
     let has_cowsh = text.lines().any(|line| {
         line.split('#')
@@ -1024,12 +2430,11 @@ fn ensure_hosts_contains_cowsh(hosts: &Path) -> io::Result<()> {
     if has_cowsh {
         return Ok(());
     }
-    let mut updated = existing;
-    if !updated.ends_with(b"\n") {
-        updated.push(b'\n');
+    hosts.seek(SeekFrom::End(0))?;
+    if !existing.ends_with(b"\n") {
+        hosts.write_all(b"\n")?;
     }
-    updated.extend_from_slice(b"127.0.0.1 cowsh\n");
-    fs::write(hosts, updated)
+    hosts.write_all(b"127.0.0.1 cowsh\n")
 }
 
 /// Helper to create a minimal tar layer in tests.
@@ -1247,11 +2652,127 @@ mod tests {
         assert!(cached_blob_path(&cache_dir, "sha256:invalid").is_err());
 
         fs::write(&blob_path, b"abc").unwrap();
-        let (resolved, was_cached) = ensure_cached_blob(&cache_dir, "", None, digest).unwrap();
+        let (resolved, was_cached) = ensure_cached_blob(&cache_dir, "", None, digest, 0).unwrap();
         assert!(was_cached);
         assert_eq!(resolved, blob_path);
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn whiteout_rejects_dot_and_malformed_markers() {
+        let base = create_private_temp_dir("oci-wh-dot").unwrap();
+        let _guard = WorkDirGuard(base.clone());
+        let root = base.join("rootfs");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(root.join("etc/keep.conf"), b"ok").unwrap();
+
+        assert!(apply_whiteout_paths(["etc/.wh.."].into_iter(), &root).is_err());
+        assert!(apply_whiteout_paths([".wh.."].into_iter(), &root).is_err());
+        assert!(apply_whiteout_paths(["etc/.wh..."].into_iter(), &root).is_err());
+        assert!(apply_whiteout_paths(["etc/.wh..wh.aufs"].into_iter(), &root).is_err());
+        assert!(apply_whiteout_paths(["../etc/.wh.keep.conf"].into_iter(), &root).is_err());
+        assert!(root.join("etc/keep.conf").exists());
+    }
+
+    #[test]
+    fn prepare_distro_rootfs_rejects_symlinks() {
+        let base = create_private_temp_dir("oci-prep-sym").unwrap();
+        let _guard = WorkDirGuard(base.clone());
+        let root = base.join("rootfs");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("etc")).unwrap();
+        assert!(prepare_distro_rootfs(&root).is_err());
+        assert!(!outside.join("hosts").exists());
+    }
+
+    #[test]
+    fn validates_oci_refs_bearer_escapes_and_realm_ips() {
+        assert!(parse_image_ref("ghcr.io/a/%2e%2e/b:latest").is_err());
+        assert!(parse_image_ref("ghcr.io/a/b:latest?x=1").is_err());
+        assert!(parse_image_ref("ghcr.io/a/b:latest#frag").is_err());
+
+        let escaped = r#"Bearer realm="https://auth.example.com/tok",service="a\"b\\c",scope="repository:org/app:pull""#;
+        let (realm, svc, scope) = parse_www_authenticate_bearer(escaped).unwrap();
+        assert_eq!(realm, "https://auth.example.com/tok");
+        assert_eq!(svc.as_deref(), Some("a\"b\\c"));
+        assert_eq!(scope.as_deref(), Some("repository:org/app:pull"));
+        assert_eq!(
+            percent_encode_query_value("a b:c/d&e=f"),
+            "a%20b%3Ac%2Fd%26e%3Df"
+        );
+
+        assert!(validate_auth_realm_url("https://127.0.0.1/token").is_err());
+        assert!(validate_auth_realm_url("https://10.0.0.5/token").is_err());
+        assert!(validate_auth_realm_url("https://169.254.169.254/latest").is_err());
+        assert!(validate_auth_realm_url("https://[::1]/token").is_err());
+        assert!(validate_auth_realm_url("https://[::ffff:127.0.0.1]/token").is_err());
+        assert!(validate_auth_realm_url("https://user:pass@auth.example.com/token").is_err());
+        assert!(validate_auth_realm_url("https://localhost/token").is_err());
+        assert!(validate_auth_realm_url("https://auth.docker.io/token").is_ok());
+    }
+
+    fn push_tar_entry(out: &mut Vec<u8>, name: &str, typeflag: u8, linkname: &str, data: &[u8]) {
+        let mut hdr = [0u8; 512];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(sz.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        let lb = linkname.as_bytes();
+        hdr[157..157 + lb.len()].copy_from_slice(lb);
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+        let ck = format!("{cksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(ck.as_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        out.resize(out.len() + pad, 0);
+    }
+
+    #[test]
+    fn tar_validator_rejects_fifo_device_traversal_and_symlink_escape() {
+        let base = create_private_temp_dir("oci-tar-val").unwrap();
+        let _guard = WorkDirGuard(base.clone());
+        let check =
+            |label: &str, name: &str, tf: u8, link: &str, extra: Option<(&str, u8, &str)>| {
+                let mut tar = Vec::new();
+                push_tar_entry(&mut tar, name, tf, link, b"");
+                if let Some((n2, t2, l2)) = extra {
+                    push_tar_entry(&mut tar, n2, t2, l2, b"x");
+                }
+                tar.resize(tar.len() + 1024, 0);
+                let p = base.join(format!("{label}.tar"));
+                fs::write(&p, &tar).unwrap();
+                validate_and_collect_whiteouts(&p)
+            };
+
+        assert!(check("fifo", "tmp/pipe", b'6', "", None).is_err());
+        assert!(check("dev", "etc/null", b'3', "", None).is_err());
+        assert!(check("dev_ok", "dev/null", b'3', "", None).is_ok());
+        assert!(check("abs", "/etc/passwd", b'0', "", None).is_err());
+        assert!(check("dotdot", "a/../b", b'0', "", None).is_err());
+        assert!(check("nl", "etc/a\nb", b'0', "", None).is_err());
+        assert!(check("hardlink_esc", "etc/hl", b'1', "../secret", None).is_err());
+        assert!(
+            check(
+                "sym_esc",
+                "etc/s",
+                b'2',
+                "/outside",
+                Some(("etc/s/pwn", b'0', ""))
+            )
+            .is_err()
+        );
     }
 
     #[test]

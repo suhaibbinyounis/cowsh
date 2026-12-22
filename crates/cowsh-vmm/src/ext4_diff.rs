@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +32,14 @@ const S_IFDIR: u16 = 0x4000;
 
 const MAX_DIFF_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_PATCH_LINES: usize = 2048;
-const MAX_EXTENT_DEPTH: usize = 8;
+const MAX_EXTENT_DEPTH: usize = 5;
+const MAX_EXTENT_NODE_VISITS: usize = 65_536;
+const MAX_INDIRECT_VISITS: usize = 262_144;
+const MAX_DIR_DEPTH: usize = 128;
+const MAX_GDT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HASH_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const HOST_PERM_MASK: u16 = 0o0777;
+const SPARSE_ZERO_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ext4SuperSummary {
@@ -107,8 +116,8 @@ pub fn validate_ext4_image(path: &Path) -> io::Result<Ext4SuperSummary> {
 
 /// Diffs two ext2/ext3/ext4 filesystem images (`base` vs `clone`) in pure Rust.
 pub fn diff_ext4(base: &Path, clone: &Path, include_patch: bool) -> io::Result<Ext4DiffReport> {
-    let base_tree = Ext4Reader::open(base)?.read_tree()?;
-    let clone_tree = Ext4Reader::open(clone)?.read_tree()?;
+    let base_tree = Ext4Reader::open(base)?.read_tree(include_patch)?;
+    let clone_tree = Ext4Reader::open(clone)?.read_tree(include_patch)?;
 
     let mut entries = Vec::new();
     let mut added = 0usize;
@@ -206,12 +215,14 @@ pub fn diff_ext4(base: &Path, clone: &Path, include_patch: bool) -> io::Result<E
 }
 
 /// Extracts all files, directories, and symlinks from an ext4 image into `dest_dir`.
-/// Skips `/lost+found` and rejects any path traversal components.
+/// Skips `/lost+found` and rejects any path traversal components, duplicate or non-UTF-8 names,
+/// and symlink-directory collisions.
 pub fn extract_ext4_to_dir(img_path: &Path, dest_dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dest_dir)?;
+    let root_fd = open_dir_nofollow(dest_dir)?;
     let mut reader = Ext4Reader::open(img_path)?;
     let mut visited = HashSet::new();
-    reader.extract_dir(EXT4_ROOT_INO, dest_dir, true, &mut visited)
+    reader.extract_dir(EXT4_ROOT_INO, root_fd.as_raw_fd(), true, 0, &mut visited)
 }
 
 /// Applies only the Added, Modified, and Deleted entries from `report` (sourced from `clone_img`)
@@ -226,10 +237,13 @@ pub fn apply_ext4_diff_to_host(
         return Ok(0);
     }
     fs::create_dir_all(host_dir)?;
+    let _host_fd = open_dir_nofollow(host_dir)?;
     let mut reader = Ext4Reader::open(clone_img)?;
     let mut applied = 0usize;
+    let mut pending_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
 
-    // 1. Create/update directories shallowest-first.
+    // 1. Create/update directories shallowest-first; defer final chmod (e.g. read-only dirs)
+    //    until after child entries are created and deletions complete.
     let mut dir_updates: Vec<&Ext4DiffEntry> = report
         .entries
         .iter()
@@ -243,15 +257,9 @@ pub fn apply_ext4_diff_to_host(
         let Some(rel) = sanitize_ext4_rel_path(&entry.path)? else {
             continue;
         };
-        let dst = ensure_no_symlink_ancestors(host_dir, &rel)?;
-        if let Ok(meta) = fs::symlink_metadata(&dst)
-            && !meta.file_type().is_dir()
-        {
-            let _ = fs::remove_file(&dst);
-        }
-        fs::create_dir_all(&dst)?;
+        let dst = ensure_dir_no_symlinks(host_dir, &rel)?;
         if let Some(mode) = entry.new_mode {
-            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(u32::from(mode & 0o7777)));
+            pending_dir_modes.push((dst, u32::from(mode & HOST_PERM_MASK)));
         }
         applied += 1;
     }
@@ -269,11 +277,21 @@ pub fn apply_ext4_diff_to_host(
             continue;
         };
         let dst = ensure_no_symlink_ancestors(host_dir, &rel)?;
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent_rel) = rel.parent()
+            && !parent_rel.as_os_str().is_empty()
+        {
+            ensure_dir_no_symlinks(host_dir, parent_rel)?;
         }
+        let Some(file_name) = dst.file_name() else {
+            continue;
+        };
+        let Some(parent_path) = dst.parent() else {
+            continue;
+        };
         if let Some(inode) = reader.find_inode_by_path(&entry.path)? {
-            reader.extract_inode_to_path(&inode, &dst)?;
+            let parent_fd = open_dir_nofollow(parent_path)?;
+            let name_c = os_str_to_cstring(file_name)?;
+            reader.extract_inode_at(&inode, parent_fd.as_raw_fd(), &name_c, true)?;
             applied += 1;
         }
     }
@@ -292,11 +310,11 @@ pub fn apply_ext4_diff_to_host(
         let dst = ensure_no_symlink_ancestors(host_dir, &rel)?;
         match fs::symlink_metadata(&dst) {
             Ok(meta) if meta.file_type().is_dir() => {
-                let _ = fs::remove_dir_all(&dst);
+                fs::remove_dir_all(&dst)?;
                 applied += 1;
             }
             Ok(_) => {
-                let _ = fs::remove_file(&dst);
+                fs::remove_file(&dst)?;
                 applied += 1;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -304,42 +322,89 @@ pub fn apply_ext4_diff_to_host(
         }
     }
 
+    // 4. Apply deferred directory permissions deepest-first so read-only parents don't block children.
+    pending_dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+    for (dir_path, mode) in pending_dir_modes {
+        if let Ok(fd) = open_dir_nofollow(&dir_path) {
+            let _ = unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) };
+        }
+    }
+
     Ok(applied)
 }
 
 /// Resizes an existing ext4 disk image in place (preserving all files, directories, symlinks, and
-/// permissions) by extracting to a temporary staging directory, rebuilding at `new_size_bytes`,
-/// and atomically replacing `path`.
+/// permissions) by extracting to a private temporary staging directory next to `path`, rebuilding
+/// at `new_size_bytes`, preserving original file permissions, and atomically replacing `path`.
 pub fn resize_ext4_image(path: &Path, new_size_bytes: u64) -> io::Result<()> {
     validate_disk_size(new_size_bytes)?;
     let _ = validate_ext4_image(path)?;
+    let orig_perms = fs::symlink_metadata(path)?.permissions();
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let stage_dir =
-        std::env::temp_dir().join(format!("cowsh-resize-stage-{}-{nanos}", std::process::id()));
+    let nonce = random_nonce_hex()?;
+    let stage_dir = parent.join(format!(
+        ".cowsh-resize-stage-{}-{nonce}",
+        std::process::id()
+    ));
     let tmp_img = parent.join(format!(
-        ".cowsh-resize-{}-{nanos}.ext4.tmp",
+        ".cowsh-resize-{}-{nonce}.ext4.tmp",
         std::process::id()
     ));
 
+    DirBuilder::new().mode(0o700).create(&stage_dir)?;
     let res = (|| -> io::Result<()> {
         extract_ext4_to_dir(path, &stage_dir)?;
         create_ext4_from_dir(&tmp_img, &stage_dir, Some(new_size_bytes))?;
+        fs::set_permissions(&tmp_img, orig_perms)?;
         fs::rename(&tmp_img, path)?;
         Ok(())
     })();
 
-    let _ = fs::remove_dir_all(&stage_dir);
+    cleanup_stage_dir(&stage_dir);
     if res.is_err() {
         let _ = fs::remove_file(&tmp_img);
     }
     res
+}
+
+fn ensure_dir_no_symlinks(host_dir: &Path, rel: &Path) -> io::Result<PathBuf> {
+    let mut cur = host_dir.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe relative path `{}`", rel.display()),
+            ));
+        };
+        let parent_fd = open_dir_nofollow(&cur)?;
+        let seg_c = os_str_to_cstring(seg)?;
+        cur.push(seg);
+        match fstatat_nofollow(parent_fd.as_raw_fd(), &seg_c) {
+            Ok(st) => {
+                if (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFLNK as u32 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to traverse symlink `{}` during host volume sync",
+                            cur.display()
+                        ),
+                    ));
+                }
+                if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+                    unlinkat_checked(parent_fd.as_raw_fd(), &seg_c, 0)?;
+                    mkdirat_checked(parent_fd.as_raw_fd(), &seg_c, 0o700)?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                mkdirat_checked(parent_fd.as_raw_fd(), &seg_c, 0o700)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(cur)
 }
 
 /// Verifies that no parent component between `host_dir` and `host_dir.join(rel)` is a symlink.
@@ -411,32 +476,53 @@ fn preview_as_text(bytes: Option<&[u8]>) -> Option<String> {
     std::str::from_utf8(data).ok().map(str::to_owned)
 }
 
+fn sanitize_diff_header_path(path: &str) -> String {
+    path.chars()
+        .map(|c| if c == '\r' || c == '\n' { '?' } else { c })
+        .collect()
+}
+
 fn unified_diff(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> String {
     let mut out = String::new();
+    let safe_path = sanitize_diff_header_path(path);
     match (old_text, new_text) {
         (None, Some(new_s)) => {
             let lines: Vec<&str> = split_lines_keep_empty(new_s);
             let _ = writeln!(out, "--- /dev/null");
-            let _ = writeln!(out, "+++ b{path}");
+            let _ = writeln!(out, "+++ b{safe_path}");
             let _ = writeln!(out, "@@ -0,0 +1,{} @@", lines.len());
-            for line in lines {
+            for line in lines.iter().take(MAX_PATCH_LINES) {
                 let _ = writeln!(out, "+{line}");
+            }
+            if lines.len() > MAX_PATCH_LINES {
+                let _ = writeln!(
+                    out,
+                    " (diff truncated: {} more lines)",
+                    lines.len() - MAX_PATCH_LINES
+                );
             }
         }
         (Some(old_s), None) => {
             let lines: Vec<&str> = split_lines_keep_empty(old_s);
-            let _ = writeln!(out, "--- a{path}");
+            let _ = writeln!(out, "--- a{safe_path}");
             let _ = writeln!(out, "+++ /dev/null");
             let _ = writeln!(out, "@@ -1,{} +0,0 @@", lines.len());
-            for line in lines {
+            for line in lines.iter().take(MAX_PATCH_LINES) {
                 let _ = writeln!(out, "-{line}");
+            }
+            if lines.len() > MAX_PATCH_LINES {
+                let _ = writeln!(
+                    out,
+                    " (diff truncated: {} more lines)",
+                    lines.len() - MAX_PATCH_LINES
+                );
             }
         }
         (Some(old_s), Some(new_s)) => {
             let a = split_lines_keep_empty(old_s);
             let b = split_lines_keep_empty(new_s);
-            let _ = writeln!(out, "--- a{path}");
-            let _ = writeln!(out, "+++ b{path}");
+            let _ = writeln!(out, "--- a{safe_path}");
+            let _ = writeln!(out, "+++ b{safe_path}");
             if a.len() <= MAX_PATCH_LINES
                 && b.len() <= MAX_PATCH_LINES
                 && a.len().saturating_mul(b.len()) <= 512 * 1024
@@ -513,12 +599,41 @@ struct RawInode {
     size: u64,
     blocks_lo: u32,
     flags: u32,
+    file_acl: u64,
     i_block: [u8; 60],
+}
+
+enum BlockSpan<'a> {
+    Data(&'a [u8]),
+    Zero(u64),
+}
+
+struct ExtentWalkState {
+    cursor: u64,
+    num_logical_blocks: u64,
+    remaining: u64,
+    bs: usize,
+    next_min_logical: u64,
+    visited_blocks: HashSet<u64>,
+    node_visits: usize,
+    stopped: bool,
+}
+
+struct IndirectWalkState {
+    remaining: u64,
+    bs: usize,
+    per_blk: u64,
+    visited_blocks: HashSet<u64>,
+    visits: usize,
 }
 
 impl Ext4Reader {
     fn open(path: &Path) -> io::Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -535,7 +650,6 @@ impl Ext4Reader {
                 ),
             ));
         }
-        let mut file = File::open(path)?;
         let mut sb_buf = [0u8; 1024];
         file.seek(SeekFrom::Start(EXT4_SUPER_OFFSET))?;
         file.read_exact(&mut sb_buf)?;
@@ -552,7 +666,7 @@ impl Ext4Reader {
         }
 
         let log_block_size = get_u32(&sb_buf, 0x18);
-        if log_block_size > 6 {
+        if log_block_size > 4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported ext4 block size shift {log_block_size}"),
@@ -576,15 +690,39 @@ impl Ext4Reader {
                 "invalid ext4 geometry (zero group counts)",
             ));
         }
+        if first_data_block >= total_blocks.min(u64::from(u32::MAX)) as u32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid ext4 first_data_block",
+            ));
+        }
         let rev_level = get_u32(&sb_buf, 0x4c);
         let inode_size = if rev_level >= 1 {
-            get_u16(&sb_buf, 0x58).max(128)
+            let sz = get_u16(&sb_buf, 0x58);
+            if sz < 128 || !sz.is_power_of_two() || u32::from(sz) > block_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid ext4 inode size {sz}"),
+                ));
+            }
+            sz
         } else {
             128
         };
         let raw_desc_size = get_u16(&sb_buf, 0xfe);
-        let desc_size = if is_64bit && raw_desc_size >= 64 {
-            raw_desc_size
+        let desc_size = if is_64bit {
+            let sz = if raw_desc_size == 0 {
+                64
+            } else {
+                raw_desc_size
+            };
+            if !(64..=1024).contains(&sz) || !sz.is_power_of_two() || u32::from(sz) > block_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid 64-bit ext4 group descriptor size {sz}"),
+                ));
+            }
+            sz
         } else {
             32
         };
@@ -611,20 +749,49 @@ impl Ext4Reader {
                 "ext4 group count exceeds bounds",
             ));
         }
+        if u64::from(total_inodes) > num_groups.saturating_mul(u64::from(inodes_per_group)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 total_inodes exceeds group table capacity",
+            ));
+        }
 
-        let gdt_offset = u64::from(first_data_block + 1) * u64::from(block_size);
-        let gdt_bytes_len = (num_groups as usize) * usize::from(desc_size);
-        if gdt_offset.saturating_add(gdt_bytes_len as u64) > file_len {
+        let gdt_block = u64::from(first_data_block)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gdt block overflow"))?;
+        let gdt_offset = gdt_block
+            .checked_mul(u64::from(block_size))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gdt offset overflow"))?;
+        let gdt_bytes_len = usize::try_from(num_groups)
+            .ok()
+            .and_then(|ng| ng.checked_mul(usize::from(desc_size)))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gdt size overflow"))?;
+        if gdt_bytes_len > MAX_GDT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 group descriptor table exceeds size cap",
+            ));
+        }
+        let gdt_end = gdt_offset
+            .checked_add(gdt_bytes_len as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gdt end overflow"))?;
+        if gdt_end > file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ext4 group descriptor table extends past image end",
             ));
         }
-        let mut gdt = vec![0u8; gdt_bytes_len];
+        let mut gdt = Vec::new();
+        gdt.try_reserve_exact(gdt_bytes_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "gdt allocation failed"))?;
+        gdt.resize(gdt_bytes_len, 0);
         file.seek(SeekFrom::Start(gdt_offset))?;
         file.read_exact(&mut gdt)?;
 
-        let mut inode_tables = Vec::with_capacity(num_groups as usize);
+        let mut inode_tables = Vec::new();
+        inode_tables
+            .try_reserve_exact(num_groups as usize)
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "itable vec OOM"))?;
         for g in 0..(num_groups as usize) {
             let off = g * usize::from(desc_size);
             let lo = get_u32(&gdt, off + 0x08);
@@ -644,10 +811,19 @@ impl Ext4Reader {
         })
     }
 
-    fn read_tree(&mut self) -> io::Result<BTreeMap<String, Ext4NodeSnapshot>> {
+    fn read_tree(&mut self, include_patch: bool) -> io::Result<BTreeMap<String, Ext4NodeSnapshot>> {
         let mut out = BTreeMap::new();
         let mut visited_dirs = HashSet::new();
-        self.walk_dir(EXT4_ROOT_INO, "", &mut visited_dirs, &mut out)?;
+        let mut file_cache: HashMap<u32, (String, Option<Vec<u8>>)> = HashMap::new();
+        self.walk_dir(
+            EXT4_ROOT_INO,
+            "",
+            0,
+            include_patch,
+            &mut visited_dirs,
+            &mut file_cache,
+            &mut out,
+        )?;
         Ok(out)
     }
 
@@ -660,21 +836,40 @@ impl Ext4Reader {
         let bs = self.sb.block_size as usize;
         let has_filetype = (self.sb.incompat_features & EXT4_FEATURE_INCOMPAT_FILETYPE) != 0;
         let mut entries = Vec::new();
+        let mut seen_names = HashSet::new();
 
         for chunk in dir_bytes.chunks(bs) {
             let mut off = 0usize;
             while off + 8 <= chunk.len() {
                 let entry_ino = get_u32(chunk, off);
-                let rec_len = usize::from(get_u16(chunk, off + 4));
-                let name_len = usize::from(chunk[off + 6]);
-                let file_type = if has_filetype { chunk[off + 7] } else { 0 };
-                if rec_len < 8 || off + rec_len > chunk.len() {
+                let rec_len_u16 = get_u16(chunk, off + 4);
+                let rec_len = if rec_len_u16 == 0xffff {
+                    chunk.len() - off
+                } else {
+                    usize::from(rec_len_u16)
+                };
+                if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > chunk.len() {
                     break;
                 }
+                let raw_name_len = chunk[off + 6];
+                let raw_ft = chunk[off + 7];
+                if !has_filetype && raw_ft != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ext2 directory entry name_len exceeds 255 bytes",
+                    ));
+                }
+                let name_len = usize::from(raw_name_len);
+                let file_type = if has_filetype { raw_ft } else { 0 };
                 if entry_ino != 0 && file_type != 0xde && name_len > 0 && 8 + name_len <= rec_len {
                     let raw_name = &chunk[off + 8..off + 8 + name_len];
-                    let name = String::from_utf8_lossy(raw_name).into_owned();
-                    if name != "." && name != ".." {
+                    if let Some(name) = parse_dirent_name(raw_name)? {
+                        if !seen_names.insert(name.clone()) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("duplicate directory entry `{name}` in inode {ino}"),
+                            ));
+                        }
                         entries.push((entry_ino, name));
                     }
                 }
@@ -690,9 +885,17 @@ impl Ext4Reader {
             return self.read_inode(EXT4_ROOT_INO).map(Some);
         }
         let mut cur_ino = EXT4_ROOT_INO;
+        let mut depth = 0usize;
         for part in trimmed.split('/') {
             if part.is_empty() {
                 continue;
+            }
+            depth += 1;
+            if depth > MAX_DIR_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ext4 path lookup exceeds maximum depth",
+                ));
             }
             let entries = self.list_dir_entries(cur_ino)?;
             let Some((next_ino, _)) = entries.into_iter().find(|(_, n)| n == part) else {
@@ -706,124 +909,218 @@ impl Ext4Reader {
     fn extract_dir(
         &mut self,
         ino: u32,
-        dest_dir: &Path,
+        dir_fd: RawFd,
         is_root: bool,
+        depth: usize,
         visited: &mut HashSet<u32>,
     ) -> io::Result<()> {
+        if depth > MAX_DIR_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ext4 directory nesting exceeds maximum depth {MAX_DIR_DEPTH}"),
+            ));
+        }
         if !visited.insert(ino) {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ext4 directory cycle detected at inode {ino}"),
+            ));
         }
         let entries = self.list_dir_entries(ino)?;
+        let mut created_names = HashSet::with_capacity(entries.len());
         for (child_ino, name) in entries {
-            if (is_root && name == "lost+found")
-                || name.contains('/')
-                || name.contains('\0')
-                || name == ".."
-            {
+            if is_root && name == "lost+found" {
                 continue;
             }
+            if !created_names.insert(name.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate entry `{name}` during ext4 extraction"),
+                ));
+            }
             let child_inode = self.read_inode(child_ino)?;
-            let dst = dest_dir.join(&name);
+            if child_inode.mode == 0 {
+                continue;
+            }
+            let name_c = CString::new(name.as_str()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid NUL byte in entry name")
+            })?;
             if (child_inode.mode & S_IFMT) == S_IFDIR {
-                fs::create_dir_all(&dst)?;
-                let _ = fs::set_permissions(
-                    &dst,
-                    fs::Permissions::from_mode(u32::from(child_inode.mode & 0o7777)),
-                );
-                self.extract_dir(child_ino, &dst, false, visited)?;
+                match fstatat_nofollow(dir_fd, &name_c) {
+                    Ok(st) if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFDIR as u32 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("refusing to replace non-directory `{name}` with directory"),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        mkdirat_checked(dir_fd, &name_c, 0o700)?;
+                    }
+                    Err(err) => return Err(err),
+                }
+                let sub_fd = open_dir_at_nofollow(dir_fd, &name_c)?;
+                self.extract_dir(child_ino, sub_fd.as_raw_fd(), false, depth + 1, visited)?;
+                let mode = (child_inode.mode & HOST_PERM_MASK) as libc::mode_t;
+                let _ = unsafe { libc::fchmod(sub_fd.as_raw_fd(), mode) };
             } else {
-                self.extract_inode_to_path(&child_inode, &dst)?;
+                self.extract_inode_at(&child_inode, dir_fd, &name_c, false)?;
             }
         }
         Ok(())
     }
 
-    fn extract_inode_to_path(&mut self, inode: &RawInode, dst: &Path) -> io::Result<()> {
-        if let Ok(meta) = fs::symlink_metadata(dst) {
-            if meta.file_type().is_dir() {
-                fs::remove_dir_all(dst)?;
-            } else {
-                fs::remove_file(dst)?;
+    fn extract_inode_at(
+        &mut self,
+        inode: &RawInode,
+        parent_fd: RawFd,
+        name_c: &CString,
+        replace_existing: bool,
+    ) -> io::Result<()> {
+        if inode.mode == 0 {
+            return Ok(());
+        }
+        match fstatat_nofollow(parent_fd, name_c) {
+            Ok(st) => {
+                if !replace_existing {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "colliding entry `{}` during ext4 extraction",
+                            name_c.to_string_lossy()
+                        ),
+                    ));
+                }
+                if (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to replace directory `{}` with non-directory entry",
+                            name_c.to_string_lossy()
+                        ),
+                    ));
+                }
+                unlinkat_checked(parent_fd, name_c, 0)?;
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         match inode.mode & S_IFMT {
             S_IFREG => {
-                let mut out = File::create(dst)?;
-                self.stream_inode_bytes(inode, inode.size, |chunk| out.write_all(chunk))?;
+                if inode.size > i64::MAX as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ext4 file size exceeds host seek range",
+                    ));
+                }
+                let raw_fd = unsafe {
+                    libc::openat(
+                        parent_fd,
+                        name_c.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600 as libc::c_uint,
+                    )
+                };
+                if raw_fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut out = unsafe { File::from_raw_fd(raw_fd) };
+                self.stream_inode_spans(inode, inode.size, |span| match span {
+                    BlockSpan::Data(chunk) => out.write_all(chunk),
+                    BlockSpan::Zero(len) => {
+                        let mut rem = len;
+                        while rem > 0 {
+                            let step = rem.min(i64::MAX as u64) as i64;
+                            out.seek(SeekFrom::Current(step))?;
+                            rem -= step as u64;
+                        }
+                        Ok(())
+                    }
+                })?;
+                out.set_len(inode.size)?;
                 out.flush()?;
-                let _ = fs::set_permissions(
-                    dst,
-                    fs::Permissions::from_mode(u32::from(inode.mode & 0o7777)),
-                );
+                let mode = (inode.mode & HOST_PERM_MASK) as libc::mode_t;
+                let _ = unsafe { libc::fchmod(out.as_raw_fd(), mode) };
                 Ok(())
             }
             S_IFLNK => {
-                let target_bytes = if inode.blocks_lo == 0
-                    && (inode.flags & EXT4_INLINE_DATA_FL) == 0
-                    && inode.size <= 60
-                {
-                    inode.i_block[..inode.size as usize].to_vec()
-                } else {
-                    self.read_inode_all_bytes(inode, 64 * 1024)?
-                };
-                let target = String::from_utf8_lossy(&target_bytes).into_owned();
-                std::os::unix::fs::symlink(target, dst)
+                let target_bytes = self.read_symlink_target_bytes(inode)?;
+                let target = String::from_utf8(target_bytes).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+                })?;
+                let target_c = CString::new(target.as_str()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "NUL byte in symlink target")
+                })?;
+                if unsafe { libc::symlinkat(target_c.as_ptr(), parent_fd, name_c.as_ptr()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
             }
             S_IFDIR => {
-                fs::create_dir_all(dst)?;
-                let _ = fs::set_permissions(
-                    dst,
-                    fs::Permissions::from_mode(u32::from(inode.mode & 0o7777)),
-                );
+                mkdirat_checked(
+                    parent_fd,
+                    name_c,
+                    (inode.mode & HOST_PERM_MASK) as libc::mode_t,
+                )?;
                 Ok(())
             }
             _ => Ok(()),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_dir(
         &mut self,
         ino: u32,
         prefix: &str,
+        depth: usize,
+        include_patch: bool,
         visited_dirs: &mut HashSet<u32>,
+        file_cache: &mut HashMap<u32, (String, Option<Vec<u8>>)>,
         out: &mut BTreeMap<String, Ext4NodeSnapshot>,
     ) -> io::Result<()> {
+        if depth > MAX_DIR_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ext4 directory nesting exceeds maximum depth {MAX_DIR_DEPTH}"),
+            ));
+        }
         if !visited_dirs.insert(ino) {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ext4 directory cycle detected at inode {ino}"),
+            ));
         }
-        let inode = self.read_inode(ino)?;
-        if (inode.mode & S_IFMT) != S_IFDIR {
-            return Ok(());
-        }
-        let dir_bytes = self.read_inode_all_bytes(&inode, 64 * 1024 * 1024)?;
-        let bs = self.sb.block_size as usize;
-        let has_filetype = (self.sb.incompat_features & EXT4_FEATURE_INCOMPAT_FILETYPE) != 0;
-
-        for chunk in dir_bytes.chunks(bs) {
-            let mut off = 0usize;
-            while off + 8 <= chunk.len() {
-                let entry_ino = get_u32(chunk, off);
-                let rec_len = usize::from(get_u16(chunk, off + 4));
-                let name_len = usize::from(chunk[off + 6]);
-                let file_type = if has_filetype { chunk[off + 7] } else { 0 };
-                if rec_len < 8 || off + rec_len > chunk.len() {
-                    break;
-                }
-                if entry_ino != 0 && file_type != 0xde && name_len > 0 && 8 + name_len <= rec_len {
-                    let raw_name = &chunk[off + 8..off + 8 + name_len];
-                    let name = String::from_utf8_lossy(raw_name);
-                    if name != "." && name != ".." {
-                        let child_path = format!("{prefix}/{name}");
-                        let child_inode = self.read_inode(entry_ino)?;
-                        let snap = self.snapshot_inode(&child_inode)?;
-                        let is_dir = snap.kind == Ext4EntryKind::Directory;
-                        out.insert(child_path.clone(), snap);
-                        if is_dir {
-                            self.walk_dir(entry_ino, &child_path, visited_dirs, out)?;
-                        }
-                    }
-                }
-                off += rec_len;
+        // list_dir_entries drops dir_bytes before we recurse into subdirectories.
+        let entries = self.list_dir_entries(ino)?;
+        for (entry_ino, name) in entries {
+            let child_path = format!("{prefix}/{name}");
+            let child_inode = self.read_inode(entry_ino)?;
+            if child_inode.mode == 0 {
+                continue;
+            }
+            let snap = self.snapshot_inode(entry_ino, &child_inode, include_patch, file_cache)?;
+            let is_dir = snap.kind == Ext4EntryKind::Directory;
+            if out.insert(child_path.clone(), snap).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate ext4 path `{child_path}`"),
+                ));
+            }
+            if is_dir {
+                self.walk_dir(
+                    entry_ino,
+                    &child_path,
+                    depth + 1,
+                    include_patch,
+                    visited_dirs,
+                    file_cache,
+                    out,
+                )?;
             }
         }
         Ok(())
@@ -846,10 +1143,16 @@ impl Ext4Reader {
         })?;
         let offset = table_block
             .checked_mul(u64::from(self.sb.block_size))
-            .and_then(|b| b.checked_add(idx * u64::from(self.sb.inode_size)))
+            .and_then(|b| {
+                idx.checked_mul(u64::from(self.sb.inode_size))
+                    .and_then(|delta| b.checked_add(delta))
+            })
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "inode offset overflow"))?;
         let mut buf = vec![0u8; usize::from(self.sb.inode_size)];
-        if offset + (buf.len() as u64) > self.file_len {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "inode end overflow"))?;
+        if end > self.file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("inode {ino} extends past image end"),
@@ -869,6 +1172,18 @@ impl Ext4Reader {
         let gid_lo = u32::from(get_u16(&buf, 0x18));
         let uid_hi = u32::from(get_u16(&buf, 0x78));
         let gid_hi = u32::from(get_u16(&buf, 0x7a));
+        let flags = get_u32(&buf, 0x20);
+        if mode != 0
+            && (self.sb.incompat_features & EXT4_FEATURE_INCOMPAT_INLINE_DATA) != 0
+            && (flags & EXT4_INLINE_DATA_FL) != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("ext4 inline_data inode {ino} is unsupported"),
+            ));
+        }
+        let file_acl_lo = u64::from(get_u32(&buf, 0x68));
+        let file_acl_hi = u64::from(get_u16(&buf, 0x76));
 
         let mut i_block = [0u8; 60];
         i_block.copy_from_slice(&buf[0x28..0x64]);
@@ -879,12 +1194,35 @@ impl Ext4Reader {
             gid: gid_lo | (gid_hi << 16),
             size: size_lo | (size_hi << 32),
             blocks_lo: get_u32(&buf, 0x1c),
-            flags: get_u32(&buf, 0x20),
+            flags,
+            file_acl: file_acl_lo | (file_acl_hi << 32),
             i_block,
         })
     }
 
-    fn snapshot_inode(&mut self, inode: &RawInode) -> io::Result<Ext4NodeSnapshot> {
+    fn read_symlink_target_bytes(&mut self, inode: &RawInode) -> io::Result<Vec<u8>> {
+        let ea_sectors = if inode.file_acl != 0 {
+            self.sb.block_size / 512
+        } else {
+            0
+        };
+        let is_fast = (inode.flags & EXT4_EXTENTS_FL) == 0
+            && inode.size <= 60
+            && (inode.blocks_lo == 0 || (inode.file_acl != 0 && inode.blocks_lo == ea_sectors));
+        if is_fast {
+            Ok(inode.i_block[..inode.size as usize].to_vec())
+        } else {
+            self.read_inode_all_bytes(inode, 64 * 1024)
+        }
+    }
+
+    fn snapshot_inode(
+        &mut self,
+        ino: u32,
+        inode: &RawInode,
+        include_patch: bool,
+        file_cache: &mut HashMap<u32, (String, Option<Vec<u8>>)>,
+    ) -> io::Result<Ext4NodeSnapshot> {
         let kind = match inode.mode & S_IFMT {
             S_IFREG => Ext4EntryKind::File,
             S_IFDIR => Ext4EntryKind::Directory,
@@ -893,7 +1231,13 @@ impl Ext4Reader {
         };
         match kind {
             Ext4EntryKind::File => {
-                let (sha, preview) = self.hash_and_preview_file(inode)?;
+                let (sha, preview) = if let Some(cached) = file_cache.get(&ino) {
+                    cached.clone()
+                } else {
+                    let computed = self.hash_and_preview_file(inode, include_patch)?;
+                    file_cache.insert(ino, computed.clone());
+                    computed
+                };
                 Ok(Ext4NodeSnapshot {
                     kind,
                     mode: inode.mode,
@@ -906,14 +1250,7 @@ impl Ext4Reader {
                 })
             }
             Ext4EntryKind::Symlink => {
-                let target_bytes = if inode.blocks_lo == 0
-                    && (inode.flags & EXT4_INLINE_DATA_FL) == 0
-                    && inode.size <= 60
-                {
-                    inode.i_block[..inode.size as usize].to_vec()
-                } else {
-                    self.read_inode_all_bytes(inode, 64 * 1024)?
-                };
+                let target_bytes = self.read_symlink_target_bytes(inode)?;
                 Ok(Ext4NodeSnapshot {
                     kind,
                     mode: inode.mode,
@@ -938,24 +1275,43 @@ impl Ext4Reader {
         }
     }
 
-    fn hash_and_preview_file(&mut self, inode: &RawInode) -> io::Result<(String, Option<Vec<u8>>)> {
-        if (self.sb.incompat_features & EXT4_FEATURE_INCOMPAT_INLINE_DATA) != 0
-            && (inode.flags & EXT4_INLINE_DATA_FL) != 0
-        {
+    fn hash_and_preview_file(
+        &mut self,
+        inode: &RawInode,
+        include_patch: bool,
+    ) -> io::Result<(String, Option<Vec<u8>>)> {
+        if inode.size > MAX_HASH_FILE_BYTES {
             return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "ext4 inline_data files are unsupported by diff reader",
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ext4 file size {} exceeds diff hash limit ({MAX_HASH_FILE_BYTES})",
+                    inode.size
+                ),
             ));
         }
         let mut hasher = Sha256::new();
-        let capture_preview = inode.size <= MAX_DIFF_PREVIEW_BYTES as u64;
+        let capture_preview = include_patch && inode.size <= MAX_DIFF_PREVIEW_BYTES as u64;
         let mut preview = capture_preview.then(|| Vec::with_capacity(inode.size as usize));
-        self.stream_inode_bytes(inode, inode.size, |chunk| {
-            hasher.update(chunk);
-            if let Some(buf) = preview.as_mut() {
-                buf.extend_from_slice(chunk);
+        let zeros = vec![0u8; SPARSE_ZERO_CHUNK_BYTES];
+        self.stream_inode_spans(inode, inode.size, |span| match span {
+            BlockSpan::Data(chunk) => {
+                hasher.update(chunk);
+                if let Some(buf) = preview.as_mut() {
+                    buf.extend_from_slice(chunk);
+                }
+                Ok(())
             }
-            Ok(())
+            BlockSpan::Zero(mut len) => {
+                while len > 0 {
+                    let take = len.min(zeros.len() as u64) as usize;
+                    hasher.update(&zeros[..take]);
+                    if let Some(buf) = preview.as_mut() {
+                        buf.extend_from_slice(&zeros[..take]);
+                    }
+                    len -= take as u64;
+                }
+                Ok(())
+            }
         })?;
         Ok((hasher.finalize_hex(), preview))
     }
@@ -963,97 +1319,127 @@ impl Ext4Reader {
     fn read_inode_all_bytes(&mut self, inode: &RawInode, cap: u64) -> io::Result<Vec<u8>> {
         let len = inode.size.min(cap);
         let mut out = Vec::with_capacity(len as usize);
-        self.stream_inode_bytes(inode, len, |chunk| {
-            out.extend_from_slice(chunk);
-            Ok(())
+        let zeros = vec![0u8; SPARSE_ZERO_CHUNK_BYTES];
+        self.stream_inode_spans(inode, len, |span| match span {
+            BlockSpan::Data(chunk) => {
+                out.extend_from_slice(chunk);
+                Ok(())
+            }
+            BlockSpan::Zero(mut rem) => {
+                while rem > 0 {
+                    let take = rem.min(zeros.len() as u64) as usize;
+                    out.extend_from_slice(&zeros[..take]);
+                    rem -= take as u64;
+                }
+                Ok(())
+            }
         })?;
         Ok(out)
     }
 
-    fn stream_inode_bytes(
+    fn stream_inode_spans(
         &mut self,
         inode: &RawInode,
         target_len: u64,
-        mut sink: impl FnMut(&[u8]) -> io::Result<()>,
+        mut sink: impl FnMut(BlockSpan<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         if target_len == 0 {
             return Ok(());
         }
         let bs = usize::try_from(self.sb.block_size).unwrap_or(4096);
         let num_logical_blocks = target_len.div_ceil(bs as u64);
-        let mut remaining = target_len;
-        let mut block_buf = vec![0u8; bs];
 
         if (inode.flags & EXT4_EXTENTS_FL) != 0 {
-            let mut extents = Vec::new();
-            self.collect_extents(&inode.i_block, 0, &mut extents)?;
-            let mut cursor = 0u64;
-            for ext in extents {
-                if remaining == 0 || cursor >= num_logical_blocks {
-                    break;
-                }
-                if u64::from(ext.logical_block) > cursor {
-                    let gap_blocks =
-                        (u64::from(ext.logical_block) - cursor).min(num_logical_blocks - cursor);
-                    emit_zeros(gap_blocks, bs, &mut remaining, &mut sink)?;
-                    cursor += gap_blocks;
-                }
-                if remaining == 0 {
-                    break;
-                }
-                let ext_start = u64::from(ext.logical_block);
-                let ext_end = ext_start + u64::from(ext.len);
-                if ext_end <= cursor {
-                    continue;
-                }
-                let skip = (cursor - ext_start) as usize;
-                for idx in skip..usize::from(ext.len) {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = remaining.min(bs as u64) as usize;
-                    if ext.unwritten || ext.phys_block == 0 {
-                        block_buf[..take].fill(0);
-                    } else {
-                        self.read_block_into(ext.phys_block + idx as u64, &mut block_buf)?;
-                    }
-                    sink(&block_buf[..take])?;
-                    remaining -= take as u64;
-                    cursor += 1;
-                }
-            }
-            if remaining > 0 {
-                let tail_blocks = remaining.div_ceil(bs as u64);
-                emit_zeros(tail_blocks, bs, &mut remaining, &mut sink)?;
+            let mut state = ExtentWalkState {
+                cursor: 0,
+                num_logical_blocks,
+                remaining: target_len,
+                bs,
+                next_min_logical: 0,
+                visited_blocks: HashSet::new(),
+                node_visits: 0,
+                stopped: false,
+            };
+            self.stream_extents(&inode.i_block, 0, None, &mut state, &mut sink)?;
+            if state.remaining > 0 {
+                sink(BlockSpan::Zero(state.remaining))?;
             }
             return Ok(());
         }
 
-        // Classic ext2/ext3 direct + indirect block map.
-        let mut blocks = Vec::new();
-        self.collect_indirect_blocks(&inode.i_block, num_logical_blocks, &mut blocks)?;
-        for phys in blocks {
-            if remaining == 0 {
+        // Classic ext2/ext3 direct + indirect block map (streamed lazily with DAG cycle guard).
+        let mut state = IndirectWalkState {
+            remaining: target_len,
+            bs,
+            per_blk: (self.sb.block_size / 4) as u64,
+            visited_blocks: HashSet::new(),
+            visits: 0,
+        };
+        let mut ptrs = [0u32; 15];
+        for (idx, dst) in ptrs.iter_mut().enumerate() {
+            *dst = get_u32(&inode.i_block, idx * 4);
+        }
+        let mut block_buf = vec![0u8; bs];
+        for &p in &ptrs[..12] {
+            if state.remaining == 0 {
+                return Ok(());
+            }
+            self.emit_data_or_zero(
+                u64::from(p),
+                &mut block_buf,
+                &mut state.remaining,
+                &mut sink,
+            )?;
+        }
+        for (slot, level) in [(12usize, 1u8), (13usize, 2u8), (14usize, 3u8)] {
+            if state.remaining == 0 {
                 break;
             }
-            let take = remaining.min(bs as u64) as usize;
-            if phys == 0 {
-                block_buf[..take].fill(0);
-            } else {
-                self.read_block_into(u64::from(phys), &mut block_buf)?;
-            }
-            sink(&block_buf[..take])?;
-            remaining -= take as u64;
+            self.stream_indirect_level(ptrs[slot], level, &mut state, &mut block_buf, &mut sink)?;
         }
         Ok(())
     }
 
-    fn collect_extents(
+    fn emit_data_or_zero(
+        &mut self,
+        phys_block: u64,
+        block_buf: &mut [u8],
+        remaining: &mut u64,
+        sink: &mut impl FnMut(BlockSpan<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if *remaining == 0 {
+            return Ok(());
+        }
+        let take = (*remaining).min(block_buf.len() as u64);
+        if phys_block == 0 {
+            sink(BlockSpan::Zero(take))?;
+        } else {
+            self.read_block_into(phys_block, block_buf)?;
+            sink(BlockSpan::Data(&block_buf[..take as usize]))?;
+        }
+        *remaining -= take;
+        Ok(())
+    }
+
+    fn stream_extents(
         &mut self,
         node_bytes: &[u8],
         depth_guard: usize,
-        out: &mut Vec<ExtentLeaf>,
+        expected_depth: Option<u16>,
+        state: &mut ExtentWalkState,
+        sink: &mut impl FnMut(BlockSpan<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
+        if state.stopped || state.remaining == 0 || state.cursor >= state.num_logical_blocks {
+            state.stopped = true;
+            return Ok(());
+        }
+        state.node_visits += 1;
+        if state.node_visits > MAX_EXTENT_NODE_VISITS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 extent tree exceeds node visit cap",
+            ));
+        }
         if depth_guard > MAX_EXTENT_DEPTH || node_bytes.len() < 12 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1070,100 +1456,185 @@ impl Ext4Reader {
         let entries = usize::from(get_u16(node_bytes, 2));
         let max_entries = usize::from(get_u16(node_bytes, 4));
         let depth = get_u16(node_bytes, 6);
-        if entries > max_entries || 12 + entries * 12 > node_bytes.len() {
+        if depth_guard == 0 && (max_entries > 4 || usize::from(depth) > MAX_EXTENT_DEPTH) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid root ext4 extent header bounds",
+            ));
+        }
+        if let Some(exp) = expected_depth
+            && depth != exp
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ext4 extent child depth mismatch: expected {exp}, got {depth}"),
+            ));
+        }
+        if entries > max_entries || 12 + max_entries * 12 > node_bytes.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ext4 extent entry count out of bounds",
             ));
         }
         if depth == 0 {
+            let mut block_buf = vec![0u8; state.bs];
             for i in 0..entries {
+                if state.remaining == 0 || state.cursor >= state.num_logical_blocks {
+                    state.stopped = true;
+                    return Ok(());
+                }
                 let off = 12 + i * 12;
-                let ee_block = get_u32(node_bytes, off);
+                let ee_block = u64::from(get_u32(node_bytes, off));
                 let raw_len = get_u16(node_bytes, off + 4);
                 let unwritten = raw_len > 32768;
                 let len = if unwritten { raw_len - 32768 } else { raw_len };
+                if len == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ext4 extent leaf has zero length",
+                    ));
+                }
+                if ee_block < state.next_min_logical {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ext4 extents are not strictly increasing and non-overlapping",
+                    ));
+                }
+                let ext_end = ee_block
+                    .checked_add(u64::from(len))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "extent overflow"))?;
+                state.next_min_logical = ext_end;
+                if ee_block >= state.num_logical_blocks {
+                    state.stopped = true;
+                    return Ok(());
+                }
+                if ee_block > state.cursor {
+                    let gap_blocks =
+                        (ee_block - state.cursor).min(state.num_logical_blocks - state.cursor);
+                    let gap_bytes = gap_blocks
+                        .checked_mul(state.bs as u64)
+                        .unwrap_or(state.remaining)
+                        .min(state.remaining);
+                    sink(BlockSpan::Zero(gap_bytes))?;
+                    state.remaining -= gap_bytes;
+                    state.cursor += gap_blocks;
+                    if state.remaining == 0 {
+                        state.stopped = true;
+                        return Ok(());
+                    }
+                }
                 let ee_start_hi = u64::from(get_u16(node_bytes, off + 6));
                 let ee_start_lo = u64::from(get_u32(node_bytes, off + 8));
-                out.push(ExtentLeaf {
-                    logical_block: ee_block,
-                    len,
-                    phys_block: (ee_start_hi << 32) | ee_start_lo,
-                    unwritten,
-                });
+                let phys_start = (ee_start_hi << 32) | ee_start_lo;
+                let take_blocks =
+                    (ext_end - state.cursor).min(state.num_logical_blocks - state.cursor);
+                if unwritten || phys_start == 0 {
+                    let zero_bytes = take_blocks
+                        .checked_mul(state.bs as u64)
+                        .unwrap_or(state.remaining)
+                        .min(state.remaining);
+                    sink(BlockSpan::Zero(zero_bytes))?;
+                    state.remaining -= zero_bytes;
+                    state.cursor += take_blocks;
+                } else {
+                    for idx in 0..take_blocks {
+                        if state.remaining == 0 {
+                            state.stopped = true;
+                            return Ok(());
+                        }
+                        let phys = phys_start.checked_add(idx).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "extent phys overflow")
+                        })?;
+                        self.emit_data_or_zero(phys, &mut block_buf, &mut state.remaining, sink)?;
+                        state.cursor += 1;
+                    }
+                }
             }
         } else {
-            let bs = self.sb.block_size as usize;
-            let mut child_buf = vec![0u8; bs];
+            let mut prev_ei_block: Option<u32> = None;
+            let mut child_buf = vec![0u8; state.bs];
             for i in 0..entries {
+                if state.stopped || state.remaining == 0 || state.cursor >= state.num_logical_blocks
+                {
+                    state.stopped = true;
+                    return Ok(());
+                }
                 let off = 12 + i * 12;
+                let ei_block = get_u32(node_bytes, off);
+                if let Some(prev) = prev_ei_block
+                    && ei_block <= prev
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ext4 extent index blocks are not strictly increasing",
+                    ));
+                }
+                prev_ei_block = Some(ei_block);
+                if u64::from(ei_block) >= state.num_logical_blocks {
+                    state.stopped = true;
+                    return Ok(());
+                }
                 let leaf_lo = u64::from(get_u32(node_bytes, off + 4));
                 let leaf_hi = u64::from(get_u16(node_bytes, off + 8));
                 let child_block = (leaf_hi << 32) | leaf_lo;
+                if !state.visited_blocks.insert(child_block) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("ext4 extent DAG cycle detected at block {child_block}"),
+                    ));
+                }
                 self.read_block_into(child_block, &mut child_buf)?;
-                self.collect_extents(&child_buf, depth_guard + 1, out)?;
+                self.stream_extents(&child_buf, depth_guard + 1, Some(depth - 1), state, sink)?;
             }
         }
         Ok(())
     }
 
-    fn collect_indirect_blocks(
-        &mut self,
-        i_block: &[u8; 60],
-        needed: u64,
-        out: &mut Vec<u32>,
-    ) -> io::Result<()> {
-        let mut ptrs = [0u32; 15];
-        for (idx, dst) in ptrs.iter_mut().enumerate() {
-            *dst = get_u32(i_block, idx * 4);
-        }
-        for &p in &ptrs[..12] {
-            if (out.len() as u64) >= needed {
-                return Ok(());
-            }
-            out.push(p);
-        }
-        let per_blk = (self.sb.block_size / 4) as u64;
-        if (out.len() as u64) < needed {
-            self.walk_indirect_level(ptrs[12], 1, per_blk, needed, out)?;
-        }
-        if (out.len() as u64) < needed {
-            self.walk_indirect_level(ptrs[13], 2, per_blk, needed, out)?;
-        }
-        if (out.len() as u64) < needed {
-            self.walk_indirect_level(ptrs[14], 3, per_blk, needed, out)?;
-        }
-        Ok(())
-    }
-
-    fn walk_indirect_level(
+    fn stream_indirect_level(
         &mut self,
         block: u32,
         level: u8,
-        per_blk: u64,
-        needed: u64,
-        out: &mut Vec<u32>,
+        state: &mut IndirectWalkState,
+        block_buf: &mut [u8],
+        sink: &mut impl FnMut(BlockSpan<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
-        if (out.len() as u64) >= needed {
+        if state.remaining == 0 {
             return Ok(());
         }
         if block == 0 {
-            let span = per_blk.saturating_pow(u32::from(level));
-            let zeros = span.min(needed - out.len() as u64);
-            out.resize(out.len() + zeros as usize, 0);
+            let span_blocks = state.per_blk.saturating_pow(u32::from(level));
+            let zero_bytes = span_blocks
+                .saturating_mul(state.bs as u64)
+                .min(state.remaining);
+            sink(BlockSpan::Zero(zero_bytes))?;
+            state.remaining -= zero_bytes;
             return Ok(());
         }
-        let mut buf = vec![0u8; self.sb.block_size as usize];
-        self.read_block_into(u64::from(block), &mut buf)?;
-        for &chunk in buf.as_chunks::<4>().0 {
-            if (out.len() as u64) >= needed {
+        let blk_u64 = u64::from(block);
+        state.visits += 1;
+        if state.visits > MAX_INDIRECT_VISITS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 indirect block tree exceeds visit cap",
+            ));
+        }
+        if !state.visited_blocks.insert(blk_u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ext4 indirect block DAG cycle detected at block {blk_u64}"),
+            ));
+        }
+        let mut ptr_buf = vec![0u8; state.bs];
+        self.read_block_into(blk_u64, &mut ptr_buf)?;
+        for &chunk in ptr_buf.as_chunks::<4>().0 {
+            if state.remaining == 0 {
                 break;
             }
             let ptr = u32::from_le_bytes(chunk);
             if level == 1 {
-                out.push(ptr);
+                self.emit_data_or_zero(u64::from(ptr), block_buf, &mut state.remaining, sink)?;
             } else {
-                self.walk_indirect_level(ptr, level - 1, per_blk, needed, out)?;
+                self.stream_indirect_level(ptr, level - 1, state, block_buf, sink)?;
             }
         }
         Ok(())
@@ -1182,7 +1653,10 @@ impl Ext4Reader {
         let offset = block
             .checked_mul(u64::from(self.sb.block_size))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block offset overflow"))?;
-        if offset + (buf.len() as u64) > self.file_len {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block end overflow"))?;
+        if end > self.file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("ext4 block {block} extends past image end"),
@@ -1193,29 +1667,129 @@ impl Ext4Reader {
     }
 }
 
-struct ExtentLeaf {
-    logical_block: u32,
-    len: u16,
-    phys_block: u64,
-    unwritten: bool,
+fn parse_dirent_name(raw_name: &[u8]) -> io::Result<Option<String>> {
+    let name = std::str::from_utf8(raw_name).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid non-UTF-8 ext4 directory entry name",
+        )
+    })?;
+    if name.contains('/') || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsafe separator or NUL in ext4 directory entry name",
+        ));
+    }
+    if name == "." || name == ".." {
+        return Ok(None);
+    }
+    Ok(Some(name.to_owned()))
 }
 
-fn emit_zeros(
-    blocks: u64,
-    bs: usize,
-    remaining: &mut u64,
-    sink: &mut impl FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let zeros = vec![0u8; bs];
-    for _ in 0..blocks {
-        if *remaining == 0 {
-            break;
+fn os_str_to_cstring(s: &std::ffi::OsStr) -> io::Result<CString> {
+    CString::new(s.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "NUL byte in path component"))
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    let c = os_str_to_cstring(path.as_os_str())?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_dir_at_nofollow(parent_fd: RawFd, name_c: &CString) -> io::Result<OwnedFd> {
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fstatat_nofollow(parent_fd: RawFd, name_c: &CString) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            name_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn mkdirat_checked(parent_fd: RawFd, name_c: &CString, mode: libc::mode_t) -> io::Result<()> {
+    if unsafe { libc::mkdirat(parent_fd, name_c.as_ptr(), mode) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
         }
-        let take = (*remaining).min(bs as u64) as usize;
-        sink(&zeros[..take])?;
-        *remaining -= take as u64;
     }
     Ok(())
+}
+
+fn unlinkat_checked(parent_fd: RawFd, name_c: &CString, flags: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::unlinkat(parent_fd, name_c.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn random_nonce_hex() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn make_writable_recursive(dir: &Path, depth: usize) {
+    if depth > MAX_DIR_DEPTH {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.file_type().is_dir()
+    {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(em) = fs::symlink_metadata(&p)
+                    && em.file_type().is_dir()
+                {
+                    make_writable_recursive(&p, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+fn cleanup_stage_dir(stage_dir: &Path) {
+    if fs::remove_dir_all(stage_dir).is_err() {
+        make_writable_recursive(stage_dir, 0);
+        let _ = fs::remove_dir_all(stage_dir);
+    }
 }
 
 fn get_u16(buf: &[u8], off: usize) -> u16 {
@@ -1401,6 +1975,179 @@ mod tests {
         let err_del = apply_ext4_diff_to_host(&img_b, &del_report, &host_sync).unwrap_err();
         assert_eq!(err_del.kind(), io::ErrorKind::InvalidData);
         assert!(outside.join("secret.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_blocks_colliding_symlink_and_dir_and_duplicate_names() {
+        let root = std::env::temp_dir().join(format!("cowsh-ext4-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let img = root.join("base.ext4");
+        create_ext4_image(&img, 4 * 1024 * 1024).unwrap();
+
+        // Pre-populate destination with a symlink named `sub` pointing outside.
+        let outside = root.join("outside");
+        let dest = root.join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
+
+        // Craft a directory entry `sub` (pointing to inode 11, lost+found renamed test via subdir)
+        // in root dir block directly to verify extract_ext4_to_dir rejects symlink+dir collision.
+        let mut reader = Ext4Reader::open(&img).unwrap();
+        let root_inode = reader.read_inode(EXT4_ROOT_INO).unwrap();
+        let root_blk0 = get_u32(&root_inode.i_block, 0);
+        drop(reader);
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&img)
+                .unwrap();
+            let mut blk = [0u8; 4096];
+            f.seek(SeekFrom::Start(u64::from(root_blk0) * 4096))
+                .unwrap();
+            f.read_exact(&mut blk).unwrap();
+            // Rewrite lost+found entry name to "sub" (len 3, ft=2) with rec_len=4072.
+            blk[24 + 4..24 + 6].copy_from_slice(&(4072u16).to_le_bytes());
+            blk[24 + 6] = 3;
+            blk[24 + 7] = 2;
+            blk[24 + 8..24 + 11].copy_from_slice(b"sub");
+            f.seek(SeekFrom::Start(u64::from(root_blk0) * 4096))
+                .unwrap();
+            f.write_all(&blk).unwrap();
+        }
+        let err = extract_ext4_to_dir(&img, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Also verify duplicate dirent names in the same directory are rejected.
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&img)
+                .unwrap();
+            let mut blk = [0u8; 4096];
+            f.seek(SeekFrom::Start(u64::from(root_blk0) * 4096))
+                .unwrap();
+            f.read_exact(&mut blk).unwrap();
+            blk[24 + 4..24 + 6].copy_from_slice(&12u16.to_le_bytes());
+            blk[36..40].copy_from_slice(&11u32.to_le_bytes());
+            blk[36 + 4..36 + 6].copy_from_slice(&(4060u16).to_le_bytes());
+            blk[36 + 6] = 3;
+            blk[36 + 7] = 2;
+            blk[36 + 8..36 + 11].copy_from_slice(b"sub");
+            f.seek(SeekFrom::Start(u64::from(root_blk0) * 4096))
+                .unwrap();
+            f.write_all(&blk).unwrap();
+        }
+        let fresh = root.join("fresh");
+        let err_dup = extract_ext4_to_dir(&img, &fresh).unwrap_err();
+        assert_eq!(err_dup.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_extent_dag_cycle_and_excess_depth() {
+        let root = std::env::temp_dir().join(format!("cowsh-ext4-extdag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let img = root.join("ext.ext4");
+        create_ext4_image(&img, 4 * 1024 * 1024).unwrap();
+
+        // Write a self-referencing extent index block at block 100.
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let mut ext_blk = [0u8; 4096];
+        ext_blk[0..2].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        ext_blk[2..4].copy_from_slice(&1u16.to_le_bytes()); // entries = 1
+        ext_blk[4..6].copy_from_slice(&340u16.to_le_bytes()); // max_entries = 340
+        ext_blk[6..8].copy_from_slice(&1u16.to_le_bytes()); // depth = 1
+        ext_blk[12..16].copy_from_slice(&0u32.to_le_bytes()); // ei_block = 0
+        ext_blk[16..20].copy_from_slice(&100u32.to_le_bytes()); // ei_leaf_lo = 100 (self cycle!)
+        f.seek(SeekFrom::Start(100 * 4096)).unwrap();
+        f.write_all(&ext_blk).unwrap();
+        drop(f);
+
+        let mut reader = Ext4Reader::open(&img).unwrap();
+        let mut root_hdr = [0u8; 60];
+        root_hdr[0..2].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+        root_hdr[2..4].copy_from_slice(&1u16.to_le_bytes());
+        root_hdr[4..6].copy_from_slice(&4u16.to_le_bytes());
+        root_hdr[6..8].copy_from_slice(&2u16.to_le_bytes()); // depth = 2
+        root_hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        root_hdr[16..20].copy_from_slice(&100u32.to_le_bytes());
+        let inode = RawInode {
+            mode: S_IFREG | 0o644,
+            uid: 0,
+            gid: 0,
+            size: 8192,
+            blocks_lo: 8,
+            flags: EXT4_EXTENTS_FL,
+            file_acl: 0,
+            i_block: root_hdr,
+        };
+        let err = reader
+            .stream_inode_spans(&inode, 8192, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Excess root depth (> MAX_EXTENT_DEPTH = 5) is also rejected.
+        let mut deep_hdr = root_hdr;
+        deep_hdr[6..8].copy_from_slice(&6u16.to_le_bytes());
+        let deep_inode = RawInode {
+            i_block: deep_hdr,
+            ..inode
+        };
+        let err_deep = reader
+            .stream_inode_spans(&deep_inode, 8192, |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(err_deep.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streams_huge_sparse_file_without_allocating_block_table() {
+        let root = std::env::temp_dir().join(format!("cowsh-ext4-sparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let img = root.join("sparse.ext4");
+        create_ext4_image(&img, 4 * 1024 * 1024).unwrap();
+
+        let mut reader = Ext4Reader::open(&img).unwrap();
+        let sparse_size = 1u64 << 40; // 1 TiB sparse file with zero allocated blocks
+        let sparse_inode = RawInode {
+            mode: S_IFREG | 0o644,
+            uid: 0,
+            gid: 0,
+            size: sparse_size,
+            blocks_lo: 0,
+            flags: 0,
+            file_acl: 0,
+            i_block: [0u8; 60],
+        };
+        let dest_fd = open_dir_nofollow(&root).unwrap();
+        let name_c = CString::new("huge.bin").unwrap();
+        reader
+            .extract_inode_at(&sparse_inode, dest_fd.as_raw_fd(), &name_c, false)
+            .unwrap();
+        assert_eq!(
+            fs::metadata(root.join("huge.bin")).unwrap().len(),
+            sparse_size
+        );
+
+        // Diff hashing rejects > 64 GiB instead of hanging CPU, and streams cleanly.
+        let err_hash = reader
+            .hash_and_preview_file(&sparse_inode, false)
+            .unwrap_err();
+        assert_eq!(err_hash.kind(), io::ErrorKind::InvalidData);
 
         let _ = fs::remove_dir_all(&root);
     }

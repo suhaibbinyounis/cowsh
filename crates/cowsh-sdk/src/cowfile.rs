@@ -1,13 +1,22 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 use cowsh_vmm::sha256::Sha256;
 
 use crate::matrix::{MatrixCopySpec, pack_copy_archive, shell_single_quote};
 use crate::oci;
-use crate::store::{Store, validate_name};
+use crate::store::{
+    Store, next_temp_nonce, read_regular_file_bounded, validate_name, write_file_atomic_nofollow,
+};
+
+const MAX_COWFILE_BYTES: u64 = 1024 * 1024;
+const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildStep {
@@ -126,7 +135,8 @@ impl Cowfile {
         for (k, v) in build_args {
             arg_overrides.insert(k.clone(), v.clone());
         }
-        let mut args: HashMap<String, String> = HashMap::new();
+        let mut global_args: HashMap<String, String> = HashMap::new();
+        let mut stage_args: HashMap<String, String> = HashMap::new();
 
         let logical_lines = join_continued_lines(input);
 
@@ -152,26 +162,47 @@ impl Cowfile {
             }
             let (kw_raw, rest_raw) = split_instruction(trimmed);
             let kw = kw_raw.to_ascii_uppercase();
-            let rest = expand_vars(rest_raw.trim(), &args);
+            let rest = rest_raw.trim();
+            let in_stage = current_from.is_some();
+
+            if !in_stage && !matches!(kw.as_str(), "ARG" | "FROM" | "NAME") {
+                return Err(parse_err(
+                    line_no,
+                    format!("instruction `{kw}` is not allowed before FROM"),
+                ));
+            }
 
             match kw.as_str() {
                 "ARG" => {
                     if rest.is_empty() {
                         return Err(parse_err(line_no, "ARG requires a variable name"));
                     }
-                    let (key, default_val) = match rest.split_once('=') {
+                    let (key, default_raw) = match rest.split_once('=') {
                         Some((k, v)) => (k.trim(), Some(unquote(v.trim()))),
                         None => (rest.trim(), None),
                     };
                     if !is_valid_ident(key) {
                         return Err(parse_err(line_no, format!("invalid ARG name `{key}`")));
                     }
-                    let val = arg_overrides
-                        .get(key)
-                        .cloned()
-                        .or(default_val)
-                        .unwrap_or_default();
-                    args.insert(key.to_owned(), val);
+                    if in_stage {
+                        let val = if let Some(ov) = arg_overrides.get(key) {
+                            ov.clone()
+                        } else if let Some(def_raw) = default_raw {
+                            expand_vars(&def_raw, &stage_args)
+                        } else {
+                            global_args.get(key).cloned().unwrap_or_default()
+                        };
+                        stage_args.insert(key.to_owned(), val);
+                    } else {
+                        let val = if let Some(ov) = arg_overrides.get(key) {
+                            ov.clone()
+                        } else if let Some(def_raw) = default_raw {
+                            expand_vars(&def_raw, &global_args)
+                        } else {
+                            String::new()
+                        };
+                        global_args.insert(key.to_owned(), val);
+                    }
                 }
                 "FROM" => {
                     if let Some(prev_from) = current_from.take() {
@@ -181,9 +212,22 @@ impl Cowfile {
                             steps: std::mem::take(&mut steps),
                         });
                         current_workdir = "/".to_owned();
+                        cmd = None;
+                        entrypoint = None;
                     }
-                    let (base, alias) =
-                        parse_from_arg(&rest).map_err(|msg| parse_err(line_no, msg))?;
+                    let (base_raw, alias_raw) =
+                        parse_from_arg(rest).map_err(|msg| parse_err(line_no, msg))?;
+                    let base = expand_vars(&base_raw, &global_args);
+                    reject_control_or_ws(&base, "FROM base")
+                        .map_err(|msg| parse_err(line_no, msg))?;
+                    let alias = match alias_raw {
+                        Some(a_raw) => {
+                            let a = expand_vars(&a_raw, &global_args);
+                            validate_stage_alias(&a).map_err(|msg| parse_err(line_no, msg))?;
+                            Some(a)
+                        }
+                        None => None,
+                    };
                     if let Some(ref a) = alias
                         && stages.iter().any(|s| {
                             s.alias
@@ -196,21 +240,28 @@ impl Cowfile {
                             format!("duplicate FROM stage alias `{a}`"),
                         ));
                     }
+                    stage_args.clear();
                     current_from = Some(base);
                     current_alias = alias;
                 }
                 "NAME" => {
-                    let snap = unquote(rest.trim());
+                    let active_args = if in_stage { &stage_args } else { &global_args };
+                    let snap = expand_vars(&unquote(rest), active_args);
+                    reject_control_chars(&snap, "NAME").map_err(|msg| parse_err(line_no, msg))?;
                     validate_name(&snap).map_err(|e| parse_err(line_no, e.to_string()))?;
                     name = Some(snap);
                 }
                 "MEMORY" => {
-                    let mb = parse_size_mb(&rest, 1, 16 * 1024)
+                    let val = expand_vars(rest, &stage_args);
+                    reject_control_chars(&val, "MEMORY").map_err(|msg| parse_err(line_no, msg))?;
+                    let mb = parse_size_mb(&val, 1, 16 * 1024)
                         .map_err(|msg| parse_err(line_no, format!("MEMORY: {msg}")))?;
                     memory_mb = Some(mb as usize);
                 }
                 "CPUS" => {
-                    let n: u32 = rest.trim().parse().map_err(|_| {
+                    let val = expand_vars(rest, &stage_args);
+                    reject_control_chars(&val, "CPUS").map_err(|msg| parse_err(line_no, msg))?;
+                    let n: u32 = val.trim().parse().map_err(|_| {
                         parse_err(line_no, "CPUS must be an integer between 1 and 8")
                     })?;
                     if n == 0 || n > 8 {
@@ -219,12 +270,16 @@ impl Cowfile {
                     cpus = Some(n);
                 }
                 "DISK" => {
-                    let mb = parse_size_mb(&rest, 1, 64 * 1024)
+                    let val = expand_vars(rest, &stage_args);
+                    reject_control_chars(&val, "DISK").map_err(|msg| parse_err(line_no, msg))?;
+                    let mb = parse_size_mb(&val, 1, 64 * 1024)
                         .map_err(|msg| parse_err(line_no, format!("DISK: {msg}")))?;
                     disk_size_mb = Some(mb);
                 }
                 "NET" => {
-                    let v = match rest.trim().to_ascii_lowercase().as_str() {
+                    let val = expand_vars(rest, &stage_args);
+                    reject_control_chars(&val, "NET").map_err(|msg| parse_err(line_no, msg))?;
+                    let v = match val.trim().to_ascii_lowercase().as_str() {
                         "on" | "true" | "1" | "yes" => true,
                         "off" | "false" | "0" | "no" => false,
                         other => {
@@ -239,7 +294,9 @@ impl Cowfile {
                     net = Some(v);
                 }
                 "MATRIX" => {
-                    for part in rest.split([',', ' ', '\t']) {
+                    let val = expand_vars(rest, &stage_args);
+                    reject_control_chars(&val, "MATRIX").map_err(|msg| parse_err(line_no, msg))?;
+                    for part in val.split([',', ' ', '\t']) {
                         let t = part.trim();
                         if !t.is_empty() {
                             validate_name(t).map_err(|e| parse_err(line_no, e.to_string()))?;
@@ -250,17 +307,28 @@ impl Cowfile {
                     }
                 }
                 "ENV" => {
-                    let pairs = parse_env_pairs(&rest).map_err(|msg| parse_err(line_no, msg))?;
-                    for (key, value) in pairs {
+                    let pairs = parse_env_pairs(rest).map_err(|msg| parse_err(line_no, msg))?;
+                    for (key, raw_val) in pairs {
+                        let value = expand_vars(&raw_val, &stage_args);
+                        if value.contains('\0') {
+                            return Err(parse_err(line_no, "ENV value must not contain NUL bytes"));
+                        }
                         steps.push(BuildStep::Env { key, value });
                     }
                 }
                 "WORKDIR" => {
-                    let raw_wd = unquote(rest.trim());
-                    if raw_wd.is_empty() || raw_wd.contains('\0') {
-                        return Err(parse_err(line_no, "WORKDIR requires a non-empty path"));
+                    let raw_wd = expand_vars(&unquote(rest), &stage_args);
+                    if raw_wd.is_empty()
+                        || raw_wd.contains('\0')
+                        || raw_wd.contains('\n')
+                        || raw_wd.contains('\r')
+                    {
+                        return Err(parse_err(
+                            line_no,
+                            "WORKDIR requires a valid non-empty path",
+                        ));
                     }
-                    let resolved = if raw_wd.starts_with('/') {
+                    let joined = if raw_wd.starts_with('/') {
                         raw_wd
                     } else {
                         format!(
@@ -269,14 +337,24 @@ impl Cowfile {
                             raw_wd.trim_start_matches('/')
                         )
                     };
+                    let resolved = normalize_guest_abs_path(&joined);
                     current_workdir = resolved.clone();
                     steps.push(BuildStep::Workdir(resolved));
                 }
                 "COPY" => {
-                    let (from_stage, src, dst_raw) =
-                        parse_copy_args(&rest).map_err(|msg| parse_err(line_no, msg))?;
-                    let dst = resolve_guest_dst(&dst_raw, &current_workdir);
-                    if let Some(stage_ref) = from_stage {
+                    let (from_stage_raw, src_raw, dst_raw) =
+                        parse_copy_args(rest).map_err(|msg| parse_err(line_no, msg))?;
+                    let src = expand_vars(&src_raw, &stage_args);
+                    let dst_expanded = expand_vars(&dst_raw, &stage_args);
+                    reject_control_chars(&src, "COPY source")
+                        .map_err(|msg| parse_err(line_no, msg))?;
+                    reject_control_chars(&dst_expanded, "COPY destination")
+                        .map_err(|msg| parse_err(line_no, msg))?;
+                    let dst = resolve_guest_dst(&dst_expanded, &current_workdir);
+                    if let Some(stage_ref_raw) = from_stage_raw {
+                        let stage_ref = expand_vars(&stage_ref_raw, &stage_args);
+                        reject_control_chars(&stage_ref, "COPY --from")
+                            .map_err(|msg| parse_err(line_no, msg))?;
                         let resolved_stage = resolve_prior_stage_key(&stages, &stage_ref)
                             .ok_or_else(|| {
                                 parse_err(
@@ -296,25 +374,30 @@ impl Cowfile {
                     }
                 }
                 "RUN" => {
-                    let cmd_str = parse_run_or_cmd_arg(&rest)
+                    let cmd_str = parse_run_or_cmd_arg(rest, &stage_args)
                         .map_err(|msg| parse_err(line_no, format!("RUN: {msg}")))?;
                     steps.push(BuildStep::Run(cmd_str));
                 }
                 "CMD" => {
                     cmd = Some(
-                        parse_run_or_cmd_arg(&rest)
+                        parse_run_or_cmd_arg(rest, &stage_args)
                             .map_err(|msg| parse_err(line_no, format!("CMD: {msg}")))?,
                     );
                 }
                 "ENTRYPOINT" => {
                     entrypoint = Some(
-                        parse_run_or_cmd_arg(&rest)
+                        parse_run_or_cmd_arg(rest, &stage_args)
                             .map_err(|msg| parse_err(line_no, format!("ENTRYPOINT: {msg}")))?,
                     );
                 }
                 "LABEL" => {
-                    if let Ok(pairs) = parse_env_pairs(&rest) {
-                        labels.extend(pairs);
+                    if let Ok(pairs) = parse_env_pairs(rest) {
+                        for (k, raw_v) in pairs {
+                            let v = expand_vars(&raw_v, &stage_args);
+                            if !v.contains('\0') {
+                                labels.push((k, v));
+                            }
+                        }
                     }
                 }
                 // Accepted for Dockerfile drop-in compatibility.
@@ -356,14 +439,16 @@ impl Cowfile {
         })
     }
 
-    /// Loads and parses a `Cowfile` (or `Dockerfile`) from disk.
+    /// Loads and parses a `Cowfile` (or `Dockerfile`) from disk, rejecting symlinks and oversized files.
     pub fn from_file(path: &Path, build_args: &[(String, String)]) -> io::Result<Self> {
-        let text = fs::read_to_string(path).map_err(|err| {
+        let bytes = read_regular_file_bounded(path, MAX_COWFILE_BYTES).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("failed to read `{}`: {err}", path.display()),
             )
         })?;
+        let text =
+            String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Self::parse(&text, build_args)
     }
 
@@ -456,63 +541,86 @@ impl Cowfile {
 
     /// Computes a deterministic SHA-256 build cache key from the parsed Cowfile and all `COPY` inputs.
     pub fn compute_build_hash(&self, context_dir: &Path) -> io::Result<String> {
+        self.compute_build_hash_with_base(context_dir, None)
+    }
+
+    /// Computes a deterministic length-prefixed SHA-256 build cache key including an optional base
+    /// snapshot/image digest so upstream base updates invalidate cached builds.
+    pub fn compute_build_hash_with_base(
+        &self,
+        context_dir: &Path,
+        base_digest: Option<&str>,
+    ) -> io::Result<String> {
         let canon_ctx = fs::canonicalize(context_dir)?;
         let ignore = IgnoreMatcher::load(&canon_ctx)?;
         let mut hasher = Sha256::new();
-        hasher.update(b"cowfile-v2\n");
-        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hasher.update(
-            format!(
-                "\nMEM={:?}\nCPUS={:?}\nDISK={:?}\nNET={}\n",
-                self.memory_mb,
-                self.cpus,
-                self.disk_size_mb,
-                self.effective_net()
-            )
-            .as_bytes(),
+        hash_field(&mut hasher, b"SCHEMA", b"cowfile-v3");
+        hash_field(&mut hasher, b"VER", env!("CARGO_PKG_VERSION").as_bytes());
+        hash_opt_str(
+            &mut hasher,
+            b"MEM",
+            self.memory_mb.map(|v| v.to_string()).as_deref(),
         );
+        hash_opt_str(
+            &mut hasher,
+            b"CPUS",
+            self.cpus.map(|v| v.to_string()).as_deref(),
+        );
+        hash_opt_str(
+            &mut hasher,
+            b"DISK",
+            self.disk_size_mb.map(|v| v.to_string()).as_deref(),
+        );
+        hash_field(
+            &mut hasher,
+            b"NET",
+            if self.effective_net() { b"1" } else { b"0" },
+        );
+        hash_opt_str(&mut hasher, b"BASE_DIGEST", base_digest);
         if let Some(raw_ignore) = ignore.raw_contents() {
-            hasher.update(b"IGNORE\n");
-            hasher.update(raw_ignore.as_bytes());
-            hasher.update(b"\n");
+            hash_field(&mut hasher, b"IGNORE", raw_ignore.as_bytes());
+        }
+        hash_u64(&mut hasher, b"LABEL_COUNT", self.labels.len() as u64);
+        for (k, v) in &self.labels {
+            hash_field(&mut hasher, b"LABEL_K", k.as_bytes());
+            hash_field(&mut hasher, b"LABEL_V", v.as_bytes());
         }
 
+        hash_u64(&mut hasher, b"STAGE_COUNT", self.stages.len() as u64);
         for (stage_idx, stage) in self.stages.iter().enumerate() {
-            hasher.update(format!("STAGE {stage_idx} ").as_bytes());
-            if let Some(ref alias) = stage.alias {
-                hasher.update(b"AS ");
-                hasher.update(alias.as_bytes());
-                hasher.update(b" ");
-            }
-            hasher.update(b"FROM=");
-            hasher.update(stage.from.as_bytes());
-            hasher.update(b"\n");
+            hash_u64(&mut hasher, b"STAGE_IDX", stage_idx as u64);
+            hash_opt_str(&mut hasher, b"STAGE_ALIAS", stage.alias.as_deref());
+            hash_field(&mut hasher, b"STAGE_FROM", stage.from.as_bytes());
+            hash_field(
+                &mut hasher,
+                b"STAGE_NET",
+                if stage.effective_net(self.net) {
+                    b"1"
+                } else {
+                    b"0"
+                },
+            );
+            hash_u64(&mut hasher, b"STEP_COUNT", stage.steps.len() as u64);
 
             for step in &stage.steps {
                 match step {
                     BuildStep::Env { key, value } => {
-                        hasher.update(b"ENV ");
-                        hasher.update(key.as_bytes());
-                        hasher.update(b"=");
-                        hasher.update(value.as_bytes());
-                        hasher.update(b"\n");
+                        hash_field(&mut hasher, b"STEP", b"ENV");
+                        hash_field(&mut hasher, b"K", key.as_bytes());
+                        hash_field(&mut hasher, b"V", value.as_bytes());
                     }
                     BuildStep::Workdir(wd) => {
-                        hasher.update(b"WORKDIR ");
-                        hasher.update(wd.as_bytes());
-                        hasher.update(b"\n");
+                        hash_field(&mut hasher, b"STEP", b"WORKDIR");
+                        hash_field(&mut hasher, b"WD", wd.as_bytes());
                     }
                     BuildStep::Run(cmd) => {
-                        hasher.update(b"RUN ");
-                        hasher.update(cmd.as_bytes());
-                        hasher.update(b"\n");
+                        hash_field(&mut hasher, b"STEP", b"RUN");
+                        hash_field(&mut hasher, b"CMD", cmd.as_bytes());
                     }
                     BuildStep::Copy { src, dst } => {
-                        hasher.update(b"COPY ");
-                        hasher.update(src.as_bytes());
-                        hasher.update(b" -> ");
-                        hasher.update(dst.as_bytes());
-                        hasher.update(b"\n");
+                        hash_field(&mut hasher, b"STEP", b"COPY");
+                        hash_field(&mut hasher, b"SRC", src.as_bytes());
+                        hash_field(&mut hasher, b"DST", dst.as_bytes());
                         let host_src = resolve_context_path(&canon_ctx, src)?;
                         hash_path_recursive(
                             &canon_ctx,
@@ -520,30 +628,20 @@ impl Cowfile {
                             &host_src,
                             &ignore,
                             &mut hasher,
+                            0,
                         )?;
                     }
                     BuildStep::CopyFromStage { stage, src, dst } => {
-                        hasher.update(b"COPY --from=");
-                        hasher.update(stage.as_bytes());
-                        hasher.update(b" ");
-                        hasher.update(src.as_bytes());
-                        hasher.update(b" -> ");
-                        hasher.update(dst.as_bytes());
-                        hasher.update(b"\n");
+                        hash_field(&mut hasher, b"STEP", b"COPY_FROM");
+                        hash_field(&mut hasher, b"STAGE", stage.as_bytes());
+                        hash_field(&mut hasher, b"SRC", src.as_bytes());
+                        hash_field(&mut hasher, b"DST", dst.as_bytes());
                     }
                 }
             }
         }
-        if let Some(ref cmd) = self.cmd {
-            hasher.update(b"CMD ");
-            hasher.update(cmd.as_bytes());
-            hasher.update(b"\n");
-        }
-        if let Some(ref ep) = self.entrypoint {
-            hasher.update(b"ENTRYPOINT ");
-            hasher.update(ep.as_bytes());
-            hasher.update(b"\n");
-        }
+        hash_opt_str(&mut hasher, b"CMD", self.cmd.as_deref());
+        hash_opt_str(&mut hasher, b"ENTRYPOINT", self.entrypoint.as_deref());
         Ok(hasher.finalize_hex())
     }
 
@@ -609,6 +707,7 @@ pub fn compile_stage_warm_setup(
     }
 
     let mut script_lines = vec!["set -e".to_owned()];
+    let mut copy_staged: Vec<bool> = Vec::with_capacity(copy_steps.len());
     let stdin_tar = if copy_steps.is_empty() {
         None
     } else {
@@ -616,13 +715,15 @@ pub fn compile_stage_warm_setup(
         let _guard = TempDirGuard(stage_root.clone());
         for (copy_idx, item) in copy_steps.iter().enumerate() {
             let slot_dir = stage_root.join(copy_idx.to_string());
-            fs::create_dir_all(&slot_dir)?;
+            DirBuilder::new().mode(0o700).create(&slot_dir)?;
             let matcher = if item.apply_ignore {
                 &ignore
             } else {
                 &empty_ignore
             };
-            copy_host_into_staging(&item.root_dir, &item.host_path, &slot_dir, matcher)?;
+            let copied =
+                copy_host_into_staging(&item.root_dir, &item.host_path, &slot_dir, matcher)?;
+            copy_staged.push(copied);
         }
         let (tar_bytes, _) = pack_copy_archive(
             &MatrixCopySpec {
@@ -631,6 +732,7 @@ pub fn compile_stage_warm_setup(
             },
             &[],
         )?;
+        script_lines.push("trap 'rm -rf /tmp/.cowsh-build' EXIT".to_owned());
         script_lines.push(
             "rm -rf /tmp/.cowsh-build && mkdir -p /tmp/.cowsh-build && tar -xf - -C /tmp/.cowsh-build"
                 .to_owned(),
@@ -642,6 +744,12 @@ pub fn compile_stage_warm_setup(
     for step in steps {
         match step {
             BuildStep::Env { key, value } => {
+                if !is_valid_ident(key) || value.contains('\0') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid ENV variable `{key}`"),
+                    ));
+                }
                 script_lines.push(format!("export {key}={}", shell_single_quote(value)));
             }
             BuildStep::Workdir(wd) => {
@@ -650,35 +758,44 @@ pub fn compile_stage_warm_setup(
             }
             BuildStep::Copy { .. } | BuildStep::CopyFromStage { .. } => {
                 let item = &copy_steps[copy_cursor];
+                let staged = copy_staged.get(copy_cursor).copied().unwrap_or(false);
                 let src_stage = format!("/tmp/.cowsh-build/{copy_cursor}");
-                let dst_q = shell_single_quote(&item.dst);
-                if item.host_path.is_dir() {
-                    script_lines.push(format!("mkdir -p {dst_q} && cp -a {src_stage}/. {dst_q}/"));
-                } else {
-                    let fname = item
-                        .host_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "COPY source has non-UTF-8 file name",
-                            )
-                        })?;
-                    let src_file_q = shell_single_quote(&format!("{src_stage}/{fname}"));
-                    if item.dst.ends_with('/') {
-                        script_lines
-                            .push(format!("mkdir -p {dst_q} && cp -a {src_file_q} {dst_q}"));
+                if staged {
+                    let dst_q = shell_single_quote(&item.dst);
+                    if item.host_path.is_dir() {
+                        script_lines.push(format!(
+                            "mkdir -p {dst_q} && cp -a {src_stage}/. {dst_q}/ && rm -rf {src_stage}"
+                        ));
                     } else {
-                        let parent = Path::new(&item.dst)
-                            .parent()
-                            .and_then(|p| p.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("/");
-                        let parent_q = shell_single_quote(parent);
-                        script_lines
-                            .push(format!("mkdir -p {parent_q} && cp -a {src_file_q} {dst_q}"));
+                        let fname = item
+                            .host_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "COPY source has non-UTF-8 file name",
+                                )
+                            })?;
+                        let src_file_q = shell_single_quote(&format!("{src_stage}/{fname}"));
+                        if item.dst.ends_with('/') {
+                            script_lines.push(format!(
+                                "mkdir -p {dst_q} && cp -a {src_file_q} {dst_q} && rm -rf {src_stage}"
+                            ));
+                        } else {
+                            let parent = Path::new(&item.dst)
+                                .parent()
+                                .and_then(|p| p.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("/");
+                            let parent_q = shell_single_quote(parent);
+                            script_lines.push(format!(
+                                "mkdir -p {parent_q} && cp -a {src_file_q} {dst_q} && rm -rf {src_stage}"
+                            ));
+                        }
                     }
+                } else {
+                    script_lines.push(format!("rm -rf {src_stage}"));
                 }
                 copy_cursor += 1;
             }
@@ -696,17 +813,20 @@ pub fn compile_stage_warm_setup(
 }
 
 fn resolve_prior_stage_key(stages: &[CowfileStage], raw_ref: &str) -> Option<String> {
+    if let Some(found) = stages.iter().find_map(|s| {
+        s.alias
+            .as_deref()
+            .filter(|a| a.eq_ignore_ascii_case(raw_ref))
+            .map(str::to_owned)
+    }) {
+        return Some(found);
+    }
     if let Ok(idx) = raw_ref.parse::<usize>()
         && idx < stages.len()
     {
         return Some(stages[idx].alias.clone().unwrap_or_else(|| idx.to_string()));
     }
-    stages.iter().find_map(|s| {
-        s.alias
-            .as_deref()
-            .filter(|a| a.eq_ignore_ascii_case(raw_ref))
-            .map(str::to_owned)
-    })
+    None
 }
 
 /// Discovers a `Cowfile` (or `Dockerfile`) in `dir`, preferring `Cowfile` over `Dockerfile`.
@@ -763,7 +883,8 @@ pub fn resolve_base(store: &Store, from: &str) -> io::Result<ResolvedBase> {
 
 /// Reads the cached `cowfile.sha256` sidecar from a snapshot directory, if present.
 pub fn read_cached_build_hash(snapshot_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(snapshot_dir.join("cowfile.sha256")).ok()?;
+    let bytes = read_regular_file_bounded(&snapshot_dir.join("cowfile.sha256"), 4096).ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
     let trimmed = raw.trim();
     (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| trimmed.to_owned())
@@ -771,16 +892,20 @@ pub fn read_cached_build_hash(snapshot_dir: &Path) -> Option<String> {
 
 /// Writes `cowfile.sha256` atomically into a snapshot directory.
 pub fn write_cached_build_hash(snapshot_dir: &Path, hash: &str) -> io::Result<()> {
-    let tmp = snapshot_dir.join(format!(".cowfile.sha256.tmp-{}", std::process::id()));
-    fs::write(&tmp, format!("{hash}\n"))?;
-    fs::rename(&tmp, snapshot_dir.join("cowfile.sha256"))
+    write_file_atomic_nofollow(
+        &snapshot_dir.join("cowfile.sha256"),
+        format!("{hash}\n").as_bytes(),
+        0o600,
+    )
 }
 
 const RUNTIME_CONFIG_FILE: &str = "cowfile.runtime.json";
 
 /// Reads the persisted `cowfile.runtime.json` sidecar from a snapshot directory, if present.
 pub fn read_runtime_config(snapshot_dir: &Path) -> Option<CowfileRuntime> {
-    let bytes = fs::read(snapshot_dir.join(RUNTIME_CONFIG_FILE)).ok()?;
+    let bytes =
+        read_regular_file_bounded(&snapshot_dir.join(RUNTIME_CONFIG_FILE), MAX_SIDECAR_BYTES)
+            .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -797,16 +922,14 @@ pub fn write_runtime_config(snapshot_dir: &Path, cfg: &CowfileRuntime) -> io::Re
     }
     let bytes = serde_json::to_vec_pretty(cfg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = snapshot_dir.join(format!(".{RUNTIME_CONFIG_FILE}.tmp-{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, target)
+    write_file_atomic_nofollow(&target, &bytes, 0o600)
 }
 
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        oci::remove_tree_force(&self.0);
     }
 }
 
@@ -816,9 +939,23 @@ fn temp_staging_dir(label: &str) -> io::Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("cowsh-{label}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    let base = std::env::temp_dir();
+    let mut attempt = 0u32;
+    loop {
+        let nonce = next_temp_nonce();
+        let dir = base.join(format!(
+            "cowsh-{label}-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn resolve_context_path(context_dir: &Path, rel: &str) -> io::Result<PathBuf> {
@@ -867,9 +1004,24 @@ impl IgnoreMatcher {
     pub fn load(context_dir: &Path) -> io::Result<Self> {
         for filename in [".cowshignore", ".dockerignore"] {
             let path = context_dir.join(filename);
-            if path.is_file() {
-                let raw = fs::read_to_string(&path)?;
-                return Ok(Self::parse(&raw));
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    let bytes = read_regular_file_bounded(&path, MAX_IGNORE_FILE_BYTES)?;
+                    let raw = String::from_utf8(bytes)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    return Ok(Self::parse(&raw));
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ignore file `{}` must be a regular non-symlink file",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             }
         }
         Ok(Self::default())
@@ -1042,35 +1194,59 @@ fn glob_match_str(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn hash_field(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
+    hasher.update(&(tag.len() as u64).to_le_bytes());
+    hasher.update(tag);
+    hasher.update(&(data.len() as u64).to_le_bytes());
+    hasher.update(data);
+}
+
+fn hash_u64(hasher: &mut Sha256, tag: &[u8], value: u64) {
+    hash_field(hasher, tag, &value.to_le_bytes());
+}
+
+fn hash_opt_str(hasher: &mut Sha256, tag: &[u8], value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hash_field(hasher, tag, b"1");
+            hash_field(hasher, b"VAL", s.as_bytes());
+        }
+        None => hash_field(hasher, tag, b"0"),
+    }
+}
+
 fn copy_host_into_staging(
     context_root: &Path,
     src: &Path,
     dst_dir: &Path,
     ignore: &IgnoreMatcher,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let meta = fs::symlink_metadata(src)?;
     if meta.is_dir() {
         let rel = src.strip_prefix(context_root).unwrap_or(Path::new(""));
         if !rel.as_os_str().is_empty() && ignore.can_prune_dir(rel) {
-            return Ok(());
+            return Ok(false);
         }
+        let mut any = false;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let child_src = entry.path();
             let child_dst = dst_dir.join(entry.file_name());
-            copy_entry_recursive(context_root, &child_src, &child_dst, ignore)?;
+            if copy_entry_recursive(context_root, &child_src, &child_dst, ignore, 1)? {
+                any = true;
+            }
         }
+        Ok(any)
     } else {
         let rel = src.strip_prefix(context_root).unwrap_or(src);
         if ignore.is_ignored(rel, false) {
-            return Ok(());
+            return Ok(false);
         }
         let fname = src.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "COPY source has no file name")
         })?;
-        copy_entry_recursive(context_root, src, &dst_dir.join(fname), ignore)?;
+        copy_entry_recursive(context_root, src, &dst_dir.join(fname), ignore, 1)
     }
-    Ok(())
 }
 
 fn copy_entry_recursive(
@@ -1078,18 +1254,25 @@ fn copy_entry_recursive(
     src: &Path,
     dst: &Path,
     ignore: &IgnoreMatcher,
-) -> io::Result<()> {
+    depth: usize,
+) -> io::Result<bool> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("COPY directory tree exceeds maximum depth ({MAX_WALK_DEPTH})"),
+        ));
+    }
     let meta = fs::symlink_metadata(src)?;
     let ft = meta.file_type();
     let rel = src.strip_prefix(context_root).unwrap_or(src);
     if ft.is_dir() {
         if ignore.can_prune_dir(rel) {
-            return Ok(());
+            return Ok(false);
         }
         let mut child_copied = false;
         let mut created_dir = false;
         if !ignore.is_ignored(rel, true) {
-            fs::create_dir_all(dst)?;
+            DirBuilder::new().mode(0o700).create(dst)?;
             created_dir = true;
         }
         for entry in fs::read_dir(src)? {
@@ -1104,33 +1287,61 @@ fn copy_entry_recursive(
                 fs::create_dir_all(dst)?;
                 created_dir = true;
             }
-            copy_entry_recursive(
+            if copy_entry_recursive(
                 context_root,
                 &child_src,
                 &dst.join(entry.file_name()),
                 ignore,
-            )?;
-            child_copied = true;
+                depth + 1,
+            )? {
+                child_copied = true;
+            }
         }
-        if created_dir && !child_copied && ignore.is_ignored(rel, true) {
-            let _ = fs::remove_dir(dst);
+        if created_dir {
+            if !child_copied && ignore.is_ignored(rel, true) {
+                let _ = fs::remove_dir(dst);
+                return Ok(false);
+            }
+            let _ = fs::set_permissions(dst, meta.permissions());
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     if ignore.is_ignored(rel, false) {
-        return Ok(());
+        return Ok(false);
     }
     if ft.is_symlink() {
         let target = fs::read_link(src)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, dst)?;
-        return Ok(());
+        return Ok(true);
     }
     if ft.is_file() {
-        fs::copy(src, dst)?;
-        fs::set_permissions(dst, meta.permissions())?;
+        let mut src_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(src)?;
+        let opened_meta = src_file.metadata()?;
+        if !opened_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "COPY source `{}` changed to non-regular file",
+                    src.display()
+                ),
+            ));
+        }
+        let mut dst_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)?;
+        io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.set_permissions(opened_meta.permissions())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn hash_path_recursive(
@@ -1139,7 +1350,14 @@ fn hash_path_recursive(
     path: &Path,
     ignore: &IgnoreMatcher,
     hasher: &mut Sha256,
+    depth: usize,
 ) -> io::Result<()> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("COPY directory tree exceeds maximum depth ({MAX_WALK_DEPTH})"),
+        ));
+    }
     let meta = fs::symlink_metadata(path)?;
     let ctx_rel = path.strip_prefix(context_root).unwrap_or(path);
     if meta.is_dir() {
@@ -1148,8 +1366,12 @@ fn hash_path_recursive(
         }
         if ctx_rel.as_os_str().is_empty() || !ignore.is_ignored(ctx_rel, true) {
             let rel = path.strip_prefix(root).unwrap_or(path);
-            hasher.update(rel.to_string_lossy().as_bytes());
-            hasher.update(b"\0D\0");
+            hash_field(hasher, b"DIR", rel.as_os_str().as_bytes());
+            hash_field(
+                hasher,
+                b"MODE",
+                &(meta.permissions().mode() & 0o7777).to_le_bytes(),
+            );
         }
         let mut entries: Vec<PathBuf> = fs::read_dir(path)?
             .collect::<io::Result<Vec<_>>>()?
@@ -1158,7 +1380,7 @@ fn hash_path_recursive(
             .collect();
         entries.sort();
         for child in entries {
-            hash_path_recursive(context_root, root, &child, ignore, hasher)?;
+            hash_path_recursive(context_root, root, &child, ignore, hasher, depth + 1)?;
         }
         return Ok(());
     }
@@ -1166,24 +1388,43 @@ fn hash_path_recursive(
         return Ok(());
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
-    hasher.update(rel.to_string_lossy().as_bytes());
-    hasher.update(b"\0");
     if meta.file_type().is_symlink() {
-        hasher.update(b"L");
+        hash_field(hasher, b"LINK", rel.as_os_str().as_bytes());
         let target = fs::read_link(path)?;
-        hasher.update(target.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
+        hash_field(hasher, b"TARGET", target.as_os_str().as_bytes());
     } else if meta.is_file() {
-        hasher.update(b"F");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            hasher.update(&(meta.permissions().mode() & 0o777).to_le_bytes());
+        hash_field(hasher, b"FILE", rel.as_os_str().as_bytes());
+        hash_field(
+            hasher,
+            b"MODE",
+            &(meta.permissions().mode() & 0o7777).to_le_bytes(),
+        );
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let opened_meta = file.metadata()?;
+        if !opened_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("COPY source `{}` is not a regular file", path.display()),
+            ));
         }
-        let bytes = fs::read(path)?;
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
-        hasher.update(b"\0");
+        let mut file_hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            total = total.saturating_add(n as u64);
+            file_hasher.update(&buf[..n]);
+        }
+        hash_u64(hasher, b"LEN", total);
+        hash_field(hasher, b"SHA", &file_hasher.finalize());
     }
     Ok(())
 }
@@ -1206,8 +1447,13 @@ fn join_continued_lines(input: &str) -> Vec<(usize, String)> {
             continue;
         }
 
-        if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
-            buf.push_str(without_bs);
+        let trailing_backslashes = trimmed_end
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if trailing_backslashes % 2 == 1 {
+            buf.push_str(&trimmed_end[..trimmed_end.len() - 1]);
             buf.push(' ');
         } else {
             buf.push_str(line);
@@ -1270,24 +1516,72 @@ fn expand_vars(input: &str, vars: &HashMap<String, String>) -> String {
     out
 }
 
+fn reject_control_chars(s: &str, field: &str) -> Result<(), String> {
+    if s.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    Ok(())
+}
+
+fn reject_control_or_ws(s: &str, field: &str) -> Result<(), String> {
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{field} must not be empty or contain whitespace/control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stage_alias(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid FROM stage alias `{name}`"));
+    }
+    Ok(())
+}
+
+fn normalize_guest_abs_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if let Some(s) = seg.to_str() {
+                    parts.push(s);
+                }
+            }
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
 fn parse_from_arg(rest: &str) -> Result<(String, Option<String>), String> {
     let mut tokens = rest.split_whitespace();
     let mut base = None;
     let mut alias = None;
     while let Some(tok) = tokens.next() {
         if tok.starts_with("--platform=") {
-            continue;
+            return Err("FROM --platform= is not supported (cowsh runs linux/arm64 only)".into());
         }
         if tok.eq_ignore_ascii_case("AS") {
+            if alias.is_some() {
+                return Err("duplicate AS clause in FROM".to_owned());
+            }
             let name = tokens
                 .next()
                 .ok_or_else(|| "FROM AS requires a stage alias".to_owned())?;
-            if !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            {
-                return Err(format!("invalid FROM stage alias `{name}`"));
-            }
             alias = Some(name.to_owned());
             continue;
         }
@@ -1379,7 +1673,7 @@ fn parse_copy_args(rest: &str) -> Result<(Option<String>, String, String), Strin
             }
             from_stage = Some(stage.to_owned());
         } else if w.starts_with("--chown=") || w.starts_with("--chmod=") {
-            continue;
+            return Err(format!("COPY option `{w}` is not supported"));
         } else {
             positional.push(w);
         }
@@ -1390,7 +1684,7 @@ fn parse_copy_args(rest: &str) -> Result<(Option<String>, String, String), Strin
     Ok((from_stage, positional[0].clone(), positional[1].clone()))
 }
 
-fn parse_run_or_cmd_arg(rest: &str) -> Result<String, String> {
+fn parse_run_or_cmd_arg(rest: &str, vars: &HashMap<String, String>) -> Result<String, String> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         return Err("command cannot be empty".into());
@@ -1403,11 +1697,11 @@ fn parse_run_or_cmd_arg(rest: &str) -> Result<String, String> {
         }
         return Ok(arr
             .iter()
-            .map(|a| shell_single_quote(a))
+            .map(|a| shell_single_quote(&expand_vars(a, vars)))
             .collect::<Vec<_>>()
             .join(" "));
     }
-    Ok(trimmed.to_owned())
+    Ok(expand_vars(trimmed, vars))
 }
 
 fn resolve_guest_dst(dst: &str, workdir: &str) -> String {
@@ -1599,8 +1893,100 @@ CMD ["python3", "app.py"]
         let (script, tar) = cf1.compile_warm_setup(&dir).unwrap();
         assert!(tar.is_some());
         assert!(script.contains("tar -xf - -C /tmp/.cowsh-build"));
-        assert!(script.contains("cp -a '/tmp/.cowsh-build/0/hello.txt' '/app/hello.txt'"));
+        assert!(script.contains("trap 'rm -rf /tmp/.cowsh-build' EXIT"));
+        assert!(script.contains(
+            "cp -a '/tmp/.cowsh-build/0/hello.txt' '/app/hello.txt' && rm -rf /tmp/.cowsh-build/0"
+        ));
         assert!(script.ends_with("rm -rf /tmp/.cowsh-build"));
+    }
+
+    #[test]
+    fn frames_build_hash_scopes_args_and_rejects_unsupported_flags() {
+        let dir = temp_staging_dir("cowfile-audit").unwrap();
+        let _guard = TempDirGuard(dir.clone());
+        fs::write(dir.join("a.txt"), b"x").unwrap();
+
+        // Newline injection in ENV value cannot collide with an extra RUN step.
+        let mut cf_nl = Cowfile::parse("FROM alpine\n", &[]).unwrap();
+        cf_nl.steps.push(BuildStep::Env {
+            key: "A".into(),
+            value: "1\nRUN id".into(),
+        });
+        cf_nl.stages[0].steps = cf_nl.steps.clone();
+        let cf_sep = Cowfile::parse("FROM alpine\nENV A=1\nRUN id\n", &[]).unwrap();
+        assert_ne!(
+            cf_nl.compute_build_hash(&dir).unwrap(),
+            cf_sep.compute_build_hash(&dir).unwrap()
+        );
+
+        // Base digest and labels affect build hash.
+        let h_no_base = cf_sep.compute_build_hash_with_base(&dir, None).unwrap();
+        let h_base_a = cf_sep
+            .compute_build_hash_with_base(&dir, Some("sha256:aaa"))
+            .unwrap();
+        let h_base_b = cf_sep
+            .compute_build_hash_with_base(&dir, Some("sha256:bbb"))
+            .unwrap();
+        assert_ne!(h_no_base, h_base_a);
+        assert_ne!(h_base_a, h_base_b);
+
+        // Pre-FROM ARG is NOT visible in stage unless re-declared with bare ARG.
+        let cf_scoped = Cowfile::parse(
+            "ARG V=global\nFROM alpine:${V}\nENV X=$V\nARG V\nENV Y=$V\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cf_scoped.from, "alpine:global");
+        assert_eq!(
+            cf_scoped.steps,
+            vec![
+                BuildStep::Env {
+                    key: "X".into(),
+                    value: "$V".into()
+                },
+                BuildStep::Env {
+                    key: "Y".into(),
+                    value: "global".into()
+                }
+            ]
+        );
+
+        // Stage alias takes priority over numeric index.
+        let cf_alias = Cowfile::parse(
+            "FROM alpine AS s0\nFROM alpine AS 0\nFROM alpine\nCOPY --from=0 /a /b\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            cf_alias.stages[2].steps,
+            vec![BuildStep::CopyFromStage {
+                stage: "0".into(),
+                src: "/a".into(),
+                dst: "/b".into()
+            }]
+        );
+
+        // CMD resets at new FROM; pre-FROM stage instruction, --platform, --chown, AS .. rejected.
+        let cf_reset = Cowfile::parse("FROM alpine\nCMD echo hi\nFROM alpine\n", &[]).unwrap();
+        assert_eq!(cf_reset.cmd, None);
+        assert!(Cowfile::parse("ENV A=1\nFROM alpine\n", &[]).is_err());
+        assert!(Cowfile::parse("FROM --platform=linux/amd64 alpine\n", &[]).is_err());
+        assert!(Cowfile::parse("FROM alpine AS ..\n", &[]).is_err());
+        assert!(Cowfile::parse("FROM alpine\nCOPY --chown=1:1 a.txt /a\n", &[]).is_err());
+
+        // Backslash parity: even trailing backslashes do not join next line.
+        let lines = join_continued_lines("RUN echo foo\\\\\nRUN echo bar\n");
+        assert_eq!(lines.len(), 2);
+
+        // WORKDIR normalizes `.` and `..`.
+        let cf_wd = Cowfile::parse("FROM alpine\nWORKDIR /a/b/../c/./d\n", &[]).unwrap();
+        assert_eq!(cf_wd.steps, vec![BuildStep::Workdir("/a/c/d".into())]);
+
+        // Ignored single-file COPY does not emit failing cp -a.
+        fs::write(dir.join(".cowshignore"), "a.txt\n").unwrap();
+        let cf_ign = Cowfile::parse("FROM alpine\nCOPY a.txt /app/a.txt\n", &[]).unwrap();
+        let (ign_script, _) = cf_ign.compile_warm_setup(&dir).unwrap();
+        assert!(!ign_script.contains("cp -a"));
     }
 
     #[test]

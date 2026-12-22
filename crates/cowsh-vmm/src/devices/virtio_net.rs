@@ -198,25 +198,38 @@ impl VirtioNet {
         let mut need_irq = false;
         let mut had_tx = false;
 
-        while let Some(chain) = self.queues[1].pop_avail(mem)? {
-            let mut scratch = std::mem::take(&mut self.scratch_tx);
-            scratch.clear();
-            let read_res =
-                chain.read_all_bounded(mem, &mut scratch, VIRTIO_NET_HDR_LEN + MAX_NET_FRAME_BYTES);
-            if let Err(err) = read_res {
-                self.scratch_tx = scratch;
-                return Err(err);
-            }
-            if self.queues[1].push_used(mem, chain.head_index, 0)? {
-                need_irq = true;
-            }
-            if scratch.len() > VIRTIO_NET_HDR_LEN
-                && let Some(ref mut nat) = self.nat
+        if self.queues[1].ready {
+            let budget = usize::from(self.queues[1].num.max(1));
+            let mut processed = 0usize;
+            while processed < budget
+                && let Some(chain) = self.queues[1].pop_avail(mem)?
             {
-                nat.handle_guest_tx(&scratch[VIRTIO_NET_HDR_LEN..]);
-                had_tx = true;
+                let mut scratch = std::mem::take(&mut self.scratch_tx);
+                scratch.clear();
+                let read_res = chain.read_all_bounded(
+                    mem,
+                    &mut scratch,
+                    VIRTIO_NET_HDR_LEN + MAX_NET_FRAME_BYTES,
+                );
+                if let Err(err) = read_res {
+                    self.scratch_tx = scratch;
+                    return Err(err);
+                }
+                if self.queues[1].push_used(mem, chain.head_index, 0)? {
+                    need_irq = true;
+                }
+                if scratch.len() > VIRTIO_NET_HDR_LEN
+                    && let Some(ref mut nat) = self.nat
+                {
+                    nat.handle_guest_tx(&scratch[VIRTIO_NET_HDR_LEN..]);
+                    had_tx = true;
+                }
+                self.scratch_tx = scratch;
+                processed += 1;
             }
-            self.scratch_tx = scratch;
+            if processed == budget {
+                self.work_pending = true;
+            }
         }
 
         if need_irq {
@@ -245,7 +258,9 @@ impl VirtioNet {
         let mut need_irq = false;
         let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
         hdr[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers = 1
-        while nat.has_rx_frames() {
+        let budget = usize::from(self.queues[0].num.max(1));
+        let mut processed = 0usize;
+        while processed < budget && nat.has_rx_frames() {
             let Some(chain) = self.queues[0].pop_avail(mem)? else {
                 break;
             };
@@ -261,6 +276,10 @@ impl VirtioNet {
             if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
                 need_irq = true;
             }
+            processed += 1;
+        }
+        if processed == budget && nat.has_rx_frames() {
+            self.work_pending = true;
         }
         if need_irq {
             self.interrupt_status |= VIRTIO_MMIO_INT_VRING;
@@ -275,7 +294,9 @@ impl MmioDevice for VirtioNet {
             let mut val = 0u64;
             let cfg_off = offset - 0x100;
             for i in 0..size.min(8) {
-                val |= u64::from(self.config_byte(cfg_off + i as u64)) << (i * 8);
+                if let Some(pos) = cfg_off.checked_add(i as u64) {
+                    val |= u64::from(self.config_byte(pos)) << (i * 8);
+                }
             }
             return val;
         }
@@ -326,7 +347,9 @@ impl MmioDevice for VirtioNet {
             0x024 => self.driver_features_sel = val,
             0x030 => self.queue_sel = val,
             0x038 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     let v = (val as u16).min(q.num_max);
                     if v > 0 && v.is_power_of_two() {
                         q.num = v;
@@ -338,7 +361,11 @@ impl MmioDevice for VirtioNet {
                     q.ready = val != 0;
                 }
             }
-            0x050 => self.work_pending = true,
+            0x050 => {
+                if (val as usize) < self.queues.len() {
+                    self.work_pending = true;
+                }
+            }
             0x064 => self.interrupt_status &= !val,
             0x070 => {
                 if val == 0 {
@@ -348,32 +375,44 @@ impl MmioDevice for VirtioNet {
                 }
             }
             0x080 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.desc_addr = (q.desc_addr & !0xffff_ffff) | u64::from(val);
                 }
             }
             0x084 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.desc_addr = (q.desc_addr & 0xffff_ffff) | (u64::from(val) << 32);
                 }
             }
             0x090 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.driver_addr = (q.driver_addr & !0xffff_ffff) | u64::from(val);
                 }
             }
             0x094 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.driver_addr = (q.driver_addr & 0xffff_ffff) | (u64::from(val) << 32);
                 }
             }
             0x0a0 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.device_addr = (q.device_addr & !0xffff_ffff) | u64::from(val);
                 }
             }
             0x0a4 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.device_addr = (q.device_addr & 0xffff_ffff) | (u64::from(val) << 32);
                 }
             }

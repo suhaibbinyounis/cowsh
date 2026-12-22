@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cowsh_sdk::{
-    ColdOptions, Cowsh, ExecOptions, HostMount, MatrixConfig, MatrixCopySpec, NetPolicy,
+    ColdOptions, Cowsh, ExecOptions, HostMount, MatrixConfig, MatrixCopySpec, NetPolicy, ide, pool,
     validate_host_mount,
 };
 use serde_json::{Value, json};
@@ -16,6 +17,11 @@ use serde_json::{Value, json};
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT_SECS: f64 = 30.0;
 const MAX_MCP_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_STDIN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MCP_ENV_VARS: usize = 256;
+const MAX_MCP_MATRIX_TARGETS: usize = 32;
+const MAX_MCP_SESSIONS: usize = 16;
 
 static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -51,71 +57,206 @@ fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     if unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) } == 0 {
         return Ok(());
     }
-    fs::copy(src, dst)?;
+    if let Err(err) = fs::copy(src, dst) {
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
     Ok(())
+}
+
+fn cleanup_stale_session_disks(tmp_dir: &Path) {
+    let current_uid = unsafe { libc::getuid() };
+    let Ok(entries) = fs::read_dir(tmp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("mcp-sess-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == std::process::id() || ide::is_pid_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+            && meta.uid() == current_uid
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+enum LineRead {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(LineRead::Eof);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        // Drain the rest of the oversized line so subsequent requests parse cleanly.
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = chunk.len();
+            reader.consume(len);
+        }
+        return Ok(LineRead::TooLarge);
+    }
+    if buf.len() > max_bytes {
+        return Ok(LineRead::TooLarge);
+    }
+    let line = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(LineRead::Line(line))
 }
 
 /// Runs a JSON-RPC 2.0 Model Context Protocol (MCP) server over stdin/stdout.
 pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
     let sdk = Cowsh::open()?;
+    cleanup_stale_session_disks(&sdk.store().tmp_dir());
     let mut sessions = SessionManager::default();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(reply) = handle_line(&sdk, &mut sessions, trimmed) {
-            writeln!(out, "{reply}")?;
-            out.flush()?;
+    loop {
+        match read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request line exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes")
+                    }
+                });
+                writeln!(out, "{err}")?;
+                out.flush()?;
+            }
+            LineRead::Line(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(reply) = handle_line(&sdk, &mut sessions, trimmed) {
+                    writeln!(out, "{reply}")?;
+                    out.flush()?;
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn is_valid_jsonrpc_id(id: &Value) -> bool {
+    match id {
+        Value::String(_) | Value::Null => true,
+        Value::Number(n) => n.is_i64() || n.is_u64() || n.as_f64().is_some_and(f64::is_finite),
+        _ => false,
+    }
+}
+
+fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() }
+    })
+    .to_string()
 }
 
 fn handle_line(sdk: &Cowsh, sessions: &mut SessionManager, line: &str) -> Option<String> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => {
-            return Some(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32700,
-                        "message": format!("parse error: {err}")
-                    }
-                })
-                .to_string(),
-            );
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                format!("parse error: {err}"),
+            ));
         }
     };
 
-    let id = req.get("id").cloned();
-    let method = match req.get("method").and_then(Value::as_str) {
-        Some(m) => m,
-        None => {
-            return id.map(|id| {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32600, "message": "missing method" }
-                })
-                .to_string()
-            });
+    let Some(obj) = req.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: expected JSON object (batch arrays are not supported)",
+        ));
+    };
+
+    let raw_id = obj.get("id");
+    let id = match raw_id {
+        None => None,
+        Some(v) if is_valid_jsonrpc_id(v) => Some(v.clone()),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "invalid request: `id` must be a string, number, or null",
+            ));
+        }
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request: `jsonrpc` must be \"2.0\"",
+        ));
+    }
+
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            return Some(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "invalid request: missing or invalid `method`",
+            ));
         }
     };
 
     // JSON-RPC notifications have no `id` and must not receive a response.
-    if id.is_none() || method.starts_with("notifications/") {
-        return None;
-    }
-    let id = id.unwrap_or(Value::Null);
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    // An `id`-bearing request (even starting with `notifications/`) must receive a response.
+    let id = id?;
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                id,
+                -32602,
+                "invalid params: expected JSON object",
+            ));
+        }
+    };
 
     let response = match method {
         "initialize" => json!({
@@ -263,7 +404,9 @@ pub(crate) fn tool_definitions() -> Value {
                     },
                     "jobs": {
                         "type": "integer",
-                        "description": "Max concurrent microVMs (default: auto)."
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "Max concurrent microVMs (1..=64, default: auto)."
                     },
                     "fail_fast": {
                         "type": "boolean",
@@ -350,9 +493,9 @@ pub(crate) fn tool_definitions() -> Value {
                         "description": "Optional NAT networking override. Defaults to the session's net setting (false if unset); pass false with net_allow: [] to disable."
                     },
                     "net_allow": {
-                        "type": "array",
+                        "type": ["array", "null"],
                         "items": { "type": "string" },
-                        "description": "Optional egress allowlist override (domains, IPs, or CIDRs; blocks private LAN/metadata and implies net=true). Defaults to the session's net_allow; pass [] or null to clear."
+                        "description": "Optional egress allowlist override (domains, IPs, or CIDRs; blocks private LAN/metadata and implies net=true). Defaults to the session's net_allow; pass null only when the session started without a non-empty net_allow."
                     },
                     "stdin": {
                         "type": "string",
@@ -416,6 +559,118 @@ pub(crate) fn tool_definitions() -> Value {
     ])
 }
 
+fn env_flag_disabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+}
+
+fn check_host_path_allowed_roots(host_path: &Path, field: &str) -> Result<(), (i32, String)> {
+    let Some(raw) = std::env::var_os("COWSH_MCP_ALLOWED_ROOTS").filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let canon_host = fs::canonicalize(host_path).map_err(|e| {
+        (
+            -32602,
+            format!("invalid `{field}` host path `{}`: {e}", host_path.display()),
+        )
+    })?;
+    for root in std::env::split_paths(&raw) {
+        if let Ok(canon_root) = fs::canonicalize(&root)
+            && canon_host.starts_with(&canon_root)
+        {
+            return Ok(());
+        }
+    }
+    Err((
+        -32602,
+        format!(
+            "`{field}` host path `{}` is outside COWSH_MCP_ALLOWED_ROOTS",
+            host_path.display()
+        ),
+    ))
+}
+
+fn check_mount_policy(mount: Option<&HostMount>) -> Result<(), (i32, String)> {
+    let Some(m) = mount else {
+        return Ok(());
+    };
+    if env_flag_disabled("COWSH_MCP_ALLOW_MOUNTS") {
+        return Err((
+            -32602,
+            "host mounts are disabled by COWSH_MCP_ALLOW_MOUNTS=0".to_owned(),
+        ));
+    }
+    check_host_path_allowed_roots(&m.host_path, "mount")
+}
+
+fn check_copy_policy(copy: Option<&MatrixCopySpec>) -> Result<(), (i32, String)> {
+    let Some(c) = copy else {
+        return Ok(());
+    };
+    if env_flag_disabled("COWSH_MCP_ALLOW_MOUNTS") {
+        return Err((
+            -32602,
+            "host copy paths are disabled by COWSH_MCP_ALLOW_MOUNTS=0".to_owned(),
+        ));
+    }
+    check_host_path_allowed_roots(&c.host_path, "copy")
+}
+
+fn parse_optional_string<'a>(
+    value: Option<&'a Value>,
+    field: &str,
+) -> Result<Option<&'a str>, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err((-32602, format!("`{field}` must be a string"))),
+    }
+}
+
+fn parse_optional_bool(
+    value: Option<&Value>,
+    field: &str,
+    default: bool,
+) -> Result<bool, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err((-32602, format!("`{field}` must be a boolean"))),
+    }
+}
+
+fn parse_stdin_arg(value: Option<&Value>) -> Result<Option<Vec<u8>>, (i32, String)> {
+    let Some(s) = parse_optional_string(value, "stdin")? else {
+        return Ok(None);
+    };
+    if s.len() > MAX_MCP_STDIN_BYTES {
+        return Err((
+            -32602,
+            format!("`stdin` exceeds maximum size of {MAX_MCP_STDIN_BYTES} bytes"),
+        ));
+    }
+    Ok(Some(s.as_bytes().to_vec()))
+}
+
+fn parse_jobs_arg(value: Option<&Value>) -> Result<usize, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                (
+                    -32602,
+                    "`jobs` must be an integer between 1 and 64".to_owned(),
+                )
+            })?;
+            if n == 0 || n > 64 {
+                return Err((-32602, "`jobs` must be between 1 and 64".to_owned()));
+            }
+            Ok(n as usize)
+        }
+    }
+}
+
 fn handle_tool_call(
     sdk: &Cowsh,
     sessions: &mut SessionManager,
@@ -425,10 +680,13 @@ fn handle_tool_call(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| (-32602, "missing tool name".to_owned()))?;
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Err((-32602, "`arguments` must be a JSON object".to_owned()));
+        }
+    };
 
     match name {
         "cowsh_exec" => {
@@ -436,19 +694,15 @@ fn handle_tool_call(
                 .get("command")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing required string `command`".to_owned()))?;
-            let snapshot = args
-                .get("snapshot")
-                .and_then(Value::as_str)
+            let snapshot = parse_optional_string(args.get("snapshot"), "snapshot")?
                 .map(str::to_owned)
                 .unwrap_or_else(|| sdk.store().active_default_snapshot());
             let timeout_secs = parse_timeout_arg(args.get("timeout_secs"))?;
-            let net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
-            let net_allow = parse_string_array_arg(args.get("net_allow"), "net_allow")?;
+            let net = parse_optional_bool(args.get("net"), "net", false)?;
+            let net_allow = parse_net_allow_arg(args.get("net_allow"))?;
             let mount = parse_mount_arg(args.get("mount"))?;
-            let stdin = args
-                .get("stdin")
-                .and_then(Value::as_str)
-                .map(|s| s.as_bytes().to_vec());
+            check_mount_policy(mount.as_ref())?;
+            let stdin = parse_stdin_arg(args.get("stdin"))?;
             let workdir = parse_workdir_arg(args.get("workdir"))?;
             let env = parse_env_arg(args.get("env"))?;
             let effective_command = apply_workdir(command, workdir);
@@ -526,9 +780,7 @@ fn handle_tool_call(
             })),
         },
         "cowsh_pool_status" => {
-            let snapshot = args
-                .get("snapshot")
-                .and_then(Value::as_str)
+            let snapshot = parse_optional_string(args.get("snapshot"), "snapshot")?
                 .map(str::to_owned)
                 .unwrap_or_else(|| sdk.store().active_default_snapshot());
             match sdk.pool_status(&snapshot) {
@@ -573,26 +825,28 @@ fn handle_tool_call(
                     })
                 })
                 .collect::<Result<Vec<String>, _>>()?;
+            if targets.is_empty() || targets.len() > MAX_MCP_MATRIX_TARGETS {
+                return Err((
+                    -32602,
+                    format!(
+                        "`targets` must contain between 1 and {MAX_MCP_MATRIX_TARGETS} entries"
+                    ),
+                ));
+            }
             let command = args
                 .get("command")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing required string `command`".to_owned()))?;
             let timeout_secs = parse_timeout_arg(args.get("timeout_secs"))?;
             let copy = parse_copy_arg(args.get("copy"))?;
+            check_copy_policy(copy.as_ref())?;
             let excludes = parse_string_array_arg(args.get("excludes"), "excludes")?;
             let workdir = parse_workdir_arg(args.get("workdir"))?;
             let env = parse_env_arg(args.get("env"))?;
             let mut cfg = MatrixConfig::new(targets, command);
-            cfg.jobs = args
-                .get("jobs")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(0);
-            cfg.fail_fast = args
-                .get("fail_fast")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            cfg.net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
+            cfg.jobs = parse_jobs_arg(args.get("jobs"))?;
+            cfg.fail_fast = parse_optional_bool(args.get("fail_fast"), "fail_fast", false)?;
+            cfg.net = parse_optional_bool(args.get("net"), "net", false)?;
             cfg.timeout = Some(Duration::from_secs_f64(timeout_secs));
             cfg.copy = copy;
             cfg.excludes = excludes;
@@ -645,7 +899,17 @@ fn handle_tool_call(
             }
         }
         "cowsh_session_start" => {
+            if sessions.sessions.len() >= MAX_MCP_SESSIONS {
+                return Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("maximum concurrent MCP sessions reached ({MAX_MCP_SESSIONS}); close an existing session first")
+                    }],
+                    "isError": true
+                }));
+            }
             let default_mount = parse_mount_arg(args.get("mount"))?;
+            check_mount_policy(default_mount.as_ref())?;
             if let Some(ref mount) = default_mount
                 && let Err(err) = validate_host_mount(mount)
             {
@@ -654,18 +918,10 @@ fn handle_tool_call(
                     "isError": true
                 }));
             }
-            let default_net_allow = parse_string_array_arg(args.get("net_allow"), "net_allow")?;
-            if let Err(err) = NetPolicy::from_allowlist(&default_net_allow) {
-                return Ok(json!({
-                    "content": [{ "type": "text", "text": format!("invalid session net_allow: {err}") }],
-                    "isError": true
-                }));
-            }
-            let default_net = args.get("net").and_then(Value::as_bool).unwrap_or(false)
+            let default_net_allow = parse_net_allow_arg(args.get("net_allow"))?;
+            let default_net = parse_optional_bool(args.get("net"), "net", false)?
                 || !default_net_allow.is_empty();
-            let snapshot = args
-                .get("snapshot")
-                .and_then(Value::as_str)
+            let snapshot = parse_optional_string(args.get("snapshot"), "snapshot")?
                 .map(str::to_owned)
                 .unwrap_or_else(|| sdk.store().active_default_snapshot());
             let snap_dir = match sdk.store().snapshot(&snapshot) {
@@ -772,8 +1028,41 @@ fn handle_tool_call(
             let timeout_secs = parse_timeout_arg(args.get("timeout_secs"))?;
             let net_allow = match args.get("net_allow") {
                 None => session.default_net_allow.clone(),
-                Some(Value::Null) => Vec::new(),
-                Some(v) => parse_string_array_arg(Some(v), "net_allow")?,
+                Some(Value::Null) => {
+                    if !session.default_net_allow.is_empty() {
+                        return Err((
+                            -32602,
+                            "cannot clear a session's non-empty `net_allow`".to_owned(),
+                        ));
+                    }
+                    Vec::new()
+                }
+                Some(v) => {
+                    let requested = parse_net_allow_arg(Some(v))?;
+                    if !session.default_net_allow.is_empty() {
+                        if requested.is_empty() {
+                            return Err((
+                                -32602,
+                                "cannot clear a session's non-empty `net_allow`".to_owned(),
+                            ));
+                        }
+                        for rule in &requested {
+                            if !session
+                                .default_net_allow
+                                .iter()
+                                .any(|allowed| allowed.eq_ignore_ascii_case(rule))
+                            {
+                                return Err((
+                                    -32602,
+                                    format!(
+                                        "cannot widen session `net_allow` with `{rule}` (not in session allowlist)"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    requested
+                }
             };
             let net = match args.get("net") {
                 None => session.default_net || !net_allow.is_empty(),
@@ -788,12 +1077,45 @@ fn handle_tool_call(
             let mount = match args.get("mount") {
                 None => session.default_mount.clone(),
                 Some(Value::Null) => None,
-                Some(v) => parse_mount_arg(Some(v))?,
+                Some(v) => {
+                    let requested = parse_mount_arg(Some(v))?;
+                    check_mount_policy(requested.as_ref())?;
+                    if let (Some(def_m), Some(req_m)) = (&session.default_mount, &requested) {
+                        let def_canon = fs::canonicalize(&def_m.host_path).map_err(|e| {
+                            (
+                                -32602,
+                                format!(
+                                    "session mount `{}` is invalid: {e}",
+                                    def_m.host_path.display()
+                                ),
+                            )
+                        })?;
+                        let req_canon = fs::canonicalize(&req_m.host_path).map_err(|e| {
+                            (
+                                -32602,
+                                format!(
+                                    "mount host path `{}` is invalid: {e}",
+                                    req_m.host_path.display()
+                                ),
+                            )
+                        })?;
+                        if req_canon != def_canon {
+                            return Err((
+                                -32602,
+                                "cannot override session mount to a different host path".to_owned(),
+                            ));
+                        }
+                        if def_m.read_only && !req_m.read_only {
+                            return Err((
+                                -32602,
+                                "cannot widen a read-only session mount to read-write".to_owned(),
+                            ));
+                        }
+                    }
+                    requested
+                }
             };
-            let stdin = args
-                .get("stdin")
-                .and_then(Value::as_str)
-                .map(|s| s.as_bytes().to_vec());
+            let stdin = parse_stdin_arg(args.get("stdin"))?;
             let workdir = parse_workdir_arg(args.get("workdir"))?;
             let env = parse_env_arg(args.get("env"))?;
             let effective_command = apply_workdir(command, workdir);
@@ -842,7 +1164,7 @@ fn handle_tool_call(
                 .get("session_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing required string `session_id`".to_owned()))?;
-            let patch = args.get("patch").and_then(Value::as_bool).unwrap_or(false);
+            let patch = parse_optional_bool(args.get("patch"), "patch", false)?;
             let Some(session) = sessions.sessions.get(session_id) else {
                 return Ok(json!({
                     "content": [{ "type": "text", "text": format!("unknown session `{session_id}`") }],
@@ -871,21 +1193,32 @@ fn handle_tool_call(
                 .get("session_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (-32602, "missing required string `session_id`".to_owned()))?;
-            let commit = args.get("commit").and_then(Value::as_bool).unwrap_or(false);
-            let Some(session) = sessions.sessions.remove(session_id) else {
-                return Ok(json!({
-                    "content": [{ "type": "text", "text": format!("unknown session `{session_id}`") }],
-                    "isError": true
-                }));
-            };
+            let commit = parse_optional_bool(args.get("commit"), "commit", false)?;
+            if commit && env_flag_disabled("COWSH_MCP_ALLOW_COMMIT") {
+                return Err((
+                    -32602,
+                    "session commit is disabled by COWSH_MCP_ALLOW_COMMIT=0".to_owned(),
+                ));
+            }
             if commit {
-                match sdk.commit_disk(&session.snapshot, &session.disk_path, false, None, None) {
+                let (snapshot, disk_path) = match sessions.sessions.get(session_id) {
+                    Some(s) => (s.snapshot.clone(), s.disk_path.clone()),
+                    None => {
+                        return Ok(json!({
+                            "content": [{ "type": "text", "text": format!("unknown session `{session_id}`") }],
+                            "isError": true
+                        }));
+                    }
+                };
+                match sdk.commit_disk(&snapshot, &disk_path, false, None, None) {
                     Ok(manifest) => {
+                        sessions.sessions.remove(session_id);
+                        let _ = pool::reload_if_running(sdk.store(), &snapshot);
                         let payload = json!({
                             "session_id": session_id,
                             "closed": true,
                             "committed": true,
-                            "snapshot": session.snapshot,
+                            "snapshot": snapshot,
                             "disk_sha256": manifest.disk_sha256,
                         });
                         Ok(json!({
@@ -896,18 +1229,21 @@ fn handle_tool_call(
                             "isError": false
                         }))
                     }
-                    Err(err) => {
-                        let _ = fs::remove_file(&session.disk_path);
-                        Ok(json!({
-                            "content": [{
-                                "type": "text",
-                                "text": format!("cowsh_session_close commit failed: {err}")
-                            }],
-                            "isError": true
-                        }))
-                    }
+                    Err(err) => Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": format!("cowsh_session_close commit failed (session kept intact): {err}")
+                        }],
+                        "isError": true
+                    })),
                 }
             } else {
+                let Some(session) = sessions.sessions.remove(session_id) else {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": format!("unknown session `{session_id}`") }],
+                        "isError": true
+                    }));
+                };
                 let _ = fs::remove_file(&session.disk_path);
                 let payload = json!({
                     "session_id": session_id,
@@ -965,10 +1301,10 @@ fn parse_mount_arg(value: Option<&Value>) -> Result<Option<HostMount>, (i32, Str
                     format!("invalid `mount` spec `{raw}`; expected HOST_DIR:GUEST_PATH[:ro|rw]"),
                 ));
             }
-            let host = parts[0].trim();
-            let guest = parts[1].trim();
-            if host.is_empty() {
-                return Err((-32602, format!("empty host path in `mount`: `{raw}`")));
+            let host = parts[0];
+            let guest = parts[1];
+            if host.is_empty() || host.contains('\0') {
+                return Err((-32602, format!("invalid host path in `mount`: `{raw}`")));
             }
             if !guest.starts_with('/') || guest.contains('\0') {
                 return Err((
@@ -976,7 +1312,7 @@ fn parse_mount_arg(value: Option<&Value>) -> Result<Option<HostMount>, (i32, Str
                     format!("guest mount path `{guest}` must be an absolute Linux path"),
                 ));
             }
-            let read_only = match parts.get(2).copied() {
+            let read_only = match parts.get(2).map(|m| m.trim()) {
                 None | Some("rw") => false,
                 Some("ro") => true,
                 Some(mode) => {
@@ -1011,10 +1347,8 @@ fn parse_copy_arg(value: Option<&Value>) -> Result<Option<MatrixCopySpec>, (i32,
                     format!("invalid `copy` spec `{raw}`; expected HOST_PATH:GUEST_PATH"),
                 ));
             };
-            let host = host.trim();
-            let guest = guest.trim();
-            if host.is_empty() {
-                return Err((-32602, format!("empty host path in `copy`: `{raw}`")));
+            if host.is_empty() || host.contains('\0') {
+                return Err((-32602, format!("invalid host path in `copy`: `{raw}`")));
             }
             if !guest.starts_with('/') || guest.contains('\0') {
                 return Err((
@@ -1077,19 +1411,74 @@ fn parse_string_array_arg(
     }
 }
 
+fn parse_net_allow_arg(value: Option<&Value>) -> Result<Vec<String>, (i32, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    (
+                        -32602,
+                        "each entry in `net_allow` must be a string".to_owned(),
+                    )
+                })?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err((
+                        -32602,
+                        "entries in `net_allow` cannot be empty or whitespace".to_owned(),
+                    ));
+                }
+                out.push(trimmed.to_owned());
+            }
+            if !out.is_empty() {
+                NetPolicy::from_allowlist(&out)
+                    .map_err(|e| (-32602, format!("invalid `net_allow`: {e}")))?;
+            }
+            Ok(out)
+        }
+        _ => Err((-32602, "`net_allow` must be an array of strings".to_owned())),
+    }
+}
+
+fn is_valid_posix_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn parse_env_arg(value: Option<&Value>) -> Result<Option<Vec<String>>, (i32, String)> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Ok(None);
+            }
+            if items.len() > MAX_MCP_ENV_VARS {
+                return Err((
+                    -32602,
+                    format!("`env` cannot exceed {MAX_MCP_ENV_VARS} entries"),
+                ));
+            }
             let mut env = Vec::with_capacity(items.len());
             for item in items {
                 let s = item
                     .as_str()
                     .ok_or_else(|| (-32602, "each entry in `env` must be a string".to_owned()))?;
-                if !s.contains('=') || s.starts_with('=') || s.contains('\0') {
+                let Some((k, v)) = s.split_once('=') else {
                     return Err((
                         -32602,
                         "each entry in `env` must be a valid KEY=VALUE string".to_owned(),
+                    ));
+                };
+                if !is_valid_posix_env_key(k) || v.contains('\0') {
+                    return Err((
+                        -32602,
+                        format!("invalid env entry `{s}`; expected POSIX KEY=VALUE"),
                     ));
                 }
                 env.push(s.to_owned());
@@ -1097,9 +1486,18 @@ fn parse_env_arg(value: Option<&Value>) -> Result<Option<Vec<String>>, (i32, Str
             Ok(Some(env))
         }
         Some(Value::Object(map)) => {
+            if map.is_empty() {
+                return Ok(None);
+            }
+            if map.len() > MAX_MCP_ENV_VARS {
+                return Err((
+                    -32602,
+                    format!("`env` cannot exceed {MAX_MCP_ENV_VARS} entries"),
+                ));
+            }
             let mut env = Vec::with_capacity(map.len());
             for (k, v) in map {
-                if k.is_empty() || k.contains('=') || k.contains('\0') {
+                if !is_valid_posix_env_key(k) {
                     return Err((-32602, format!("invalid env key `{k}`")));
                 }
                 let val = v
@@ -1123,7 +1521,7 @@ fn apply_workdir(command: &str, workdir: Option<&str>) -> String {
     match workdir {
         Some(dir) => {
             let escaped = dir.replace('\'', "'\\''");
-            format!("cd '{escaped}' && {command}")
+            format!("cd '{escaped}' && ( \n{command}\n )")
         }
         None => command.to_owned(),
     }
@@ -1133,8 +1531,14 @@ fn truncate_lossy(bytes: &[u8], limit: usize) -> String {
     if bytes.len() <= limit {
         String::from_utf8_lossy(bytes).into_owned()
     } else {
-        let mut s = String::from_utf8_lossy(&bytes[..limit]).into_owned();
-        s.push_str(&format!("\n... [truncated {} bytes]", bytes.len() - limit));
+        let mut end = limit;
+        // Back up before a split multi-byte UTF-8 character so truncation aligns on a char boundary.
+        while end > 0 && end > limit.saturating_sub(4) && (bytes[end] & 0b1100_0000) == 0b1000_0000
+        {
+            end -= 1;
+        }
+        let mut s = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        s.push_str(&format!("\n... [truncated {} bytes]", bytes.len() - end));
         s
     }
 }
@@ -1280,7 +1684,7 @@ mod tests {
 
         assert_eq!(
             apply_workdir("pwd", Some("/app/it's here")),
-            "cd '/app/it'\\''s here' && pwd"
+            "cd '/app/it'\\''s here' && ( \npwd\n )"
         );
         assert_eq!(apply_workdir("pwd", None), "pwd");
 
@@ -1294,12 +1698,114 @@ mod tests {
             parse_env_arg(Some(&obj)).unwrap(),
             Some(vec!["A=1".to_owned()])
         );
+        assert_eq!(parse_env_arg(Some(&json!([]))).unwrap(), None);
+        assert_eq!(parse_env_arg(Some(&json!({}))).unwrap(), None);
         assert!(parse_env_arg(Some(&json!(["NO_EQUALS"]))).is_err());
+        assert!(parse_env_arg(Some(&json!(["1BAD=val"]))).is_err());
+        assert!(parse_net_allow_arg(Some(&json!([""]))).is_err());
+        assert!(parse_net_allow_arg(Some(&json!(["  ", "pypi.org"]))).is_err());
 
         let allow = json!(["pypi.org", "*.github.com"]);
         assert_eq!(
-            parse_string_array_arg(Some(&allow), "net_allow").unwrap(),
+            parse_net_allow_arg(Some(&allow)).unwrap(),
             vec!["pypi.org".to_owned(), "*.github.com".to_owned()]
         );
+
+        assert_eq!(
+            session_exec_props["net_allow"]["type"],
+            json!(["array", "null"])
+        );
+        assert_eq!(matrix_props["jobs"]["minimum"], 1);
+        assert_eq!(matrix_props["jobs"]["maximum"], 64);
+
+        let utf8 = "aé".as_bytes(); // [b'a', 0xC3, 0xA9]
+        let trunc = truncate_lossy(utf8, 2);
+        assert!(trunc.starts_with("a\n... [truncated 2 bytes]"));
+    }
+
+    #[test]
+    fn mcp_validates_jsonrpc_envelope_and_session_boundaries() {
+        let home = std::env::temp_dir().join(format!("cowsh-mcp-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let host_a = home.join("host_a");
+        let host_b = home.join("host_b");
+        fs::create_dir_all(&host_a).unwrap();
+        fs::create_dir_all(&host_b).unwrap();
+        let sdk = Cowsh::with_home(&home);
+        let mut sessions = SessionManager::default();
+
+        // Batch arrays, empty objects, missing jsonrpc, and invalid ids return -32600.
+        for bad in [
+            "[]",
+            "{}",
+            r#"{"id":1,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        ] {
+            let reply: Value =
+                serde_json::from_str(&handle_line(&sdk, &mut sessions, bad).unwrap()).unwrap();
+            assert_eq!(reply["error"]["code"], -32600, "input={bad}");
+        }
+        // Notifications with an id must still receive a response.
+        let notif_with_id: Value = serde_json::from_str(
+            &handle_line(
+                &sdk,
+                &mut sessions,
+                r#"{"jsonrpc":"2.0","id":7,"method":"notifications/initialized"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(notif_with_id["error"]["code"], -32601);
+
+        // Session boundaries block widening :ro -> :rw, switching host path, or clearing/widening net_allow.
+        sessions.sessions.insert(
+            "s1".to_owned(),
+            McpSession {
+                snapshot: "ubuntu".to_owned(),
+                disk_path: home.join("dummy.ext4"),
+                ram_size: 128 * 1024 * 1024,
+                vcpu_count: 1,
+                default_mount: Some(HostMount::read_only(&host_a, "/work")),
+                default_net: true,
+                default_net_allow: vec!["pypi.org".to_owned()],
+            },
+        );
+        let mut call = |args: Value| {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "cowsh_session_exec", "arguments": args }
+            })
+            .to_string();
+            serde_json::from_str::<Value>(&handle_line(&sdk, &mut sessions, &line).unwrap())
+                .unwrap()
+        };
+        let widen_ro = call(json!({
+            "session_id": "s1",
+            "command": "id",
+            "mount": format!("{}:/work:rw", host_a.display())
+        }));
+        assert_eq!(widen_ro["error"]["code"], -32602);
+        let switch_host = call(json!({
+            "session_id": "s1",
+            "command": "id",
+            "mount": format!("{}:/work:ro", host_b.display())
+        }));
+        assert_eq!(switch_host["error"]["code"], -32602);
+        let clear_allow = call(json!({
+            "session_id": "s1",
+            "command": "id",
+            "net_allow": null
+        }));
+        assert_eq!(clear_allow["error"]["code"], -32602);
+        let widen_allow = call(json!({
+            "session_id": "s1",
+            "command": "id",
+            "net_allow": ["evil.example"]
+        }));
+        assert_eq!(widen_allow["error"]["code"], -32602);
+
+        let _ = fs::remove_dir_all(&home);
     }
 }

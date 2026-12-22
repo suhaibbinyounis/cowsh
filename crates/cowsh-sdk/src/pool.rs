@@ -11,14 +11,14 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use cowsh_vmm::protocol::WakeMode;
 use cowsh_vmm::{PrewarmedVm, RunIo, current_unix_time, host_ticks, ticks_to_ms};
 use serde_json::{Value, json};
 
-use crate::store::Store;
+use crate::store::{Store, read_regular_file_bounded, write_file_atomic_nofollow};
 
 pub const DEFAULT_POOL_SIZE: usize = 4;
 pub const MAX_POOL_SIZE: usize = 64;
@@ -30,7 +30,15 @@ const READY_PIPE_FD: RawFd = 4;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_SCM_FDS: usize = 8;
 const MAX_PENDING_CLIENTS: usize = 128;
+const MAX_RELOAD_WAITERS: usize = 32;
 const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(250);
+const START_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const START_TERM_GRACE: Duration = Duration::from_millis(500);
+const CLIENT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+const REFILL_BACKOFF_BASE_MS: u64 = 50;
+const REFILL_BACKOFF_MAX_MS: u64 = 10_000;
+const REFILL_CIRCUIT_BREAKER_THRESHOLD: u32 = 16;
+const MACOS_SUN_PATH_LEN: usize = 104;
 
 const EXEC_FLAG_STDIN: u8 = 1 << 0;
 const EXEC_FLAG_SIGNAL_FD: u8 = 1 << 1;
@@ -64,10 +72,18 @@ const ERR_KIND_TIMED_OUT: u8 = 1;
 const ERR_KIND_CANCELED: u8 = 2;
 
 static STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
+static STOP_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 static SIGPIPE_INIT: Once = Once::new();
 
 extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     STOP_SIGNALED.store(true, Ordering::SeqCst);
+    let fd = STOP_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(fd, (&raw const byte).cast(), 1);
+        }
+    }
 }
 
 fn ignore_sigpipe() {
@@ -76,8 +92,55 @@ fn ignore_sigpipe() {
     });
 }
 
-fn install_stop_signals() {
+fn set_nonblocking_fd(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct StopSignalState {
+    rd: OwnedFd,
+    wr: OwnedFd,
+    disarmed: bool,
+}
+
+impl StopSignalState {
+    fn disarm(&mut self) {
+        if !self.disarmed {
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            }
+            STOP_PIPE_WR.store(-1, Ordering::SeqCst);
+            self.disarmed = true;
+        }
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(self.wr.as_raw_fd(), (&raw const byte).cast(), 1);
+        }
+    }
+}
+
+impl Drop for StopSignalState {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+fn install_stop_signals() -> io::Result<StopSignalState> {
+    let (rd, wr) = create_cancel_pipe()?;
+    set_nonblocking_fd(rd.as_raw_fd())?;
+    set_nonblocking_fd(wr.as_raw_fd())?;
     STOP_SIGNALED.store(false, Ordering::SeqCst);
+    STOP_PIPE_WR.store(wr.as_raw_fd(), Ordering::SeqCst);
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_stop_signal as *const () as usize;
@@ -86,6 +149,52 @@ fn install_stop_signals() {
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
     }
+    Ok(StopSignalState {
+        rd,
+        wr,
+        disarmed: false,
+    })
+}
+
+fn verify_peer_same_uid(stream: &UnixStream) -> bool {
+    let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 || cred.cr_version != libc::XUCRED_VERSION {
+        return false;
+    }
+    cred.cr_uid == unsafe { libc::geteuid() }
+}
+
+fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0 && pid > 0).then_some(pid)
+}
+
+fn refill_backoff(consecutive_failures: u32) -> Duration {
+    let exp = consecutive_failures.saturating_sub(1).min(8);
+    let ms = REFILL_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << exp)
+        .min(REFILL_BACKOFF_MAX_MS);
+    Duration::from_millis(ms)
 }
 
 /// Sets `FD_CLOEXEC` directly on newly created/received descriptors (POSIX defines only `FD_CLOEXEC`).
@@ -392,7 +501,7 @@ fn current_nofile_scan_limit() -> libc::c_int {
         rlim_max: 0,
     };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
-        lim.rlim_cur.clamp(256, 16384) as libc::c_int
+        lim.rlim_cur.clamp(256, 262_144) as libc::c_int
     } else {
         4096
     }
@@ -973,8 +1082,8 @@ fn recv_frame(sock: &UnixStream) -> io::Result<Vec<u8>> {
     Ok(payload)
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct ManifestStamp {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
     dev: u64,
     ino: u64,
     size: u64,
@@ -982,15 +1091,47 @@ struct ManifestStamp {
     mtime_nsec: i64,
 }
 
+impl FileStamp {
+    fn from_path_opt(path: &Path) -> io::Result<Option<Self>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.size(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestStamp {
+    manifest: FileStamp,
+    mem: Option<FileStamp>,
+    state: Option<FileStamp>,
+    disk: Option<FileStamp>,
+    runtime: Option<FileStamp>,
+}
+
 impl ManifestStamp {
     fn capture(manifest_path: &Path) -> io::Result<Self> {
-        let meta = fs::metadata(manifest_path)?;
+        let meta = fs::symlink_metadata(manifest_path)?;
+        let dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
         Ok(Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.size(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
+            manifest: FileStamp {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.size(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+            },
+            mem: FileStamp::from_path_opt(&dir.join("base.mem"))?,
+            state: FileStamp::from_path_opt(&dir.join("base.state"))?,
+            disk: FileStamp::from_path_opt(&dir.join("base.ext4"))?,
+            runtime: FileStamp::from_path_opt(&dir.join("cowfile.runtime.json"))?,
         })
     }
 }
@@ -1088,7 +1229,10 @@ impl PendingClient {
                     return ClientReadState::Closed;
                 }
                 self.expected_len = Some(len);
-                self.buf.reserve(4 + len);
+                let want = (4 + len).min(64 * 1024);
+                if self.buf.try_reserve(want).is_err() {
+                    return ClientReadState::Closed;
+                }
                 self.buf.extend_from_slice(&scratch[..n]);
                 continue;
             }
@@ -1103,7 +1247,10 @@ impl PendingClient {
                     return ClientReadState::Closed;
                 }
                 self.expected_len = Some(len);
-                self.buf.reserve((4 + len).saturating_sub(self.buf.len()));
+                let want = (4 + len).min(64 * 1024).saturating_sub(self.buf.len());
+                if want > 0 && self.buf.try_reserve(want).is_err() {
+                    return ClientReadState::Closed;
+                }
             }
             if let Some(len) = self.expected_len {
                 if self.buf.len() == 4 + len {
@@ -1127,6 +1274,7 @@ struct Coordinator {
     executable: PathBuf,
     target_size: usize,
     listener: UnixListener,
+    stop_sig: StopSignalState,
     _lock_file: File,
     stamp: Option<ManifestStamp>,
     generation: u64,
@@ -1141,6 +1289,9 @@ struct Coordinator {
     pending_indices: Vec<usize>,
     ready_pipe: Option<File>,
     initial_failures: usize,
+    consecutive_warm_failures: u32,
+    next_refill_at: Option<Instant>,
+    accept_backoff_until: Option<Instant>,
     started_at: Instant,
     first_ready_ms: Option<f64>,
     full_ready_ms: Option<f64>,
@@ -1241,7 +1392,33 @@ impl Coordinator {
         Ok(())
     }
 
+    fn record_warm_failure(&mut self, is_initial: bool) {
+        self.worker_failures += 1;
+        if is_initial {
+            self.initial_failures += 1;
+        } else {
+            self.consecutive_warm_failures = self.consecutive_warm_failures.saturating_add(1);
+            if self.consecutive_warm_failures < REFILL_CIRCUIT_BREAKER_THRESHOLD {
+                self.next_refill_at =
+                    Some(Instant::now() + refill_backoff(self.consecutive_warm_failures));
+            } else {
+                self.next_refill_at = None;
+            }
+        }
+    }
+
     fn refill(&mut self, is_initial: bool) {
+        if !is_initial {
+            if self.consecutive_warm_failures >= REFILL_CIRCUIT_BREAKER_THRESHOLD {
+                return;
+            }
+            if let Some(when) = self.next_refill_at
+                && Instant::now() < when
+            {
+                return;
+            }
+            self.next_refill_at = None;
+        }
         let active_matching = self
             .ready
             .iter()
@@ -1255,10 +1432,7 @@ impl Coordinator {
         for _ in active_matching..self.target_size {
             if let Err(err) = self.spawn_worker(is_initial) {
                 eprintln!("cowsh pool: failed to spawn worker: {err}");
-                self.worker_failures += 1;
-                if is_initial {
-                    self.initial_failures += 1;
-                }
+                self.record_warm_failure(is_initial);
                 break;
             }
         }
@@ -1342,6 +1516,7 @@ impl Coordinator {
                 let _ = pipe.write_all(b"ERR:could not start requested pool size\n");
                 let _ = pipe.flush();
                 STOP_SIGNALED.store(true, Ordering::SeqCst);
+                self.stop_sig.wake();
                 return;
             }
             self.ready_pipe = Some(pipe);
@@ -1356,6 +1531,7 @@ impl Coordinator {
                 RESP_ERROR
             };
             for waiter in self.reload_waiters.drain(..) {
+                let _ = waiter.set_write_timeout(Some(Duration::from_millis(50)));
                 let _ = send_frame(&waiter, &[reply]);
             }
         }
@@ -1365,9 +1541,12 @@ impl Coordinator {
         // Process in reverse index order so swap_remove preserves earlier indices.
         for &idx in ready_indices.iter().rev() {
             let mut w = self.warming.swap_remove(idx);
+            let _ = w.sock.set_read_timeout(Some(Duration::from_millis(50)));
             match recv_frame(&w.sock) {
                 Ok(frame) if frame.first() == Some(&WORKER_READY) => {
                     if w.generation == self.generation {
+                        self.consecutive_warm_failures = 0;
+                        self.next_refill_at = None;
                         if self.first_ready_ms.is_none() {
                             self.first_ready_ms = Some(elapsed_ms(self.started_at));
                         }
@@ -1404,26 +1583,27 @@ impl Coordinator {
                         "cowsh pool: worker failed to warm `{}`: {msg}",
                         self.snapshot
                     );
-                    if w.is_initial {
-                        self.initial_failures += 1;
-                    }
-                    drop(w.sock);
-                    self.busy.push(BusyWorker {
-                        child: w.child,
-                        supervisor: None,
-                        expected_exit: false,
-                    });
-                }
-                Ok(_) | Err(_) => {
-                    if w.is_initial {
-                        self.initial_failures += 1;
+                    if w.generation == self.generation {
+                        self.record_warm_failure(w.is_initial);
                     }
                     drop(w.sock);
                     let _ = w.child.kill();
                     self.busy.push(BusyWorker {
                         child: w.child,
                         supervisor: None,
-                        expected_exit: false,
+                        expected_exit: true,
+                    });
+                }
+                Ok(_) | Err(_) => {
+                    if w.generation == self.generation {
+                        self.record_warm_failure(w.is_initial);
+                    }
+                    drop(w.sock);
+                    let _ = w.child.kill();
+                    self.busy.push(BusyWorker {
+                        child: w.child,
+                        supervisor: None,
+                        expected_exit: true,
                     });
                 }
             }
@@ -1433,12 +1613,13 @@ impl Coordinator {
     fn handle_ready_hup(&mut self, hup_indices: &[usize]) {
         for &idx in hup_indices.iter().rev() {
             if let Some(mut w) = self.ready.remove(idx) {
+                self.worker_failures += 1;
                 drop(w.sock);
                 let _ = w.child.kill();
                 self.busy.push(BusyWorker {
                     child: w.child,
                     supervisor: None,
-                    expected_exit: false,
+                    expected_exit: true,
                 });
             }
         }
@@ -1498,6 +1679,11 @@ impl Coordinator {
 
         match op {
             OP_STATUS => {
+                if !fds.is_empty() || body.len() > 2 {
+                    drop(fds);
+                    let _ = send_frame(&client, &[RESP_ERROR]);
+                    return;
+                }
                 drop(fds);
                 self.reap_children();
                 let reset_window = body.first().copied() == Some(1);
@@ -1527,6 +1713,7 @@ impl Coordinator {
                     .then(|| self.replenish_total_ms / self.replenish_count as f64);
                 let max_replenish_ms = (self.replenish_count > 0).then_some(self.max_replenish_ms);
                 let payload = json!({
+                    "running": true,
                     "snapshot": self.snapshot,
                     "pid": std::process::id(),
                     "target_size": self.target_size,
@@ -1568,13 +1755,30 @@ impl Coordinator {
                 let _ = send_frame(&client, &resp);
             }
             OP_STOP => {
+                if !fds.is_empty() || !body.is_empty() {
+                    drop(fds);
+                    let _ = send_frame(&client, &[RESP_ERROR]);
+                    return;
+                }
                 drop(fds);
                 let _ = send_frame(&client, &[RESP_OK]);
                 STOP_SIGNALED.store(true, Ordering::SeqCst);
+                self.stop_sig.wake();
             }
             OP_RELOAD => {
+                if !fds.is_empty() || !body.is_empty() {
+                    drop(fds);
+                    let _ = send_frame(&client, &[RESP_ERROR]);
+                    return;
+                }
                 drop(fds);
+                if self.reload_waiters.len() >= MAX_RELOAD_WAITERS {
+                    let _ = send_frame(&client, &[RESP_BUSY]);
+                    return;
+                }
                 self.stamp = ManifestStamp::capture(&self.manifest_path).ok();
+                self.consecutive_warm_failures = 0;
+                self.next_refill_at = None;
                 self.discard_stale_workers();
                 #[cfg(debug_assertions)]
                 if self.injected_reload_failures > 0 {
@@ -1590,7 +1794,6 @@ impl Coordinator {
                     };
                     let _ = send_frame(&client, &[reply]);
                 } else {
-                    let _ = client.set_write_timeout(None);
                     self.reload_waiters.push(client);
                 }
             }
@@ -1615,6 +1818,7 @@ impl Coordinator {
                     }
                     Err(_) => {
                         self.stale_rejects += 1;
+                        self.stamp = None;
                         self.discard_stale_workers();
                         let _ = send_frame(&client, &[RESP_STALE]);
                         return;
@@ -1660,7 +1864,11 @@ impl Coordinator {
                             ..TRACE_COORD_DISPATCH_TICKS_OFFSET + 8]
                             .copy_from_slice(&dispatch_ticks.to_le_bytes());
                     }
+                    let _ = worker
+                        .sock
+                        .set_write_timeout(Some(Duration::from_millis(250)));
                     if send_frame_with_fds(&worker.sock, &frame, &pass_fds[..pass_len]).is_ok() {
+                        let _ = worker.sock.set_write_timeout(None);
                         self.busy.push(BusyWorker {
                             child: worker.child,
                             supervisor: Some(worker.sock),
@@ -1670,12 +1878,13 @@ impl Coordinator {
                         dispatched = true;
                         break;
                     }
+                    self.worker_failures += 1;
                     drop(worker.sock);
                     let _ = worker.child.kill();
                     self.busy.push(BusyWorker {
                         child: worker.child,
                         supervisor: None,
-                        expected_exit: false,
+                        expected_exit: true,
                     });
                 }
                 self.window_min_ready = self.window_min_ready.min(self.ready.len());
@@ -1711,15 +1920,33 @@ impl Coordinator {
             self.reap_children();
             self.expire_pending_clients(Instant::now());
             self.maybe_notify_ready();
+            if self.ready_pipe.is_none()
+                && self.reload_waiters.is_empty()
+                && let Some(when) = self.next_refill_at
+                && Instant::now() >= when
+            {
+                self.refill(false);
+            }
             if STOP_SIGNALED.load(Ordering::SeqCst) {
                 break;
             }
 
-            let listen_listener = self.pending.len() < MAX_PENDING_CLIENTS;
-            let warming_start = usize::from(listen_listener);
+            let now = Instant::now();
+            if self.accept_backoff_until.is_some_and(|until| now >= until) {
+                self.accept_backoff_until = None;
+            }
+            let listen_listener =
+                self.pending.len() < MAX_PENDING_CLIENTS && self.accept_backoff_until.is_none();
+            let listener_start = 1usize; // slot 0 is always the self-pipe stop fd.
+            let warming_start = listener_start + usize::from(listen_listener);
             let ready_start = warming_start + self.warming.len();
             let pending_start = ready_start + self.ready.len();
             self.pollfds.clear();
+            self.pollfds.push(libc::pollfd {
+                fd: self.stop_sig.rd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
             if listen_listener {
                 self.pollfds.push(libc::pollfd {
                     fd: self.listener.as_raw_fd(),
@@ -1751,9 +1978,22 @@ impl Coordinator {
                 });
             }
 
-            let timeout_ms = if let Some(min_dl) = self.pending.iter().map(|p| p.deadline).min() {
-                let rem = min_dl.saturating_duration_since(Instant::now());
-                (rem.as_millis() as i32).clamp(1, 50)
+            let mut next_timeout_ms: Option<i32> = None;
+            let mut clamp_timeout = |dur: Duration| {
+                let ms = (dur.as_millis() as i32).clamp(1, 50);
+                next_timeout_ms = Some(next_timeout_ms.map_or(ms, |cur| cur.min(ms)));
+            };
+            if let Some(min_dl) = self.pending.iter().map(|p| p.deadline).min() {
+                clamp_timeout(min_dl.saturating_duration_since(now));
+            }
+            if let Some(refill_at) = self.next_refill_at {
+                clamp_timeout(refill_at.saturating_duration_since(now));
+            }
+            if let Some(accept_at) = self.accept_backoff_until {
+                clamp_timeout(accept_at.saturating_duration_since(now));
+            }
+            let timeout_ms = if let Some(ms) = next_timeout_ms {
+                ms
             } else if self.ready_pipe.is_some() || !self.busy.is_empty() || !self.warming.is_empty()
             {
                 50
@@ -1775,6 +2015,10 @@ impl Coordinator {
                 }
                 return Err(err);
             }
+            if (self.pollfds[0].revents & libc::POLLIN) != 0 || STOP_SIGNALED.load(Ordering::SeqCst)
+            {
+                break;
+            }
 
             let mut ready_indices = std::mem::take(&mut self.ready_indices);
             let mut hup_indices = std::mem::take(&mut self.hup_indices);
@@ -1785,7 +2029,7 @@ impl Coordinator {
 
             for i in 0..self.warming.len() {
                 if self.pollfds[warming_start + i].revents
-                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)
+                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
                     != 0
                 {
                     ready_indices.push(i);
@@ -1810,6 +2054,9 @@ impl Coordinator {
 
             if !ready_indices.is_empty() {
                 self.handle_warming_events(&ready_indices);
+                if self.ready_pipe.is_none() && self.reload_waiters.is_empty() {
+                    self.refill(false);
+                }
             }
             if !hup_indices.is_empty() {
                 self.handle_ready_hup(&hup_indices);
@@ -1833,10 +2080,13 @@ impl Coordinator {
             self.hup_indices = hup_indices;
             self.pending_indices = pending_indices;
 
-            if listen_listener && (self.pollfds[0].revents & libc::POLLIN) != 0 {
+            if listen_listener && (self.pollfds[listener_start].revents & libc::POLLIN) != 0 {
                 while self.pending.len() < MAX_PENDING_CLIENTS {
                     match self.listener.accept() {
                         Ok((stream, _)) => {
+                            if !verify_peer_same_uid(&stream) {
+                                continue;
+                            }
                             if let Ok(mut pending) = PendingClient::new(stream) {
                                 match pending.try_read_step() {
                                     ClientReadState::Complete(frame, fds) => {
@@ -1851,6 +2101,19 @@ impl Coordinator {
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.raw_os_error(),
+                                Some(libc::ECONNABORTED | libc::EPROTO)
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                            self.accept_backoff_until =
+                                Some(Instant::now() + Duration::from_millis(25));
+                            break;
+                        }
                         Err(e) => return Err(e),
                     }
                     if STOP_SIGNALED.load(Ordering::SeqCst) {
@@ -1865,10 +2128,12 @@ impl Coordinator {
 
 impl Drop for Coordinator {
     fn drop(&mut self) {
+        self.stop_sig.disarm();
         self.pending.clear();
+        self.reload_waiters.clear();
         self.generation = self.generation.saturating_add(1);
         // Tear down warming, standby, and active supervisor channels first so all workers exit concurrently.
-        let warming_children: Vec<WorkerProc> = self
+        let mut warming_children: Vec<WorkerProc> = self
             .warming
             .drain(..)
             .map(|mut w| {
@@ -1877,7 +2142,7 @@ impl Drop for Coordinator {
                 w.child
             })
             .collect();
-        let ready_children: Vec<WorkerProc> = self
+        let mut ready_children: Vec<WorkerProc> = self
             .ready
             .drain(..)
             .map(|w| {
@@ -1890,25 +2155,15 @@ impl Drop for Coordinator {
             // Closing the supervisor channel asks the worker to cancel its guest.
             worker.supervisor.take();
         }
-        let mut standby_wait_errors = 0usize;
-        for mut child in warming_children {
-            if let Err(err) = child.wait()
-                && err.raw_os_error() != Some(libc::ECHILD)
-            {
-                standby_wait_errors += 1;
-            }
-        }
-        for mut child in ready_children {
-            if let Err(err) = child.wait()
-                && err.raw_os_error() != Some(libc::ECHILD)
-            {
-                standby_wait_errors += 1;
-            }
-        }
+        let warming_summary =
+            shutdown_wait_and_escalate(&mut warming_children, BUSY_CANCEL_GRACE, BUSY_TERM_GRACE);
+        let ready_summary =
+            shutdown_wait_and_escalate(&mut ready_children, BUSY_CANCEL_GRACE, BUSY_TERM_GRACE);
         let mut busy_children: Vec<BusyWorker> = std::mem::take(&mut self.busy);
         let summary =
             shutdown_wait_and_escalate(&mut busy_children, BUSY_CANCEL_GRACE, BUSY_TERM_GRACE);
-        let total_wait_errors = standby_wait_errors + summary.wait_errors;
+        let total_wait_errors =
+            warming_summary.wait_errors + ready_summary.wait_errors + summary.wait_errors;
         if total_wait_errors > 0 {
             eprintln!(
                 "cowsh pool: coordinator shutdown encountered {total_wait_errors} child wait error(s)"
@@ -1942,9 +2197,9 @@ trait ShutdownChild {
     fn wait_reap(&mut self) -> bool;
 }
 
-impl ShutdownChild for BusyWorker {
+impl ShutdownChild for WorkerProc {
     fn try_wait_state(&mut self) -> TryWaitState {
-        match self.child.try_wait() {
+        match self.try_wait() {
             Ok(Some(_)) => TryWaitState::Exited,
             Ok(None) => TryWaitState::Running,
             Err(err) if err.raw_os_error() == Some(libc::ECHILD) => TryWaitState::AlreadyReaped,
@@ -1959,15 +2214,29 @@ impl ShutdownChild for BusyWorker {
         ) {
             return false;
         }
-        let rc = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        let rc = unsafe { libc::kill(self.id() as libc::pid_t, signal) };
         rc == 0
     }
 
     fn wait_reap(&mut self) -> bool {
-        match self.child.wait() {
+        match self.wait() {
             Ok(_) => true,
             Err(err) => err.raw_os_error() == Some(libc::ECHILD),
         }
+    }
+}
+
+impl ShutdownChild for BusyWorker {
+    fn try_wait_state(&mut self) -> TryWaitState {
+        self.child.try_wait_state()
+    }
+
+    fn send_signal(&mut self, signal: libc::c_int) -> bool {
+        self.child.send_signal(signal)
+    }
+
+    fn wait_reap(&mut self) -> bool {
+        self.child.wait_reap()
     }
 }
 
@@ -2239,26 +2508,23 @@ pub fn run_coordinator(
     ready_fd: Option<RawFd>,
 ) -> io::Result<()> {
     ignore_sigpipe();
-    install_stop_signals();
     raise_nofile_limit();
-    if size == 0 || size > MAX_POOL_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("pool size must be between 1 and {MAX_POOL_SIZE}"),
-        ));
-    }
 
-    let store = Store::open()?;
-    store.ensure_run_dir()?;
-    let snapshot_dir = store.snapshot(snapshot_name)?;
-    let sock_path = store.pool_socket(snapshot_name)?;
-    let pid_path = store.pool_pid(snapshot_name)?;
-    let lock_path = store.pool_lock(snapshot_name)?;
-
-    let ready_pipe = ready_fd.map(|fd| {
-        let _ = set_cloexec_new(fd);
-        unsafe { File::from_raw_fd(fd) }
-    });
+    let ready_pipe = match ready_fd {
+        Some(fd) => {
+            if fd <= 2 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid pool coordinator ready_fd {fd}"),
+                ));
+            }
+            let _ = set_cloexec_new(fd);
+            // SAFETY: `fd` was validated as an open non-stdio descriptor inherited specifically
+            // for the one-shot startup readiness protocol, and ownership transfers here once.
+            Some(unsafe { File::from_raw_fd(fd) })
+        }
+        None => None,
+    };
 
     let fail = |mut pipe: Option<File>, err: io::Error| -> io::Result<()> {
         if let Some(ref mut p) = pipe {
@@ -2268,12 +2534,64 @@ pub fn run_coordinator(
         Err(err)
     };
 
+    if size == 0 || size > MAX_POOL_SIZE {
+        return fail(
+            ready_pipe,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("pool size must be between 1 and {MAX_POOL_SIZE}"),
+            ),
+        );
+    }
+
+    let stop_sig = match install_stop_signals() {
+        Ok(s) => s,
+        Err(e) => return fail(ready_pipe, e),
+    };
+
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => return fail(ready_pipe, e),
+    };
+    if let Err(e) = store.ensure_run_dir() {
+        return fail(ready_pipe, e);
+    }
+    let snapshot_dir = match store.snapshot(snapshot_name) {
+        Ok(p) => p,
+        Err(e) => return fail(ready_pipe, e),
+    };
+    let sock_path = match store.pool_socket(snapshot_name) {
+        Ok(p) => p,
+        Err(e) => return fail(ready_pipe, e),
+    };
+    if sock_path.as_os_str().as_bytes().len() >= MACOS_SUN_PATH_LEN {
+        return fail(
+            ready_pipe,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "pool socket path exceeds macOS {MACOS_SUN_PATH_LEN}-byte sun_path limit: {}",
+                    sock_path.display()
+                ),
+            ),
+        );
+    }
+    let pid_path = match store.pool_pid(snapshot_name) {
+        Ok(p) => p,
+        Err(e) => return fail(ready_pipe, e),
+    };
+    let lock_path = match store.pool_lock(snapshot_name) {
+        Ok(p) => p,
+        Err(e) => return fail(ready_pipe, e),
+    };
+
     let lock_file = match OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
     {
         Ok(f) => f,
@@ -2302,8 +2620,24 @@ pub fn run_coordinator(
         }
     };
 
-    if sock_path.exists() {
-        let _ = fs::remove_file(&sock_path);
+    match fs::symlink_metadata(&sock_path) {
+        Ok(meta) if (meta.mode() & u32::from(libc::S_IFMT)) == u32::from(libc::S_IFSOCK) => {
+            let _ = fs::remove_file(&sock_path);
+        }
+        Ok(_) => {
+            return fail(
+                ready_pipe,
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-socket file at {}",
+                        sock_path.display()
+                    ),
+                ),
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return fail(ready_pipe, e),
     }
     let listener = match UnixListener::bind(&sock_path) {
         Ok(l) => l,
@@ -2317,8 +2651,14 @@ pub fn run_coordinator(
         let _ = fs::remove_file(&sock_path);
         return fail(ready_pipe, e);
     }
-    let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
-    let _ = fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600));
+    if let Err(e) = write_file_atomic_nofollow(
+        &pid_path,
+        format!("{}\n", std::process::id()).as_bytes(),
+        0o600,
+    ) {
+        let _ = fs::remove_file(&sock_path);
+        return fail(ready_pipe, e);
+    }
 
     let executable = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -2337,6 +2677,7 @@ pub fn run_coordinator(
         executable,
         target_size: size,
         listener,
+        stop_sig,
         _lock_file: lock_file,
         stamp: Some(stamp),
         generation: 1,
@@ -2345,12 +2686,15 @@ pub fn run_coordinator(
         busy: Vec::with_capacity(size),
         pending: Vec::new(),
         reload_waiters: Vec::new(),
-        pollfds: Vec::with_capacity(1 + size * 2),
+        pollfds: Vec::with_capacity(2 + size * 2),
         ready_indices: Vec::with_capacity(size),
         hup_indices: Vec::with_capacity(size),
         pending_indices: Vec::with_capacity(8),
         ready_pipe,
         initial_failures: 0,
+        consecutive_warm_failures: 0,
+        next_refill_at: None,
+        accept_backoff_until: None,
         started_at: Instant::now(),
         first_ready_ms: None,
         full_ready_ms: None,
@@ -2375,7 +2719,10 @@ pub fn run_coordinator(
     coord.run()
 }
 
-fn cleanup_stale_pool_files(store: &Store, snapshot_name: &str) {
+fn cleanup_stale_pool_files(store: &Store, snapshot_name: &str, holds_start_lock: bool) {
+    let Ok(start_lock_path) = store.pool_start_lock(snapshot_name) else {
+        return;
+    };
     let Ok(lock_path) = store.pool_lock(snapshot_name) else {
         return;
     };
@@ -2385,7 +2732,28 @@ fn cleanup_stale_pool_files(store: &Store, snapshot_name: &str) {
     let Ok(pid_path) = store.pool_pid(snapshot_name) else {
         return;
     };
-    let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+    let _start_guard = if holds_start_lock {
+        None
+    } else if let Ok(f) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&start_lock_path)
+    {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return;
+        }
+        Some(f)
+    } else {
+        None
+    };
+
+    let Ok(lock_file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+    else {
         if !lock_path.exists() {
             let _ = fs::remove_file(&sock_path);
             let _ = fs::remove_file(&pid_path);
@@ -2401,6 +2769,68 @@ fn cleanup_stale_pool_files(store: &Store, snapshot_name: &str) {
     }
 }
 
+fn read_ready_pipe_with_deadline(pipe_file: &mut File, deadline: Instant) -> String {
+    let fd = pipe_file.as_raw_fd();
+    let _ = set_nonblocking_fd(fd);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 512];
+    while out.len() < 4096 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        match pipe_file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(4096 - out.len());
+                out.extend_from_slice(&chunk[..take]);
+                if out.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn terminate_child_escalating(child: &mut std::process::Child, grace: Duration) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Result<PoolStatus> {
     if size == 0 || size > MAX_POOL_SIZE {
         return Err(io::Error::new(
@@ -2409,6 +2839,16 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         ));
     }
     store.ensure_run_dir()?;
+    let sock_path = store.pool_socket(snapshot_name)?;
+    if sock_path.as_os_str().as_bytes().len() >= MACOS_SUN_PATH_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "pool socket path exceeds macOS {MACOS_SUN_PATH_LEN}-byte sun_path limit: {}",
+                sock_path.display()
+            ),
+        ));
+    }
     let start_lock_path = store.pool_start_lock(snapshot_name)?;
     let start_lock = OpenOptions::new()
         .create(true)
@@ -2416,12 +2856,13 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         .read(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&start_lock_path)?;
     if unsafe { libc::flock(start_lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    if let Some(status) = query_status(store, snapshot_name)? {
+    if let Some(status) = query_status_with_options(store, snapshot_name, false, true, true)? {
         return Ok(status);
     }
 
@@ -2445,6 +2886,7 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         .truncate(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&log_path)?;
 
     let exe = match std::env::var_os("COWSH_BIN") {
@@ -2452,7 +2894,8 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         _ => std::env::current_exe()?,
     };
     let mut cmd = Command::new(exe);
-    cmd.arg("__pool-coordinator")
+    cmd.env("COWSH_HOME", store.root())
+        .arg("__pool-coordinator")
         .arg("--snapshot")
         .arg(snapshot_name)
         .arg("--size")
@@ -2492,32 +2935,39 @@ pub fn start_daemon(store: &Store, snapshot_name: &str, size: usize) -> io::Resu
         libc::close(ready_wr);
     }
     let mut pipe_file = unsafe { File::from_raw_fd(ready_rd) };
-    let mut status_line = String::new();
-    let _ = pipe_file.read_to_string(&mut status_line);
+    let deadline = Instant::now() + START_READY_TIMEOUT;
+    let status_line = read_ready_pipe_with_deadline(&mut pipe_file, deadline);
 
     if status_line.trim() == "OK"
-        && let Some(status) = query_status(store, snapshot_name)?
+        && let Some(status) = query_status_with_options(store, snapshot_name, false, true, true)?
     {
         return Ok(status);
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    terminate_child_escalating(&mut child, START_TERM_GRACE);
     let msg = status_line
         .trim()
         .strip_prefix("ERR:")
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            fs::read_to_string(&log_path)
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "pool coordinator exited before becoming ready".to_owned())
+            if Instant::now() >= deadline && status_line.is_empty() {
+                "pool coordinator timed out before becoming ready".to_owned()
+            } else {
+                fs::read_to_string(&log_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "pool coordinator exited before becoming ready".to_owned())
+            }
         });
     Err(io::Error::other(msg))
 }
 
-fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStream>> {
+fn connect_pool(
+    store: &Store,
+    snapshot_name: &str,
+    holds_start_lock: bool,
+) -> io::Result<Option<UnixStream>> {
     ignore_sigpipe();
     let sock_path = store.pool_socket(snapshot_name)?;
     if !sock_path.exists() {
@@ -2534,7 +2984,7 @@ fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStr
             ) =>
         {
             if err.kind() == io::ErrorKind::ConnectionRefused {
-                cleanup_stale_pool_files(store, snapshot_name);
+                cleanup_stale_pool_files(store, snapshot_name, holds_start_lock);
             }
             Ok(None)
         }
@@ -2543,7 +2993,7 @@ fn connect_pool(store: &Store, snapshot_name: &str) -> io::Result<Option<UnixStr
 }
 
 pub fn query_status(store: &Store, snapshot_name: &str) -> io::Result<Option<PoolStatus>> {
-    query_status_with_options(store, snapshot_name, false, true)
+    query_status_with_options(store, snapshot_name, false, true, false)
 }
 
 pub fn query_status_with_reset(
@@ -2551,11 +3001,11 @@ pub fn query_status_with_reset(
     snapshot_name: &str,
     reset_window: bool,
 ) -> io::Result<Option<PoolStatus>> {
-    query_status_with_options(store, snapshot_name, reset_window, true)
+    query_status_with_options(store, snapshot_name, reset_window, true, false)
 }
 
 pub fn query_status_light(store: &Store, snapshot_name: &str) -> io::Result<Option<PoolStatus>> {
-    query_status_with_options(store, snapshot_name, false, false)
+    query_status_with_options(store, snapshot_name, false, false, false)
 }
 
 fn query_status_with_options(
@@ -2563,9 +3013,10 @@ fn query_status_with_options(
     snapshot_name: &str,
     reset_window: bool,
     include_memory: bool,
+    holds_start_lock: bool,
 ) -> io::Result<Option<PoolStatus>> {
     let sock_path = store.pool_socket(snapshot_name)?;
-    let Some(stream) = connect_pool(store, snapshot_name)? else {
+    let Some(stream) = connect_pool(store, snapshot_name, holds_start_lock)? else {
         return Ok(None);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -2618,12 +3069,19 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let coord_pid = store
         .pool_pid(snapshot_name)
         .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| read_regular_file_bounded(&p, 64).ok())
+        .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
         .filter(|&pid| pid > 0);
-    let Some(stream) = connect_pool(store, snapshot_name)? else {
-        cleanup_stale_pool_files(store, snapshot_name);
+    let Some(stream) = connect_pool(store, snapshot_name, false)? else {
+        cleanup_stale_pool_files(store, snapshot_name, false);
         return Ok(false);
+    };
+    let actual_pid = peer_pid(&stream);
+    let verified_pid = match (actual_pid, coord_pid) {
+        (Some(ap), Some(cp)) if ap == cp => Some(ap),
+        (Some(ap), None) => Some(ap),
+        _ => None,
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -2631,7 +3089,7 @@ pub fn stop_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
     let _ = recv_frame(&stream);
     drop(stream);
     let deadline = Instant::now() + Duration::from_millis(1200);
-    if let Some(pid) = coord_pid {
+    if let Some(pid) = verified_pid {
         wait_pid_exit_kqueue(pid, Duration::from_millis(1200));
     }
     let mut backoff = Duration::from_micros(250);
@@ -2691,14 +3149,17 @@ pub fn stop_all_running(store: &Store) -> io::Result<Vec<String>> {
     let mut stopped = Vec::new();
     for name in names {
         if stop_if_running(store, &name)? {
-            stopped.push(name);
+            stopped.push(name.clone());
+        }
+        if let Ok(log_path) = store.pool_log(&name) {
+            let _ = fs::remove_file(log_path);
         }
     }
     Ok(stopped)
 }
 
 pub fn reload_if_running(store: &Store, snapshot_name: &str) -> io::Result<bool> {
-    let Some(stream) = connect_pool(store, snapshot_name)? else {
+    let Some(stream) = connect_pool(store, snapshot_name, false)? else {
         return Ok(false);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -3024,6 +3485,8 @@ fn exec_encoded_via_socket(
         fds[fd_len] = rfd;
         fd_len += 1;
     }
+    let _ = stream.set_write_timeout(Some(CLIENT_DISPATCH_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(CLIENT_DISPATCH_TIMEOUT));
     if let Err(err) = send_frame_with_fds(&stream, frame, &fds[..fd_len]) {
         if matches!(
             err.kind(),
@@ -3039,6 +3502,7 @@ fn exec_encoded_via_socket(
         match recv_frame(&stream) {
             Ok(frame) if frame.first().copied() == Some(RESP_DISPATCHED) => {
                 dispatched = true;
+                let _ = stream.set_read_timeout(None);
                 continue;
             }
             Ok(frame) => break frame,
@@ -3697,5 +4161,34 @@ mod tests {
                 wait_errors: 1,
             }
         );
+    }
+
+    #[test]
+    fn manifest_stamp_tracks_core_and_runtime_files() {
+        let dir =
+            std::env::temp_dir().join(format!("cowsh-pool-stamp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.json");
+        fs::write(&manifest, b"{}").unwrap();
+        fs::write(dir.join("base.mem"), b"m1").unwrap();
+        let s1 = ManifestStamp::capture(&manifest).unwrap();
+
+        fs::write(dir.join("base.mem"), b"m2-longer").unwrap();
+        let s2 = ManifestStamp::capture(&manifest).unwrap();
+        assert_ne!(s1, s2);
+
+        fs::write(dir.join("cowfile.runtime.json"), b"{}").unwrap();
+        let s3 = ManifestStamp::capture(&manifest).unwrap();
+        assert_ne!(s2, s3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_coordinator_rejects_invalid_ready_fd() {
+        assert!(run_coordinator("default", 1, Some(0)).is_err());
+        assert!(run_coordinator("default", 1, Some(-1)).is_err());
+        assert!(run_coordinator("default", 1, Some(99999)).is_err());
     }
 }

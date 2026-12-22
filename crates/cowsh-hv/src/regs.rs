@@ -288,6 +288,9 @@ pub mod sys_reg {
     pub const SCTLR_EL1: hv_sys_reg_t = 0xc080;
     pub const ACTLR_EL1: hv_sys_reg_t = 0xc081;
     pub const CPACR_EL1: hv_sys_reg_t = 0xc082;
+    // SME registers (macOS 15.2+, optional on older hosts)
+    pub const SMPRI_EL1: hv_sys_reg_t = 0xc094;
+    pub const SMCR_EL1: hv_sys_reg_t = 0xc096;
     pub const TTBR0_EL1: hv_sys_reg_t = 0xc100;
     pub const TTBR1_EL1: hv_sys_reg_t = 0xc101;
     pub const TCR_EL1: hv_sys_reg_t = 0xc102;
@@ -319,6 +322,8 @@ pub mod sys_reg {
     pub const CSSELR_EL1: hv_sys_reg_t = 0xd000;
     pub const TPIDR_EL0: hv_sys_reg_t = 0xde82;
     pub const TPIDRRO_EL0: hv_sys_reg_t = 0xde83;
+    // TPIDR2_EL0 (macOS 15.2+, optional on older hosts)
+    pub const TPIDR2_EL0: hv_sys_reg_t = 0xde85;
     pub const SCXTNUM_EL0: hv_sys_reg_t = 0xde87;
     pub const CNTFRQ_EL0: hv_sys_reg_t = 0xdf00;
     pub const CNTV_CTL_EL0: hv_sys_reg_t = 0xdf19;
@@ -336,6 +341,8 @@ pub mod sys_reg {
         SCTLR_EL1,
         ACTLR_EL1,
         CPACR_EL1,
+        SMPRI_EL1,
+        SMCR_EL1,
         TTBR0_EL1,
         TTBR1_EL1,
         TCR_EL1,
@@ -367,13 +374,13 @@ pub mod sys_reg {
         CSSELR_EL1,
         TPIDR_EL0,
         TPIDRRO_EL0,
+        TPIDR2_EL0,
         SCXTNUM_EL0,
-        CNTV_CTL_EL0,
         CNTV_CVAL_EL0,
+        CNTV_CTL_EL0,
         SP_EL1,
-        CNTP_TVAL_EL0,
-        CNTP_CTL_EL0,
         CNTP_CVAL_EL0,
+        CNTP_CTL_EL0,
         MDCCINT_EL1,
         MDSCR_EL1,
         DBGBVR0_EL1,

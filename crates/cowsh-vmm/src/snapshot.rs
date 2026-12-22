@@ -172,6 +172,10 @@ impl VcpuSnapshot {
 
     pub fn restore_sys_regs(&self, vcpu: &Vcpu) -> Result<(), HvError> {
         for &(reg, value) in &self.sys_regs {
+            // Skip legacy CNTP_TVAL_EL0 entries so they cannot clobber CNTP_CVAL_EL0.
+            if reg == sys_reg::CNTP_TVAL_EL0 {
+                continue;
+            }
             match vcpu.set_sys_reg(reg, value) {
                 Ok(()) => {}
                 Err(error) if is_optional_reg_error(&error) => {}
@@ -271,6 +275,61 @@ impl SnapshotState {
         }
     }
 
+    fn encoded_size(&self) -> io::Result<usize> {
+        let mut size = 8usize + 4 + 8 * 3 + 4; // header + vcpu_count
+        for entry in &self.vcpus {
+            let sys_bytes = entry
+                .regs
+                .sys_regs
+                .len()
+                .checked_mul(12)
+                .ok_or_else(|| invalid("system register table size overflow"))?;
+            let icc_bytes = entry
+                .regs
+                .icc_regs
+                .len()
+                .checked_mul(12)
+                .ok_or_else(|| invalid("GIC ICC register table size overflow"))?;
+            let entry_len = (1usize + 8 + 1 + 33 * 8 + 32 * 16 + 8 + 8 + 4 + 4)
+                .checked_add(sys_bytes)
+                .and_then(|v| v.checked_add(icc_bytes))
+                .ok_or_else(|| invalid("vCPU snapshot entry size overflow"))?;
+            size = size
+                .checked_add(entry_len)
+                .ok_or_else(|| invalid("snapshot state size overflow"))?;
+        }
+        size = size
+            .checked_add(4)
+            .and_then(|v| v.checked_add(self.gic.len()))
+            .and_then(|v| v.checked_add(2 * 9 * 4)) // uart0 + uart1
+            .and_then(|v| v.checked_add(1 + if self.vsock.is_some() { 28 + 3 * 31 } else { 0 }))
+            .and_then(|v| v.checked_add(1 + if self.blk.is_some() { 28 + 31 } else { 0 }))
+            .and_then(|v| {
+                v.checked_add(
+                    1 + if self.net.is_some() {
+                        28 + 2 * 31 + 6
+                    } else {
+                        0
+                    },
+                )
+            })
+            .ok_or_else(|| invalid("snapshot state size overflow"))?;
+        if self.fs.is_some() || self.snd.is_some() {
+            size = size
+                .checked_add(1 + if self.fs.is_some() { 28 + 2 * 31 } else { 0 })
+                .and_then(|v| {
+                    v.checked_add(if self.snd.is_some() {
+                        1 + 28 + 4 * 31
+                    } else {
+                        0
+                    })
+                })
+                .ok_or_else(|| invalid("snapshot state size overflow"))?;
+        }
+        size.checked_add(4) // trailing crc32
+            .ok_or_else(|| invalid("snapshot state size overflow"))
+    }
+
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let vcpu_count: u32 = self
             .vcpus
@@ -282,7 +341,17 @@ impl SnapshotState {
                 "invalid snapshot vCPU count {vcpu_count} (supported 1..={MAX_VCPU_COUNT})"
             )));
         }
-        let mut out = Vec::with_capacity(8192 + self.gic.len());
+        let expected_size = self.encoded_size()?;
+        if expected_size > MAX_STATE_BYTES {
+            return Err(invalid("snapshot state exceeds maximum supported size"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(expected_size).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "snapshot state allocation failed",
+            )
+        })?;
         out.extend_from_slice(STATE_MAGIC);
         put_u32(&mut out, STATE_VERSION);
         put_u64(&mut out, self.ram_size);
@@ -376,10 +445,16 @@ impl SnapshotState {
             None
         } else {
             let aligned = mailbox_raw.is_multiple_of(MAILBOX_PAGE_SIZE as u64);
-            let in_bounds = mailbox_raw >= RAM_BASE
-                && mailbox_raw
-                    .checked_add(MAILBOX_PAGE_SIZE as u64)
-                    .is_some_and(|end| end <= RAM_BASE.saturating_add(ram_size));
+            let in_bounds = ram_size > 0
+                && mailbox_raw >= RAM_BASE
+                && RAM_BASE
+                    .checked_add(ram_size)
+                    .and_then(|ram_end| {
+                        mailbox_raw
+                            .checked_add(MAILBOX_PAGE_SIZE as u64)
+                            .map(|mb_end| mb_end <= ram_end)
+                    })
+                    .unwrap_or(false);
             if !aligned || !in_bounds {
                 return Err(invalid(
                     "snapshot mailbox IPA is out of bounds or unaligned",
@@ -525,24 +600,47 @@ fn decode_vcpu_entry(c: &mut Cursor<'_>) -> io::Result<VcpuSnapshotEntry> {
     let fpsr = c.u64()?;
 
     let sys_count = c.u32()? as usize;
-    if sys_count > 4096 {
+    let max_sys = sys_reg::MUTABLE_SYS_REGS.len() + 1; // +1 for legacy CNTP_TVAL_EL0
+    if sys_count > max_sys {
         return Err(invalid("snapshot has too many system registers"));
     }
     let mut sys_regs = Vec::with_capacity(sys_count);
+    let mut seen_sys = std::collections::HashSet::with_capacity(sys_count);
     for _ in 0..sys_count {
         let id = c.u32()?;
         let reg = u16::try_from(id).map_err(|_| invalid("system register ID is out of range"))?;
+        if !sys_reg::MUTABLE_SYS_REGS.contains(&reg) && reg != sys_reg::CNTP_TVAL_EL0 {
+            return Err(invalid(format!(
+                "snapshot contains disallowed system register ID 0x{reg:04x}"
+            )));
+        }
+        if !seen_sys.insert(reg) {
+            return Err(invalid(format!(
+                "snapshot contains duplicate system register ID 0x{reg:04x}"
+            )));
+        }
         sys_regs.push((reg, c.u64()?));
     }
 
     let icc_count = c.u32()? as usize;
-    if icc_count > 256 {
+    if icc_count > gic_icc_reg::EL1_ICC_REGS.len() {
         return Err(invalid("snapshot has too many GIC ICC registers"));
     }
     let mut icc_regs = Vec::with_capacity(icc_count);
+    let mut seen_icc = std::collections::HashSet::with_capacity(icc_count);
     for _ in 0..icc_count {
         let id = c.u32()?;
         let reg = u16::try_from(id).map_err(|_| invalid("GIC ICC register ID is out of range"))?;
+        if !gic_icc_reg::EL1_ICC_REGS.contains(&reg) {
+            return Err(invalid(format!(
+                "snapshot contains disallowed GIC ICC register ID 0x{reg:04x}"
+            )));
+        }
+        if !seen_icc.insert(reg) {
+            return Err(invalid(format!(
+                "snapshot contains duplicate GIC ICC register ID 0x{reg:04x}"
+            )));
+        }
         icc_regs.push((reg, c.u64()?));
     }
 
@@ -574,13 +672,7 @@ impl SnapshotLock {
     pub fn acquire_exclusive(dir: &Path) -> io::Result<Self> {
         let (parent, snap_name) = split_snapshot_dir(dir)?;
         fs::create_dir_all(parent)?;
-        let lock_path = parent.join(format!(".freeze-{snap_name}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)?;
+        let file = open_lock_file(parent, snap_name, true)?;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -590,20 +682,13 @@ impl SnapshotLock {
 
     pub fn acquire_shared(dir: &Path) -> io::Result<Option<Self>> {
         let (parent, snap_name) = split_snapshot_dir(dir)?;
-        let lock_path = parent.join(format!(".freeze-{snap_name}.lock"));
-        let file = match OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
+        let file = match open_lock_file(parent, snap_name, true) {
             Ok(f) => f,
             Err(err)
                 if err.kind() == io::ErrorKind::PermissionDenied
                     || err.raw_os_error() == Some(libc::EROFS) =>
             {
-                match OpenOptions::new().read(true).open(&lock_path) {
+                match open_lock_file(parent, snap_name, false) {
                     Ok(f) => f,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => return Err(e),
@@ -617,6 +702,38 @@ impl SnapshotLock {
         }
         Ok(Some(Self { file }))
     }
+}
+
+fn open_lock_file(parent: &Path, snap_name: &str, create: bool) -> io::Result<File> {
+    let dir_fd = open_dir_nofollow(parent)?;
+    let lock_name = format!(".freeze-{snap_name}.lock");
+    let c_name = CString::new(lock_name.as_bytes()).map_err(|e| invalid(e.to_string()))?;
+    let fd = unsafe {
+        if create {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        } else {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(invalid(format!(
+            "snapshot lock `{lock_name}` is not a regular file"
+        )));
+    }
+    Ok(file)
 }
 
 impl Drop for SnapshotLock {
@@ -647,7 +764,16 @@ struct StagingDirGuard(PathBuf);
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = remove_path_any(&self.0);
+    }
+}
+
+fn remove_path_any(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -678,7 +804,12 @@ impl<'a> SnapshotStaging<'a> {
         fs::create_dir_all(parent)?;
         cleanup_stale_transaction_dirs(parent, snap_name)?;
 
-        if dir.exists() {
+        let dir_exists = match fs::symlink_metadata(dir) {
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if dir_exists {
             match if_exists {
                 IfExists::Error => {
                     return Err(io::Error::new(
@@ -856,11 +987,20 @@ pub fn remove_snapshot_dir(dir: &Path) -> io::Result<()> {
     let _lock = SnapshotLock::acquire_exclusive(dir)?;
     let (parent, snap_name) = split_snapshot_dir(dir)?;
     cleanup_stale_transaction_dirs(parent, snap_name)?;
-    if !dir.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("snapshot {} does not exist", dir.display()),
-        ));
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("snapshot {} does not exist", dir.display()),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        fs::remove_file(dir)?;
+        sync_dir(parent)?;
+        return Ok(());
     }
     let trash_dir = unique_sibling_dir(parent, snap_name, "trash");
     fs::rename(dir, &trash_dir)?;
@@ -1082,7 +1222,14 @@ pub fn verify_snapshot(
     expected_gic: Option<&SnapshotGicCompat>,
 ) -> io::Result<SnapshotManifest> {
     let mut opened = open_snapshot_for_thaw(dir, expected_gic)?;
+    verify_snapshot_digests(&mut opened)?;
+    Ok(opened.manifest)
+}
+
+pub(crate) fn verify_snapshot_digests(opened: &mut OpenedSnapshot) -> io::Result<()> {
+    opened.memory_file.seek(SeekFrom::Start(0))?;
     let actual_mem_sha = sha256_reader_hex(&mut opened.memory_file)?;
+    opened.memory_file.seek(SeekFrom::Start(0))?;
     if !actual_mem_sha.eq_ignore_ascii_case(&opened.manifest.memory_sha256) {
         return Err(invalid(format!(
             "snapshot memory SHA-256 mismatch (expected {}, got {actual_mem_sha})",
@@ -1093,14 +1240,16 @@ pub fn verify_snapshot(
         opened.disk_file.as_mut(),
         opened.manifest.disk_sha256.as_deref(),
     ) {
+        disk_file.seek(SeekFrom::Start(0))?;
         let actual_disk_sha = sha256_reader_hex(disk_file)?;
+        disk_file.seek(SeekFrom::Start(0))?;
         if !actual_disk_sha.eq_ignore_ascii_case(expected_disk_sha) {
             return Err(invalid(format!(
                 "snapshot disk SHA-256 mismatch (expected {expected_disk_sha}, got {actual_disk_sha})"
             )));
         }
     }
-    Ok(opened.manifest)
+    Ok(())
 }
 
 fn open_dir_nofollow(dir: &Path) -> io::Result<File> {
@@ -1188,6 +1337,16 @@ pub fn validate_manifest_compat(
             manifest.host_os_minimum
         )));
     }
+    let min_os = parse_major_minor(&manifest.host_os_minimum)
+        .ok_or_else(|| invalid("snapshot manifest contains invalid host_os_minimum"))?;
+    if let Some(host_os) = read_macos_version()
+        && host_os < min_os
+    {
+        return Err(invalid(format!(
+            "snapshot requires macOS >= {} (running macOS {}.{})",
+            manifest.host_os_minimum, host_os.0, host_os.1
+        )));
+    }
     if manifest.memory_page_size != HOST_PAGE_SIZE as u64 {
         return Err(invalid(format!(
             "snapshot host page size {} does not match runtime page size {HOST_PAGE_SIZE}",
@@ -1259,13 +1418,37 @@ pub fn validate_manifest_compat(
 }
 
 pub fn load_vcpu_state(path: &Path) -> io::Result<SnapshotState> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    let c_path = path_to_cstring(path)?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(invalid("snapshot state path is not a regular file"));
+    }
+    let len = meta.len();
     if len > MAX_STATE_BYTES as u64 {
         return Err(invalid("snapshot state exceeds maximum supported size"));
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut bytes)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve(len as usize).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "snapshot state buffer allocation failed",
+        )
+    })?;
+    file.take(MAX_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(invalid("snapshot state exceeds maximum supported size"));
+    }
     SnapshotState::decode(&bytes)
 }
 
@@ -1290,6 +1473,16 @@ fn unique_sibling_dir(parent: &Path, snap_name: &str, role: &str) -> PathBuf {
     ))
 }
 
+fn is_pid_nonce_suffix(suffix: &str) -> bool {
+    let Some((pid, nonce)) = suffix.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !nonce.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && nonce.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn cleanup_stale_transaction_dirs(parent: &Path, snap_name: &str) -> io::Result<()> {
     let staging_prefix = format!(".staging-{snap_name}-");
     let trash_prefix = format!(".trash-{snap_name}-");
@@ -1299,9 +1492,10 @@ fn cleanup_stale_transaction_dirs(parent: &Path, snap_name: &str) -> io::Result<
         let Some(name) = name.to_str() else {
             continue;
         };
-        if (name.starts_with(&staging_prefix) || name.starts_with(&trash_prefix))
-            && entry.file_type()?.is_dir()
-        {
+        let suffix = name
+            .strip_prefix(&staging_prefix)
+            .or_else(|| name.strip_prefix(&trash_prefix));
+        if suffix.is_some_and(is_pid_nonce_suffix) && entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         }
     }
@@ -1309,10 +1503,52 @@ fn cleanup_stale_transaction_dirs(parent: &Path, snap_name: &str) -> io::Result<
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
-    if let Ok(dir_file) = File::open(path) {
-        let _ = dir_file.sync_all();
+    let dir_file = open_dir_nofollow(path)?;
+    match dir_file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
+        Err(err) => Err(err),
     }
-    Ok(())
+}
+
+fn parse_numeric_part(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_major_minor(v: &str) -> Option<(u64, u64)> {
+    let mut parts = v.split('.');
+    let major = parse_numeric_part(parts.next()?)?;
+    let minor = parts.next().and_then(parse_numeric_part).unwrap_or(0);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor))
+}
+
+fn read_macos_version() -> Option<(u64, u64)> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    let s = std::str::from_utf8(&buf[..end]).ok()?.trim();
+    let mut parts = s.split('.');
+    let major = parse_numeric_part(parts.next()?)?;
+    let minor = parts.next().and_then(parse_numeric_part).unwrap_or(0);
+    Some((major, minor))
 }
 
 /// Allows patch-level VMM upgrades (same `major.minor`) to keep using existing snapshots
@@ -1321,18 +1557,19 @@ fn vmm_versions_compatible(snapshot_ver: &str, current_ver: &str) -> bool {
     if snapshot_ver == current_ver {
         return true;
     }
-    let parse_major_minor = |v: &str| -> Option<(u64, u64)> {
+    let parse_semver = |v: &str| -> Option<(u64, u64, u64)> {
         let core = v.split(['-', '+']).next()?;
         let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok()?;
-        let minor = parts.next()?.parse::<u64>().ok()?;
-        Some((major, minor))
+        let major = parse_numeric_part(parts.next()?)?;
+        let minor = parse_numeric_part(parts.next()?)?;
+        let patch = parse_numeric_part(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch))
     };
-    match (
-        parse_major_minor(snapshot_ver),
-        parse_major_minor(current_ver),
-    ) {
-        (Some(a), Some(b)) => a == b,
+    match (parse_semver(snapshot_ver), parse_semver(current_ver)) {
+        (Some((maj_a, min_a, _)), Some((maj_b, min_b, _))) => maj_a == maj_b && min_a == min_b,
         _ => false,
     }
 }
@@ -1642,8 +1879,8 @@ mod tests {
                     simd_regs: [0; 32],
                     fpcr: 0,
                     fpsr: 0,
-                    sys_regs: vec![(1, 2 + idx as u64)],
-                    icc_regs: vec![(3, 4 + idx as u64)],
+                    sys_regs: vec![(sys_reg::SCTLR_EL1, 2 + idx as u64)],
+                    icc_regs: vec![(gic_icc_reg::PMR_EL1, 4 + idx as u64)],
                 },
             })
             .collect();
@@ -1717,8 +1954,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let snap_dir = root.join("demo");
-        let stale_staging = root.join(".staging-demo-crashed-1");
+        let stale_staging = root.join(".staging-demo-999999-1");
+        let sibling_staging = root.join(".staging-demo-sub-999999-1");
         fs::create_dir(&stale_staging).unwrap();
+        fs::create_dir(&sibling_staging).unwrap();
         fs::write(stale_staging.join("partial.mem"), b"partial").unwrap();
         let ram_size = HOST_PAGE_SIZE * 4;
         let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, ram_size).unwrap();
@@ -1740,6 +1979,10 @@ mod tests {
 
         let manifest = write_snapshot(&snap_dir, &mem, &state, &meta).unwrap();
         assert!(!stale_staging.exists(), "stale staging directory survived");
+        assert!(
+            sibling_staging.exists(),
+            "unrelated sibling staging directory was deleted"
+        );
         assert_eq!(manifest.format_version, SNAPSHOT_FORMAT_VERSION);
         assert_eq!(manifest.vmm_version, env!("CARGO_PKG_VERSION"));
         verify_snapshot(&snap_dir, Some(&gic)).unwrap();
@@ -1782,7 +2025,7 @@ mod tests {
         write_snapshot(&snap_dir, &mem, &state, &replace_meta).unwrap();
         verify_snapshot(&snap_dir, Some(&gic)).unwrap();
 
-        let stale_trash = root.join(".trash-demo-crashed-2");
+        let stale_trash = root.join(".trash-demo-999999-2");
         fs::create_dir(&stale_trash).unwrap();
         fs::write(stale_trash.join("old-base.mem"), b"old snapshot").unwrap();
         remove_snapshot_dir(&snap_dir).unwrap();
@@ -1967,5 +2210,22 @@ mod tests {
         verify_snapshot(&snap_dir, Some(&gic)).unwrap();
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_disallowed_or_duplicate_register_ids_and_bad_semver() {
+        let mut bad_sys = dummy_state(HOST_PAGE_SIZE * 4);
+        bad_sys.vcpus[0].regs.sys_regs = vec![(0xdead, 1)];
+        let encoded = bad_sys.encode().unwrap();
+        assert!(SnapshotState::decode(&encoded).is_err());
+
+        let mut dup_icc = dummy_state(HOST_PAGE_SIZE * 4);
+        dup_icc.vcpus[0].regs.icc_regs = vec![(gic_icc_reg::PMR_EL1, 1), (gic_icc_reg::PMR_EL1, 2)];
+        let encoded_dup = dup_icc.encode().unwrap();
+        assert!(SnapshotState::decode(&encoded_dup).is_err());
+
+        assert!(vmm_versions_compatible("0.5.0", "0.5.9"));
+        assert!(!vmm_versions_compatible("0.5.abc", "0.5.0"));
+        assert!(!vmm_versions_compatible("0.5.0.1", "0.5.0"));
     }
 }

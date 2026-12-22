@@ -138,7 +138,14 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        let _ = unsafe { ffi::hv_vm_destroy() };
+        let ret = unsafe { ffi::hv_vm_destroy() };
+        if ret != HV_SUCCESS {
+            eprintln!(
+                "cowsh-hv: warning: hv_vm_destroy failed with {} (0x{:08x})",
+                HvError::code_name(ret),
+                ret as u32
+            );
+        }
     }
 }
 

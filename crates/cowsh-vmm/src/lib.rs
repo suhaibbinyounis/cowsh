@@ -11,10 +11,12 @@ pub mod protocol;
 pub mod sha256;
 pub mod snapshot;
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
@@ -37,22 +39,24 @@ use crate::disk::{clone_disk_for_run, clone_or_copy_to_staging};
 use crate::exit::{PsciHandler, RunExit, WfiWake, handle_exit};
 use crate::ext4::{create_ext4_image, validate_disk_size};
 use crate::layout::{
-    GICD_BASE, GICR_BASE, RAM_BASE, VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE, VIRTIO_BLK_SPI,
-    VIRTIO_FS_BASE, VIRTIO_FS_SIZE, VIRTIO_FS_SPI, VIRTIO_NET_BASE, VIRTIO_NET_SIZE,
-    VIRTIO_NET_SPI, VIRTIO_SND_BASE, VIRTIO_SND_INTID, VIRTIO_SND_SIZE, VIRTIO_SND_SPI,
-    VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE, VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
+    GICD_BASE, GICR_BASE, RAM_BASE, UART0_BASE, UART0_SIZE, UART1_BASE, UART1_SIZE,
+    VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE, VIRTIO_BLK_SPI, VIRTIO_FS_BASE, VIRTIO_FS_SIZE,
+    VIRTIO_FS_SPI, VIRTIO_NET_BASE, VIRTIO_NET_SIZE, VIRTIO_NET_SPI, VIRTIO_SND_BASE,
+    VIRTIO_SND_INTID, VIRTIO_SND_SIZE, VIRTIO_SND_SPI, VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE,
+    VIRTIO_VSOCK_SPI, VSOCK_CONTROL_PORT,
 };
 use crate::loader::{LoadedImage, load_linux_and_fdt};
 use crate::memory::GuestMemory;
 use crate::protocol::{
     ExitPacket, MAILBOX_DOORBELL, MAILBOX_MAX_WAKE_BYTES, MAILBOX_PAGE_SIZE, MAILBOX_WAKE_OFFSET,
-    VS_FRAME_GUI_H2C, VS_FRAME_RESIZE, VS_FRAME_SIGNAL, VS_FRAME_STDIN, VS_FRAME_STDIN_EOF,
-    VS_FRAME_WAKE, WakeMode, WakePacket,
+    MAX_WAKE_PACKET_SIZE, VS_FRAME_GUI_H2C, VS_FRAME_MAX_PAYLOAD, VS_FRAME_RESIZE, VS_FRAME_SIGNAL,
+    VS_FRAME_STDIN, VS_FRAME_STDIN_EOF, VS_FRAME_WAKE, WakeMode, WakePacket,
 };
 use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::snapshot::{
-    FreezeMetadata, IfExists, MAX_VCPU_COUNT, SnapshotGicCompat, SnapshotManifest, SnapshotStaging,
-    SnapshotState, StagedFreeze, VcpuSnapshot, VcpuSnapshotEntry, open_snapshot_for_thaw_opts,
+    FreezeMetadata, IfExists, MAX_VCPU_COUNT, OpenedSnapshot, SnapshotGicCompat, SnapshotManifest,
+    SnapshotStaging, SnapshotState, StagedFreeze, VcpuSnapshot, VcpuSnapshotEntry,
+    open_snapshot_for_thaw_opts, verify_snapshot_digests,
 };
 
 const MAX_UART_RX_QUEUE_BYTES: usize = 4096;
@@ -99,7 +103,7 @@ pub struct GuiVmmBridge {
     /// Host -> Guest encoded `GuiH2c` frames drained by the VMM I/O pump.
     pub h2c_rx: Receiver<Vec<u8>>,
     /// Non-blocking pipe read-end signaled whenever a frame is pushed into `h2c_rx`.
-    pub h2c_notify_fd: RawFd,
+    pub h2c_notify_fd: Arc<OwnedFd>,
 }
 
 pub struct RunIo {
@@ -253,15 +257,22 @@ fn read_self_rusage() -> (i64, i64, f64) {
 }
 
 pub fn validate_vcpu_count(vcpu_count: u32, params: &cowsh_hv::GicParams) -> io::Result<u32> {
+    if params.redistributor_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Hypervisor.framework reported zero GIC redistributor size",
+        ));
+    }
     let max_hv = Vm::max_vcpu_count().map_err(io::Error::other)?;
-    let max_gicr = u32::try_from(
-        params
-            .redistributor_region_size
-            .checked_div(params.redistributor_size.max(1))
-            .unwrap_or(1),
-    )
-    .unwrap_or(1);
-    let max_allowed = MAX_VCPU_COUNT.min(max_hv).min(max_gicr).max(1);
+    let max_gicr = u32::try_from(params.redistributor_region_size / params.redistributor_size)
+        .unwrap_or(MAX_VCPU_COUNT);
+    if max_hv == 0 || max_gicr == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host reports zero available vCPUs or GIC redistributors",
+        ));
+    }
+    let max_allowed = MAX_VCPU_COUNT.min(max_hv).min(max_gicr);
     if vcpu_count == 0 || vcpu_count > max_allowed {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -269,6 +280,96 @@ pub fn validate_vcpu_count(vcpu_count: u32, params: &cowsh_hv::GicParams) -> io:
         ));
     }
     Ok(vcpu_count)
+}
+
+fn validate_machine_layout(
+    ram_base: u64,
+    ram_size: usize,
+    vcpu_count: u32,
+    params: &cowsh_hv::GicParams,
+) -> io::Result<()> {
+    let spi_end = params
+        .spi_intid_base
+        .checked_add(params.spi_intid_count)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "GIC SPI range overflow"))?;
+    if params.spi_intid_base > crate::layout::UART0_INTID
+        || spi_end <= VIRTIO_SND_INTID
+        || params.vtimer_intid != u32::from(cowsh_hv::ffi::HV_GIC_INT_EL1_VIRTUAL_TIMER)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Hypervisor.framework reported an incompatible GIC interrupt layout",
+        ));
+    }
+    if params.distributor_size == 0 || params.redistributor_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Hypervisor.framework reported zero GIC region size",
+        ));
+    }
+    if params.distributor_alignment > 0
+        && !(GICD_BASE as usize).is_multiple_of(params.distributor_alignment)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "GICD base address violates host alignment requirement",
+        ));
+    }
+    if params.redistributor_alignment > 0
+        && !(GICR_BASE as usize).is_multiple_of(params.redistributor_alignment)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "GICR base address violates host alignment requirement",
+        ));
+    }
+    let gicr_size = (params.redistributor_size as u64)
+        .checked_mul(u64::from(vcpu_count))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "GICR region size overflow"))?;
+    let regions: [(&str, u64, u64); 10] = [
+        ("RAM", ram_base, ram_size as u64),
+        ("GICD", GICD_BASE, params.distributor_size as u64),
+        ("GICR", GICR_BASE, gicr_size),
+        ("UART0", UART0_BASE, UART0_SIZE),
+        ("UART1", UART1_BASE, UART1_SIZE),
+        ("VIRTIO_VSOCK", VIRTIO_VSOCK_BASE, VIRTIO_VSOCK_SIZE),
+        ("VIRTIO_BLK", VIRTIO_BLK_BASE, VIRTIO_BLK_SIZE),
+        ("VIRTIO_NET", VIRTIO_NET_BASE, VIRTIO_NET_SIZE),
+        ("VIRTIO_FS", VIRTIO_FS_BASE, VIRTIO_FS_SIZE),
+        ("VIRTIO_SND", VIRTIO_SND_BASE, VIRTIO_SND_SIZE),
+    ];
+    let mut bounds = [(0u64, 0u64); 10];
+    for (idx, (name, base, size)) in regions.iter().enumerate() {
+        let end = base.checked_add(*size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("guest IPA range overflow for {name}"),
+            )
+        })?;
+        if *size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("guest IPA region {name} has zero size"),
+            ));
+        }
+        bounds[idx] = (*base, end);
+    }
+    for i in 0..regions.len() {
+        for j in (i + 1)..regions.len() {
+            let (a_start, a_end) = bounds[i];
+            let (b_start, b_end) = bounds[j];
+            if a_start < b_end && b_start < a_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "guest IPA regions {} and {} overlap",
+                        regions[i].0, regions[j].0
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,10 +392,12 @@ struct PsciSlot {
 
 struct PsciState {
     slots: Vec<PsciSlot>,
+    ram_base: u64,
+    ram_size: u64,
 }
 
 impl PsciState {
-    fn new(vcpu_count: u32) -> Self {
+    fn new(vcpu_count: u32, ram_base: u64, ram_size: u64) -> Self {
         let slots = (0..vcpu_count)
             .map(|idx| PsciSlot {
                 state: Mutex::new(if idx == 0 {
@@ -305,7 +408,26 @@ impl PsciState {
                 cvar: Condvar::new(),
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            ram_base,
+            ram_size,
+        }
+    }
+
+    fn take_starting(&self, cpu_index: usize) -> Option<(u64, u64)> {
+        let slot = self.slots.get(cpu_index)?;
+        let mut guard = slot.state.lock().unwrap();
+        if let CpuPowerState::Starting {
+            entry_ipa,
+            context_id,
+        } = *guard
+        {
+            *guard = CpuPowerState::On;
+            Some((entry_ipa, context_id))
+        } else {
+            None
+        }
     }
 
     fn set_online(&self, cpu_index: usize, online: bool) {
@@ -370,6 +492,16 @@ impl PsciHandler for PsciState {
         let Some(slot) = self.slots.get(idx) else {
             return (-2i64) as u64;
         };
+        let valid_entry = entry_ipa.is_multiple_of(4)
+            && entry_ipa >= self.ram_base
+            && self
+                .ram_base
+                .checked_add(self.ram_size)
+                .and_then(|ram_end| entry_ipa.checked_add(4).map(|end| end <= ram_end))
+                .unwrap_or(false);
+        if !valid_entry {
+            return (-9i64) as u64; // INVALID_ADDRESS
+        }
         let mut guard = slot.state.lock().unwrap();
         match *guard {
             CpuPowerState::Off => {
@@ -448,7 +580,10 @@ impl SharedRunOutcome {
 enum WorkerCmd {
     SetBootVtimer(u64),
     RestoreSysRegs(VcpuSnapshotEntry),
-    RestorePostGic(VcpuSnapshotEntry),
+    RestorePostGic {
+        entry: VcpuSnapshotEntry,
+        vtimer_offset: u64,
+    },
     StartRun {
         mailbox_ipa: Option<u64>,
         warm_setup_active: bool,
@@ -482,6 +617,99 @@ impl Drop for SecondaryVcpuHandle {
     }
 }
 
+fn set_sys_reg_optional(vcpu: &Vcpu, reg: u16, value: u64) -> Result<(), cowsh_hv::HvError> {
+    match vcpu.set_sys_reg(reg, value) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.code(),
+                Some(cowsh_hv::error::HV_UNSUPPORTED | cowsh_hv::error::HV_BAD_ARGUMENT)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn apply_secondary_boot_state(
+    vcpu: &Vcpu,
+    gic: &Gic,
+    cpu_index: u32,
+    reset_sctlr: u64,
+    entry_ipa: u64,
+    context_id: u64,
+) -> Result<(), cowsh_hv::HvError> {
+    vcpu.set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000 | u64::from(cpu_index))?;
+    vcpu.set_sys_reg(sys_reg::SCTLR_EL1, reset_sctlr)?;
+    for &reg in &[
+        sys_reg::ACTLR_EL1,
+        sys_reg::CPACR_EL1,
+        sys_reg::SMPRI_EL1,
+        sys_reg::SMCR_EL1,
+        sys_reg::TTBR0_EL1,
+        sys_reg::TTBR1_EL1,
+        sys_reg::TCR_EL1,
+        sys_reg::APIAKEYLO_EL1,
+        sys_reg::APIAKEYHI_EL1,
+        sys_reg::APIBKEYLO_EL1,
+        sys_reg::APIBKEYHI_EL1,
+        sys_reg::APDAKEYLO_EL1,
+        sys_reg::APDAKEYHI_EL1,
+        sys_reg::APDBKEYLO_EL1,
+        sys_reg::APDBKEYHI_EL1,
+        sys_reg::APGAKEYLO_EL1,
+        sys_reg::APGAKEYHI_EL1,
+        sys_reg::SPSR_EL1,
+        sys_reg::ELR_EL1,
+        sys_reg::SP_EL0,
+        sys_reg::SP_EL1,
+        sys_reg::AFSR0_EL1,
+        sys_reg::AFSR1_EL1,
+        sys_reg::ESR_EL1,
+        sys_reg::FAR_EL1,
+        sys_reg::PAR_EL1,
+        sys_reg::MAIR_EL1,
+        sys_reg::AMAIR_EL1,
+        sys_reg::VBAR_EL1,
+        sys_reg::CONTEXTIDR_EL1,
+        sys_reg::TPIDR_EL1,
+        sys_reg::SCXTNUM_EL1,
+        sys_reg::CNTKCTL_EL1,
+        sys_reg::CSSELR_EL1,
+        sys_reg::TPIDR_EL0,
+        sys_reg::TPIDRRO_EL0,
+        sys_reg::TPIDR2_EL0,
+        sys_reg::SCXTNUM_EL0,
+        sys_reg::CNTV_CTL_EL0,
+        sys_reg::CNTV_CVAL_EL0,
+        sys_reg::CNTP_CTL_EL0,
+        sys_reg::CNTP_CVAL_EL0,
+    ] {
+        set_sys_reg_optional(vcpu, reg, 0)?;
+    }
+    for &reg in sys_reg::MUTABLE_SYS_REGS {
+        if (0x8004..=0x807f).contains(&reg) {
+            set_sys_reg_optional(vcpu, reg, 0)?;
+        }
+    }
+    vcpu.set_vtimer_mask(false)?;
+    for gpr in 1..=30u8 {
+        if let Some(reg) = Reg::from_gpr_index(gpr) {
+            vcpu.set_reg(reg, 0)?;
+        }
+    }
+    vcpu.set_reg(Reg::Fpcr, 0)?;
+    vcpu.set_reg(Reg::Fpsr, 0)?;
+    vcpu.set_reg(Reg::X0, context_id)?;
+    vcpu.set_reg(Reg::Pc, entry_ipa)?;
+    vcpu.set_reg(Reg::Cpsr, 0x3c5)?;
+    gic.set_icc_reg(vcpu, gic_icc_reg::SRE_EL1, 1)?;
+    gic.set_icc_reg(vcpu, gic_icc_reg::PMR_EL1, 0xff)?;
+    gic.set_icc_reg(vcpu, gic_icc_reg::IGRPEN1_EL1, 1)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_secondary_vcpu(
     cpu_index: u32,
@@ -497,16 +725,18 @@ fn spawn_secondary_vcpu(
     let join = thread::Builder::new()
         .name(format!("cowsh-vcpu-{cpu_index}"))
         .spawn(move || {
-            let mut vcpu = match Vcpu::new().and_then(|v| {
+            let (mut vcpu, reset_sctlr) = match Vcpu::new().and_then(|v| {
                 v.set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000 | u64::from(cpu_index))?;
-                Ok(v)
+                let sctlr = v.get_sys_reg(sys_reg::SCTLR_EL1).unwrap_or(0x30d0_0800)
+                    & !((1 << 0) | (1 << 2) | (1 << 12) | (1 << 19) | (1 << 24) | (1 << 25));
+                Ok((v, sctlr))
             }) {
-                Ok(v) => {
-                    let h = v.handle();
+                Ok(pair) => {
+                    let h = pair.0.handle();
                     if init_tx.send(Ok(h)).is_err() {
                         return;
                     }
-                    v
+                    pair
                 }
                 Err(err) => {
                     let _ = init_tx.send(Err(io::Error::other(err)));
@@ -537,10 +767,14 @@ fn spawn_secondary_vcpu(
                             .map_err(io::Error::other);
                         let _ = reply_tx.send(res);
                     }
-                    WorkerCmd::RestorePostGic(entry) => {
+                    WorkerCmd::RestorePostGic {
+                        entry,
+                        vtimer_offset,
+                    } => {
                         let res = (|| {
                             entry.regs.restore_icc_regs(&vcpu, &gic)?;
                             entry.regs.restore_core_regs(&vcpu)?;
+                            vcpu.set_vtimer_offset(vtimer_offset)?;
                             vcpu.set_vtimer_mask(entry.vtimer_masked)?;
                             Ok::<WorkerReply, cowsh_hv::HvError>(WorkerReply::Ack)
                         })()
@@ -580,19 +814,14 @@ fn spawn_secondary_vcpu(
                                     entry_ipa,
                                     context_id,
                                 } => {
-                                    let boot_res = (|| {
-                                        vcpu.set_reg(Reg::X0, context_id)?;
-                                        vcpu.set_reg(Reg::X1, 0)?;
-                                        vcpu.set_reg(Reg::X2, 0)?;
-                                        vcpu.set_reg(Reg::X3, 0)?;
-                                        vcpu.set_reg(Reg::Pc, entry_ipa)?;
-                                        vcpu.set_reg(Reg::Cpsr, 0x3c5)?;
-                                        gic.set_icc_reg(&vcpu, gic_icc_reg::SRE_EL1, 1)?;
-                                        gic.set_icc_reg(&vcpu, gic_icc_reg::PMR_EL1, 0xff)?;
-                                        gic.set_icc_reg(&vcpu, gic_icc_reg::IGRPEN1_EL1, 1)?;
-                                        Ok::<(), cowsh_hv::HvError>(())
-                                    })();
-                                    if let Err(err) = boot_res {
+                                    if let Err(err) = apply_secondary_boot_state(
+                                        &vcpu,
+                                        &gic,
+                                        cpu_index,
+                                        reset_sctlr,
+                                        entry_ipa,
+                                        context_id,
+                                    ) {
                                         outcome.record_stop(
                                             Err(io::Error::other(err)),
                                             &stop_flag,
@@ -641,6 +870,22 @@ fn spawn_secondary_vcpu(
                                 ) {
                                     Ok(None) => {}
                                     Ok(Some(RunExit::CpuOff)) => {
+                                        let off_res = (|| {
+                                            vcpu.set_sys_reg(sys_reg::CNTV_CTL_EL0, 0)?;
+                                            set_sys_reg_optional(&vcpu, sys_reg::CNTP_CTL_EL0, 0)?;
+                                            vcpu.set_vtimer_mask(false)?;
+                                            Ok::<(), cowsh_hv::HvError>(())
+                                        })();
+                                        if let Err(err) = off_res {
+                                            outcome.record_stop(
+                                                Err(io::Error::other(err)),
+                                                &stop_flag,
+                                                &psci,
+                                                &wfi_wake,
+                                                &all_handles,
+                                            );
+                                            break 'outer;
+                                        }
                                         vtimer_pending_eoi = false;
                                         consecutive_wfi = 0;
                                         break;
@@ -672,6 +917,18 @@ fn spawn_secondary_vcpu(
                     }
                     WorkerCmd::CaptureSnapshot => {
                         let res = (|| {
+                            if let Some((entry_ipa, context_id)) =
+                                psci.take_starting(cpu_index as usize)
+                            {
+                                apply_secondary_boot_state(
+                                    &vcpu,
+                                    &gic,
+                                    cpu_index,
+                                    reset_sctlr,
+                                    entry_ipa,
+                                    context_id,
+                                )?;
+                            }
                             let regs = VcpuSnapshot::capture(&vcpu, &gic)?;
                             let vtimer_offset = vcpu.get_vtimer_offset()?;
                             let vtimer_masked = vcpu.get_vtimer_mask()?;
@@ -711,21 +968,62 @@ struct RunStopGuard<'a> {
     psci: &'a PsciState,
     wfi_wake: &'a WfiWake,
     handles: &'a [VcpuHandle],
+    started: Vec<bool>,
+    acked: Vec<bool>,
     active: bool,
 }
 
-impl Drop for RunStopGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active || self.workers.is_empty() {
-            return;
+impl RunStopGuard<'_> {
+    fn stop_and_wait(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let has_pending = self
+            .started
+            .iter()
+            .zip(self.acked.iter())
+            .any(|(&s, &a)| s && !a);
+        if !has_pending {
+            return Ok(());
         }
         self.stop_flag.store(true, Ordering::Release);
         self.psci.wake_all();
         self.wfi_wake.notify();
         let _ = VcpuHandle::request_exit_many(self.handles);
-        for w in self.workers {
-            let _ = w.reply_rx.recv();
+        let mut first_err: Option<io::Error> = None;
+        for (idx, w) in self.workers.iter().enumerate() {
+            if !self.started[idx] || self.acked[idx] {
+                continue;
+            }
+            self.acked[idx] = true;
+            let res = w
+                .reply_rx
+                .recv()
+                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))
+                .and_then(|inner| inner)
+                .and_then(|reply| match reply {
+                    WorkerReply::Ack => Ok(()),
+                    WorkerReply::Captured(_) => {
+                        Err(io::Error::other("unexpected capture reply from worker"))
+                    }
+                });
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for RunStopGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.stop_and_wait();
     }
 }
 
@@ -775,6 +1073,7 @@ impl Machine {
         mut trace: Option<&mut StartupTrace>,
     ) -> io::Result<Self> {
         let vcpu_count = validate_vcpu_count(vcpu_count, &params)?;
+        validate_machine_layout(memory.base_ipa(), memory.size(), vcpu_count, &params)?;
         let memory = Arc::new(memory);
         let t_vm = trace.as_ref().map(|_| Instant::now());
         let config = VmConfig::new().map_err(io::Error::other)?;
@@ -804,23 +1103,17 @@ impl Machine {
         {
             tr.hv_vm_map_ms = elapsed_ms(t);
         }
-        let spi_end = params.spi_intid_base.saturating_add(params.spi_intid_count);
-        if params.spi_intid_base > crate::layout::UART0_INTID
-            || spi_end <= VIRTIO_SND_INTID
-            || params.vtimer_intid == 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Hypervisor.framework reported an incompatible GIC interrupt layout",
-            ));
-        }
 
         let devices = Arc::new(Mutex::new(DeviceBus::new(
             uart_stdout,
             vsock_stdout,
             vsock_stderr,
         )));
-        let psci = Arc::new(PsciState::new(vcpu_count));
+        let psci = Arc::new(PsciState::new(
+            vcpu_count,
+            memory.base_ipa(),
+            memory.size() as u64,
+        ));
 
         let t_vcpu = trace.as_ref().map(|_| Instant::now());
         let vcpu = Vcpu::new().map_err(io::Error::other)?;
@@ -864,20 +1157,34 @@ impl Machine {
         (self.workers.len() + 1) as u32
     }
 
-    fn wait_workers_ack(&self) -> io::Result<()> {
-        for w in &self.workers {
-            match w
+    fn wait_workers_ack_count(&self, count: usize) -> io::Result<()> {
+        let mut first_err: Option<io::Error> = None;
+        for w in &self.workers[..count] {
+            let res = w
                 .reply_rx
                 .recv()
-                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))??
+                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))
+                .and_then(|inner| inner)
+                .and_then(|reply| match reply {
+                    WorkerReply::Ack => Ok(()),
+                    WorkerReply::Captured(_) => {
+                        Err(io::Error::other("unexpected capture reply from worker"))
+                    }
+                });
+            if let Err(err) = res
+                && first_err.is_none()
             {
-                WorkerReply::Ack => {}
-                WorkerReply::Captured(_) => {
-                    return Err(io::Error::other("unexpected capture reply from worker"));
-                }
+                first_err = Some(err);
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn wait_workers_ack(&self) -> io::Result<()> {
+        self.wait_workers_ack_count(self.workers.len())
     }
 
     fn boot_linux(&self, entry_pc: u64, fdt_ipa: u64) -> io::Result<()> {
@@ -910,10 +1217,14 @@ impl Machine {
             .map_err(io::Error::other)?;
 
         let boot_vtimer = self.vcpu.get_vtimer_offset().map_err(io::Error::other)?;
-        for w in &self.workers {
-            w.cmd_tx
+        for (sent, w) in self.workers.iter().enumerate() {
+            if w.cmd_tx
                 .send(WorkerCmd::SetBootVtimer(boot_vtimer))
-                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+                .is_err()
+            {
+                let _ = self.wait_workers_ack_count(sent);
+                return Err(io::Error::other("secondary vCPU channel closed"));
+            }
         }
         self.wait_workers_ack()?;
         Ok(())
@@ -936,19 +1247,23 @@ impl Machine {
         }
 
         let t_sys = trace.as_ref().map(|_| Instant::now());
-        for (w, entry) in self.workers.iter().zip(state.vcpus[1..].iter()) {
-            w.cmd_tx
+        for (sent, (w, entry)) in self.workers.iter().zip(state.vcpus[1..].iter()).enumerate() {
+            if w.cmd_tx
                 .send(WorkerCmd::RestoreSysRegs(entry.clone()))
-                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+                .is_err()
+            {
+                let _ = self.wait_workers_ack_count(sent);
+                return Err(io::Error::other("secondary vCPU channel closed"));
+            }
         }
-        state.vcpus[0]
+        let sys0_res = state.vcpus[0]
             .regs
             .restore_sys_regs(&self.vcpu)
-            .map_err(io::Error::other)?;
-        self.vcpu
-            .set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000)
-            .map_err(io::Error::other)?;
-        self.wait_workers_ack()?;
+            .and_then(|()| self.vcpu.set_sys_reg(sys_reg::MPIDR_EL1, 0x8000_0000))
+            .map_err(io::Error::other);
+        let ack_res = self.wait_workers_ack();
+        sys0_res?;
+        ack_res?;
         if let Some(ref mut tr) = trace
             && let Some(t) = t_sys
         {
@@ -965,16 +1280,25 @@ impl Machine {
             tr.restore_gic_ms = elapsed_ms(t);
         }
 
+        let delta = host_ticks().wrapping_sub(state.host_freeze_tick);
         let t_icc = trace.as_ref().map(|_| Instant::now());
-        for (w, entry) in self.workers.iter().zip(state.vcpus[1..].iter()) {
-            w.cmd_tx
-                .send(WorkerCmd::RestorePostGic(entry.clone()))
-                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        for (sent_post, (w, entry)) in self.workers.iter().zip(state.vcpus[1..].iter()).enumerate()
+        {
+            if w.cmd_tx
+                .send(WorkerCmd::RestorePostGic {
+                    vtimer_offset: entry.vtimer_offset.wrapping_add(delta),
+                    entry: entry.clone(),
+                })
+                .is_err()
+            {
+                let _ = self.wait_workers_ack_count(sent_post);
+                return Err(io::Error::other("secondary vCPU channel closed"));
+            }
         }
-        state.vcpus[0]
+        let icc0_res = state.vcpus[0]
             .regs
             .restore_icc_regs(&self.vcpu, &self.gic)
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other);
         if let Some(ref mut tr) = trace
             && let Some(t) = t_icc
         {
@@ -982,20 +1306,26 @@ impl Machine {
         }
 
         let t_core = trace.as_ref().map(|_| Instant::now());
-        state.vcpus[0]
-            .regs
-            .restore_core_regs(&self.vcpu)
-            .map_err(io::Error::other)?;
-        self.wait_workers_ack()?;
+        let core0_res = if icc0_res.is_ok() {
+            state.vcpus[0]
+                .regs
+                .restore_core_regs(&self.vcpu)
+                .map_err(io::Error::other)
+        } else {
+            Ok(())
+        };
+        let post_ack_res = self.wait_workers_ack();
+        icc0_res?;
+        core0_res?;
+        post_ack_res?;
         if let Some(ref mut tr) = trace
             && let Some(t) = t_core
         {
             tr.restore_core_ms = elapsed_ms(t);
         }
 
-        let delta = host_ticks().saturating_sub(state.host_freeze_tick);
         self.vcpu
-            .set_vtimer_offset(state.vcpus[0].vtimer_offset.saturating_add(delta))
+            .set_vtimer_offset(state.vcpus[0].vtimer_offset.wrapping_add(delta))
             .map_err(io::Error::other)?;
         self.vcpu
             .set_vtimer_mask(state.vcpus[0].vtimer_masked)
@@ -1014,32 +1344,52 @@ impl Machine {
     }
 
     fn capture_vcpu_snapshots(&self) -> io::Result<Vec<VcpuSnapshotEntry>> {
-        for w in &self.workers {
-            w.cmd_tx
-                .send(WorkerCmd::CaptureSnapshot)
-                .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+        for (sent, w) in self.workers.iter().enumerate() {
+            if w.cmd_tx.send(WorkerCmd::CaptureSnapshot).is_err() {
+                for done in &self.workers[..sent] {
+                    let _ = done.reply_rx.recv();
+                }
+                return Err(io::Error::other("secondary vCPU channel closed"));
+            }
         }
-        let regs0 = VcpuSnapshot::capture(&self.vcpu, &self.gic).map_err(io::Error::other)?;
-        let off0 = self.vcpu.get_vtimer_offset().map_err(io::Error::other)?;
-        let mask0 = self.vcpu.get_vtimer_mask().map_err(io::Error::other)?;
+        let primary_res = (|| {
+            let regs0 = VcpuSnapshot::capture(&self.vcpu, &self.gic).map_err(io::Error::other)?;
+            let off0 = self.vcpu.get_vtimer_offset().map_err(io::Error::other)?;
+            let mask0 = self.vcpu.get_vtimer_mask().map_err(io::Error::other)?;
+            Ok::<VcpuSnapshotEntry, io::Error>(VcpuSnapshotEntry {
+                online: true,
+                vtimer_offset: off0,
+                vtimer_masked: mask0,
+                regs: regs0,
+            })
+        })();
         let mut entries = Vec::with_capacity(self.workers.len() + 1);
-        entries.push(VcpuSnapshotEntry {
-            online: true,
-            vtimer_offset: off0,
-            vtimer_masked: mask0,
-            regs: regs0,
-        });
+        let mut first_err: Option<io::Error> = None;
+        match primary_res {
+            Ok(entry0) => entries.push(entry0),
+            Err(err) => first_err = Some(err),
+        }
         for w in &self.workers {
-            match w
+            let res = w
                 .reply_rx
                 .recv()
-                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))??
-            {
-                WorkerReply::Captured(entry) => entries.push(*entry),
-                WorkerReply::Ack => {
-                    return Err(io::Error::other("unexpected ack reply during snapshot"));
-                }
+                .map_err(|_| io::Error::other("secondary vCPU thread terminated unexpectedly"))
+                .and_then(|inner| inner)
+                .and_then(|reply| match reply {
+                    WorkerReply::Captured(entry) => Ok(*entry),
+                    WorkerReply::Ack => {
+                        Err(io::Error::other("unexpected ack reply during snapshot"))
+                    }
+                });
+            match res {
+                Ok(entry) if first_err.is_none() => entries.push(entry),
+                Ok(_) => {}
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(entries)
     }
@@ -1115,18 +1465,37 @@ impl Machine {
         let all_handles = Arc::new(self.vcpu_handles.clone());
 
         if let Some(offsets) = worker_vtimers {
+            let Some(&boot_off) = offsets.first() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "worker vtimer offset list is empty",
+                ));
+            };
+            if offsets.len() != self.vcpu_count() as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "worker vtimer offset count {} does not match vCPU count {}",
+                        offsets.len(),
+                        self.vcpu_count()
+                    ),
+                ));
+            }
             self.vcpu
-                .set_vtimer_offset(offsets[0])
+                .set_vtimer_offset(boot_off)
                 .map_err(io::Error::other)?;
         }
 
+        let worker_count = self.workers.len();
         let mut stop_guard = RunStopGuard {
             workers: &self.workers,
             stop_flag: &stop_flag,
             psci: &self.psci,
             wfi_wake: &self.wfi_wake,
             handles: &self.vcpu_handles,
-            active: !self.workers.is_empty(),
+            started: vec![false; worker_count],
+            acked: vec![false; worker_count],
+            active: worker_count > 0,
         };
 
         for (slot, w) in self.workers.iter().enumerate() {
@@ -1142,6 +1511,7 @@ impl Machine {
                     wfi_wake: Arc::clone(&self.wfi_wake),
                 })
                 .map_err(|_| io::Error::other("secondary vCPU channel closed"))?;
+            stop_guard.started[slot] = true;
         }
 
         let mut local_result: Option<io::Result<RunExit>> = None;
@@ -1253,15 +1623,9 @@ impl Machine {
             }
         }
 
-        if stop_guard.active {
-            stop_flag.store(true, Ordering::Release);
-            self.psci.wake_all();
-            self.wfi_wake.notify();
-            let _ = VcpuHandle::request_exit_many(&self.vcpu_handles);
-            self.wait_workers_ack()?;
-            stop_guard.active = false;
-        }
+        let stop_res = stop_guard.stop_and_wait();
         drop(stop_guard);
+        stop_res?;
 
         {
             let mut dev = self.devices.lock().unwrap();
@@ -1482,7 +1846,7 @@ pub fn freeze_from_snapshot(
     warm_setup: WarmFreezeSetup,
     if_exists: IfExists,
 ) -> io::Result<SnapshotManifest> {
-    if if_exists == IfExists::Error && target_snapshot_dir.exists() {
+    if if_exists == IfExists::Error && fs::symlink_metadata(target_snapshot_dir).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1494,7 +1858,7 @@ pub fn freeze_from_snapshot(
     let params = Gic::parameters().map_err(io::Error::other)?;
     let gic_compat = SnapshotGicCompat::from(&params);
     if if_exists == IfExists::KeepExisting
-        && target_snapshot_dir.exists()
+        && fs::symlink_metadata(target_snapshot_dir).is_ok()
         && let StagedFreeze::KeptExisting(manifest) =
             SnapshotStaging::begin(target_snapshot_dir, &gic_compat, if_exists)?
     {
@@ -1502,18 +1866,36 @@ pub fn freeze_from_snapshot(
     }
 
     let tmp_dir = default_disk_tmp_dir(target_snapshot_dir);
-    let mut vm = PrewarmedVm::prepare_with_disk(base_snapshot_dir, None, Some(&tmp_dir), true)?;
+    let mut opened = open_snapshot_for_thaw_opts(base_snapshot_dir, Some(&gic_compat), true)?;
+    verify_snapshot_digests(&mut opened)?;
+    let mut vm = PrewarmedVm::prepare_from_opened(
+        opened,
+        base_snapshot_dir,
+        params,
+        Some(&tmp_dir),
+        true,
+        None,
+    )?;
     let mut disk_cleanup = SnapshotDiskCleanup(vm.preserved_disk_path.clone());
     let disk_len = vm.manifest.disk_size;
 
-    let delta = host_ticks().saturating_sub(vm.host_freeze_tick);
+    let delta = host_ticks().wrapping_sub(vm.host_freeze_tick);
     let rebased_vtimers: Vec<u64> = vm
         .saved_vtimer_offsets
         .iter()
-        .map(|off| off.saturating_add(delta))
+        .map(|off| off.wrapping_add(delta))
         .collect();
 
-    run_warm_setup_until_freeze(&mut vm.machine, warm_setup, Some(&rebased_vtimers))?;
+    if let Err(err) =
+        run_warm_setup_until_freeze(&mut vm.machine, warm_setup, Some(&rebased_vtimers))
+    {
+        if disk_cleanup.0.is_some()
+            && let Err(flush_err) = vm.machine.devices.lock().unwrap().blk.detach_and_flush()
+        {
+            eprintln!("cowsh: failed to flush temporary disk on warm setup error: {flush_err}");
+        }
+        return Err(err);
+    }
 
     let staging = match SnapshotStaging::begin(target_snapshot_dir, &gic_compat, if_exists)? {
         StagedFreeze::KeptExisting(manifest) => return Ok(*manifest),
@@ -1521,11 +1903,16 @@ pub fn freeze_from_snapshot(
     };
 
     vm.machine.devices.lock().unwrap().blk.flush_backing()?;
-    let staged_disk = if let Some(tmp_disk_path) = disk_cleanup.0.take() {
+    let staged_disk = if let Some(tmp_disk_path) = disk_cleanup.0.as_deref() {
         let dest = staging.staging_dir().join("base.ext4");
-        if fs::rename(&tmp_disk_path, &dest).is_err() {
-            let _ = clone_or_copy_to_staging(&tmp_disk_path, &dest)?;
-            let _ = fs::remove_file(&tmp_disk_path);
+        if fs::rename(tmp_disk_path, &dest).is_ok() {
+            // Now owned by staging_dir's StagingDirGuard.
+            let _ = disk_cleanup.0.take();
+        } else {
+            let _ = clone_or_copy_to_staging(tmp_disk_path, &dest)?;
+            if let Some(old_path) = disk_cleanup.0.take() {
+                let _ = fs::remove_file(old_path);
+            }
         }
         let len = match disk_len {
             Some(l) => l,
@@ -1778,8 +2165,26 @@ pub fn cold_boot_and_run_with_net_policy(
 ) -> io::Result<i32> {
     let deadline = io_cfg.timeout.map(|d| Instant::now() + d);
     let cold_disk = if let Some(ref disk_path) = io_cfg.cold_disk {
-        let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
-        let len = file.metadata()?.len();
+        let c_path = std::ffi::CString::new(disk_path.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(raw_fd) };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cold disk {} is not a regular file", disk_path.display()),
+            ));
+        }
+        let len = meta.len();
         validate_disk_size(len)?;
         Some((file, len))
     } else {
@@ -1884,7 +2289,7 @@ pub fn cold_boot_and_run_with_net_policy(
             .map_err(io::Error::other)?;
     }
 
-    let code = run_machine_session(
+    let run_res = run_machine_session(
         &mut machine,
         vsock_active,
         net_active,
@@ -1897,15 +2302,28 @@ pub fn cold_boot_and_run_with_net_policy(
         gui_h2c,
         deadline,
         None,
-    )?;
-    {
+    );
+    let flush_res = {
         let mut dev = machine.devices.lock().unwrap();
         dev.vsock.set_gui_sink(None);
         dev.snd.set_notify_fd(None);
         dev.snd.detach();
-        dev.blk.detach_and_flush()?;
+        let res = dev.blk.detach_and_flush();
         dev.fs.detach();
-    }
+        res
+    };
+    let code = match run_res {
+        Ok(c) => {
+            flush_res?;
+            c
+        }
+        Err(err) => {
+            if let Err(flush_err) = flush_res {
+                eprintln!("cowsh: failed to flush cold disk on error path: {flush_err}");
+            }
+            return Err(err);
+        }
+    };
     Ok(code)
 }
 
@@ -2094,17 +2512,28 @@ impl PrewarmedVm {
         }
 
         let gic_compat = SnapshotGicCompat::from(&params);
+        let t_open = trace.as_ref().map(|_| Instant::now());
+        let opened =
+            open_snapshot_for_thaw_opts(snapshot_dir, Some(&gic_compat), verify_state_sha256)?;
+        if let Some(ref mut tr) = trace
+            && let Some(t) = t_open
+        {
+            tr.snapshot_open_ms = elapsed_ms(t);
+            tr.snapshot_manifest_ms = opened.timings.manifest_ms;
+            tr.snapshot_state_ms = opened.timings.state_ms;
+        }
+        Self::prepare_from_opened(opened, snapshot_dir, params, disk_tmp_dir, keep_disk, trace)
+    }
+
+    fn prepare_from_opened(
+        opened: OpenedSnapshot,
+        snapshot_dir: &Path,
+        params: cowsh_hv::GicParams,
+        disk_tmp_dir: Option<&Path>,
+        keep_disk: bool,
+        mut trace: Option<StartupTrace>,
+    ) -> io::Result<Self> {
         let (manifest, state, memory, cloned_disk) = {
-            let t_open = trace.as_ref().map(|_| Instant::now());
-            let opened =
-                open_snapshot_for_thaw_opts(snapshot_dir, Some(&gic_compat), verify_state_sha256)?;
-            if let Some(ref mut tr) = trace
-                && let Some(t) = t_open
-            {
-                tr.snapshot_open_ms = elapsed_ms(t);
-                tr.snapshot_manifest_ms = opened.timings.manifest_ms;
-                tr.snapshot_state_ms = opened.timings.state_ms;
-            }
             let t_mmap = trace.as_ref().map(|_| Instant::now());
             let memory = GuestMemory::map_cow_fd(
                 RAM_BASE,
@@ -2128,6 +2557,8 @@ impl PrewarmedVm {
             (opened.manifest, opened.state, memory, cloned_disk)
         };
 
+        let mut disk_cleanup =
+            SnapshotDiskCleanup(cloned_disk.as_ref().and_then(|d| d.preserved_path.clone()));
         let mut machine = Machine::new_traced(
             memory,
             params,
@@ -2137,14 +2568,11 @@ impl PrewarmedVm {
             Box::new(io::sink()),
             trace.as_mut(),
         )?;
-        let preserved_disk_path = if let Some(disk) = cloned_disk {
+        if let Some(disk) = cloned_disk {
             let mut dev = machine.devices.lock().unwrap();
             dev.blk.attach_disk(disk.file, disk.len, false);
             dev.blk.set_ephemeral(!keep_disk);
-            disk.preserved_path
-        } else {
-            None
-        };
+        }
         machine.restore_state(&state, trace.as_mut())?;
         let saved_vtimer_offsets = state.vcpus.iter().map(|v| v.vtimer_offset).collect();
 
@@ -2154,7 +2582,7 @@ impl PrewarmedVm {
             saved_vtimer_offsets,
             host_freeze_tick: state.host_freeze_tick,
             vsock_active: state.vsock.is_some(),
-            preserved_disk_path,
+            preserved_disk_path: disk_cleanup.0.take(),
             trace,
         })
     }
@@ -2250,11 +2678,11 @@ impl PrewarmedVm {
         let t_wake = self.trace.as_ref().map(|_| Instant::now());
         // Always recompute vtimer offset at dispatch time rather than prepare time so an idle
         // dwell in a warm pool does not advance guest virtual time or trigger watchdog stalls.
-        let delta = host_ticks().saturating_sub(self.host_freeze_tick);
+        let delta = host_ticks().wrapping_sub(self.host_freeze_tick);
         let worker_vtimers: Vec<u64> = self
             .saved_vtimer_offsets
             .iter()
-            .map(|off| off.saturating_add(delta))
+            .map(|off| off.wrapping_add(delta))
             .collect();
         inject_wake_packet(&mut self.machine, &wake, self.vsock_active)?;
         {
@@ -2271,7 +2699,7 @@ impl PrewarmedVm {
             tr.restore_vtimer_uart_ms = elapsed_ms(t);
         }
 
-        let code = run_machine_session(
+        let run_res = run_machine_session(
             &mut self.machine,
             self.vsock_active,
             net_active,
@@ -2284,18 +2712,36 @@ impl PrewarmedVm {
             gui_h2c,
             deadline,
             self.trace.as_mut(),
-        )?;
+        );
         let t_drop = self.trace.as_ref().map(|_| Instant::now());
-        {
+        let flush_res = {
             let mut dev = self.machine.devices.lock().unwrap();
             dev.vsock.set_gui_sink(None);
             dev.snd.set_notify_fd(None);
             dev.snd.detach();
-            if self.preserved_disk_path.is_some() {
-                let _ = dev.blk.detach_and_flush();
-            }
+            let res = if self.preserved_disk_path.is_some() {
+                dev.blk.detach_and_flush()
+            } else {
+                Ok(())
+            };
             dev.fs.detach();
-        }
+            res
+        };
+        let code = match run_res {
+            Ok(c) => {
+                if let Err(err) = flush_res {
+                    eprintln!("cowsh: failed to flush preserved disk: {err}");
+                    return Err(err);
+                }
+                c
+            }
+            Err(err) => {
+                if let Err(flush_err) = flush_res {
+                    eprintln!("cowsh: failed to flush preserved disk on error path: {flush_err}");
+                }
+                return Err(err);
+            }
+        };
         drop(self.machine);
         let report = self.trace.take().map(|mut tr| {
             if let Some(t) = t_drop {
@@ -2395,8 +2841,25 @@ fn inject_wake_packet_with_port(
     host_port: u32,
 ) -> io::Result<()> {
     let encoded = wake.encode();
+    if encoded.len().saturating_sub(16) > MAX_WAKE_PACKET_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "WakePacket payload exceeds maximum supported size ({MAX_WAKE_PACKET_SIZE} bytes)"
+            ),
+        ));
+    }
     let mut dev = machine.devices.lock().unwrap();
     if vsock_active {
+        if encoded.len() > VS_FRAME_MAX_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "encoded WakePacket ({} bytes) exceeds virtio-vsock frame limit ({VS_FRAME_MAX_PAYLOAD} bytes)",
+                    encoded.len()
+                ),
+            ));
+        }
         dev.vsock.start_session(host_port, VSOCK_CONTROL_PORT);
         dev.vsock.send_frame(VS_FRAME_WAKE, &encoded);
         return Ok(());
@@ -2413,6 +2876,16 @@ fn inject_wake_packet_with_port(
         dev.uart1.set_mailbox_active(true);
         dev.uart1.uart.push_rx(&[MAILBOX_DOORBELL]);
     } else {
+        if encoded.len() > crate::devices::pl011::MAX_RX_QUEUE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "encoded WakePacket ({} bytes) exceeds PL011 RX queue limit ({} bytes)",
+                    encoded.len(),
+                    crate::devices::pl011::MAX_RX_QUEUE_BYTES
+                ),
+            ));
+        }
         dev.uart1.set_mailbox_active(false);
         dev.uart1.uart.push_rx(&encoded);
     }
@@ -2430,7 +2903,7 @@ fn run_machine_session(
     cancel_fds: Vec<RawFd>,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
-    gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
+    gui_h2c: Option<(Receiver<Vec<u8>>, Arc<OwnedFd>)>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<i32> {
@@ -2473,7 +2946,7 @@ fn run_machine_session_internal(
     cancel_fds: Vec<RawFd>,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
-    gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
+    gui_h2c: Option<(Receiver<Vec<u8>>, Arc<OwnedFd>)>,
     deadline: Option<Instant>,
     trace: Option<&mut StartupTrace>,
 ) -> io::Result<RunExit> {
@@ -2715,15 +3188,25 @@ fn net_poll_loop(
                 }
             }
         }
+        let mut fatal = false;
         let should_wake = {
             let mut dev = devices.lock().unwrap();
-            let _ = dev.net.poll_backend(&memory);
-            let _ = dev.sync_irqs(&gic);
+            if let Err(err) = dev.net.poll_backend(&memory) {
+                eprintln!("cowsh: virtio-net backend poll error: {err}");
+                fatal = true;
+            }
+            if let Err(err) = dev.sync_irqs(&gic) {
+                eprintln!("cowsh: virtio-net IRQ sync error: {err}");
+                fatal = true;
+            }
             dev.net.irq_pending()
         };
         if should_wake {
             wfi_wake.notify();
             let _ = VcpuHandle::request_exit_many(&vcpus);
+        }
+        if fatal {
+            break;
         }
     }
 }
@@ -2816,7 +3299,11 @@ impl SndPump {
     }
 
     fn stop_and_join(&mut self) {
-        self.devices.lock().unwrap().snd.set_notify_fd(None);
+        {
+            let mut dev = self.devices.lock().unwrap();
+            dev.snd.set_notify_fd(None);
+            dev.snd.detach();
+        }
         if self.shutdown_wr >= 0 {
             let byte = [1u8];
             unsafe {
@@ -2898,15 +3385,25 @@ fn snd_poll_loop(
                 }
             }
         }
+        let mut fatal = false;
         let should_wake = {
             let mut dev = devices.lock().unwrap();
-            let _ = dev.snd.poll_completions(&memory);
-            let _ = dev.sync_irqs(&gic);
+            if let Err(err) = dev.snd.poll_completions(&memory) {
+                eprintln!("cowsh: virtio-snd completion poll error: {err}");
+                fatal = true;
+            }
+            if let Err(err) = dev.sync_irqs(&gic) {
+                eprintln!("cowsh: virtio-snd IRQ sync error: {err}");
+                fatal = true;
+            }
             dev.snd.irq_pending()
         };
         if should_wake {
             wfi_wake.notify();
             let _ = VcpuHandle::request_exit_many(&vcpus);
+        }
+        if fatal {
+            break;
         }
     }
 }
@@ -2981,7 +3478,7 @@ impl StdinPump {
         cancel_fds: Vec<RawFd>,
         signal_fd: Option<RawFd>,
         resize_fd: Option<RawFd>,
-        gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
+        gui_h2c: Option<(Receiver<Vec<u8>>, Arc<OwnedFd>)>,
         canceled: Arc<AtomicBool>,
         io_pending: Arc<AtomicBool>,
         wfi_wake: Arc<WfiWake>,
@@ -3072,7 +3569,7 @@ fn stdin_and_cancel_loop(
     stdin_fd: Option<RawFd>,
     signal_fd: Option<RawFd>,
     resize_fd: Option<RawFd>,
-    gui_h2c: Option<(Receiver<Vec<u8>>, RawFd)>,
+    gui_h2c: Option<(Receiver<Vec<u8>>, Arc<OwnedFd>)>,
     cancel_fds: Vec<RawFd>,
     canceled: Arc<AtomicBool>,
     io_pending: Arc<AtomicBool>,
@@ -3081,15 +3578,46 @@ fn stdin_and_cancel_loop(
     vcpus: Vec<VcpuHandle>,
     shutdown_rd: RawFd,
 ) {
-    let primary_vcpu = vcpus[0];
+    let Some(&primary_vcpu) = vcpus.first() else {
+        return;
+    };
     let mut buffer = [0u8; 4096];
     let mut sig_acc = [0u8; 4];
     let mut sig_acc_len = 0usize;
     let mut win_acc = [0u8; 4];
     let mut win_acc_len = 0usize;
+    let mut pending_events: VecDeque<GuestEvent> = VecDeque::new();
+    let mut gui_rx_has_backlog = false;
     let (gui_rx, gui_notify_fd) = match gui_h2c {
         Some((rx, fd)) => (Some(rx), Some(fd)),
         None => (None, None),
+    };
+    let gui_notify_raw = gui_notify_fd.as_ref().map(|fd| fd.as_raw_fd());
+
+    let try_forward = |ev: GuestEvent,
+                       tx_opt: &Option<SyncSender<GuestEvent>>,
+                       pending: &mut VecDeque<GuestEvent>,
+                       forwarded: &mut bool|
+     -> bool {
+        let Some(tx) = tx_opt else {
+            return true;
+        };
+        if pending.is_empty() {
+            match tx.try_send(ev) {
+                Ok(()) => {
+                    *forwarded = true;
+                    true
+                }
+                Err(mpsc::TrySendError::Full(ev)) => {
+                    pending.push_back(ev);
+                    true
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        } else {
+            pending.push_back(ev);
+            true
+        }
     };
 
     let mut pollfds = Vec::with_capacity(5 + cancel_fds.len());
@@ -3098,7 +3626,7 @@ fn stdin_and_cancel_loop(
         events: libc::POLLIN,
         revents: 0,
     });
-    for fd_opt in [stdin_fd, signal_fd, resize_fd, gui_notify_fd] {
+    for fd_opt in [stdin_fd, signal_fd, resize_fd, gui_notify_raw] {
         pollfds.push(libc::pollfd {
             fd: fd_opt.unwrap_or(-1),
             events: if fd_opt.is_some() { libc::POLLIN } else { 0 },
@@ -3114,10 +3642,76 @@ fn stdin_and_cancel_loop(
         });
     }
     loop {
+        let mut forwarded_any = false;
+        if let Some(ref tx) = sender {
+            while let Some(ev) = pending_events.pop_front() {
+                match tx.try_send(ev) {
+                    Ok(()) => forwarded_any = true,
+                    Err(mpsc::TrySendError::Full(ev)) => {
+                        pending_events.push_front(ev);
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+        } else {
+            pending_events.clear();
+        }
+        if pending_events.is_empty()
+            && gui_rx_has_backlog
+            && let Some(ref rx) = gui_rx
+        {
+            gui_rx_has_backlog = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(frame) => {
+                        if !try_forward(
+                            GuestEvent::GuiH2c(frame),
+                            &sender,
+                            &mut pending_events,
+                            &mut forwarded_any,
+                        ) {
+                            return;
+                        }
+                        if !pending_events.is_empty() {
+                            gui_rx_has_backlog = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        pollfds[4].fd = -1;
+                        pollfds[4].events = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if forwarded_any {
+            io_pending.store(true, Ordering::Release);
+            wfi_wake.notify();
+            let _ = primary_vcpu.request_exit();
+        }
+
+        let backpressured = !pending_events.is_empty() || gui_rx_has_backlog;
+        for p in &mut pollfds[1..5] {
+            p.events = if p.fd >= 0 && !backpressured {
+                libc::POLLIN
+            } else {
+                0
+            };
+        }
         for p in &mut pollfds {
             p.revents = 0;
         }
-        let result = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        let poll_timeout_ms = if backpressured { 10 } else { -1 };
+        let result = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
         if result < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -3147,124 +3741,203 @@ fn stdin_and_cancel_loop(
             }
             break;
         }
-        if pollfds[2].fd >= 0 && pollfds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let mut tmp = [0u8; 64];
-            let n = unsafe { libc::read(pollfds[2].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-            if n > 0 {
-                for &b in &tmp[..n as usize] {
-                    sig_acc[sig_acc_len] = b;
-                    sig_acc_len += 1;
-                    if sig_acc_len == 4 {
-                        sig_acc_len = 0;
-                        let sig = i32::from_le_bytes(sig_acc);
-                        if let Some(ref tx) = sender
-                            && tx.send(GuestEvent::Signal(sig)).is_err()
-                        {
-                            return;
-                        }
-                        io_pending.store(true, Ordering::Release);
-                        wfi_wake.notify();
-                        let _ = primary_vcpu.request_exit();
-                    }
-                }
-            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+
+        let mut wake_guest = false;
+        if pollfds[2].fd >= 0
+            && pollfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                != 0
+        {
+            if pollfds[2].revents & libc::POLLNVAL != 0
+                || (pollfds[2].revents & libc::POLLERR != 0
+                    && pollfds[2].revents & libc::POLLIN == 0)
+            {
                 pollfds[2].fd = -1;
                 pollfds[2].events = 0;
-            }
-        }
-        if pollfds[3].fd >= 0 && pollfds[3].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let mut tmp = [0u8; 64];
-            let n = unsafe { libc::read(pollfds[3].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-            if n > 0 {
-                for &b in &tmp[..n as usize] {
-                    win_acc[win_acc_len] = b;
-                    win_acc_len += 1;
-                    if win_acc_len == 4 {
-                        win_acc_len = 0;
-                        let rows = u16::from_le_bytes([win_acc[0], win_acc[1]]);
-                        let cols = u16::from_le_bytes([win_acc[2], win_acc[3]]);
-                        if let Some(ref tx) = sender
-                            && tx.send(GuestEvent::Resize { rows, cols }).is_err()
-                        {
-                            return;
+            } else {
+                let mut tmp = [0u8; 64];
+                let n = unsafe { libc::read(pollfds[2].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n > 0 {
+                    for &b in &tmp[..n as usize] {
+                        sig_acc[sig_acc_len] = b;
+                        sig_acc_len += 1;
+                        if sig_acc_len == 4 {
+                            sig_acc_len = 0;
+                            let sig = i32::from_le_bytes(sig_acc);
+                            if !try_forward(
+                                GuestEvent::Signal(sig),
+                                &sender,
+                                &mut pending_events,
+                                &mut wake_guest,
+                            ) {
+                                return;
+                            }
                         }
-                        io_pending.store(true, Ordering::Release);
-                        wfi_wake.notify();
-                        let _ = primary_vcpu.request_exit();
+                    }
+                } else if n == 0 {
+                    pollfds[2].fd = -1;
+                    pollfds[2].events = 0;
+                } else {
+                    let kind = io::Error::last_os_error().kind();
+                    if !matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                        pollfds[2].fd = -1;
+                        pollfds[2].events = 0;
                     }
                 }
-            } else if n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            }
+        }
+        if pollfds[3].fd >= 0
+            && pollfds[3].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                != 0
+        {
+            if pollfds[3].revents & libc::POLLNVAL != 0
+                || (pollfds[3].revents & libc::POLLERR != 0
+                    && pollfds[3].revents & libc::POLLIN == 0)
+            {
                 pollfds[3].fd = -1;
                 pollfds[3].events = 0;
+            } else {
+                let mut tmp = [0u8; 64];
+                let n = unsafe { libc::read(pollfds[3].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n > 0 {
+                    for &b in &tmp[..n as usize] {
+                        win_acc[win_acc_len] = b;
+                        win_acc_len += 1;
+                        if win_acc_len == 4 {
+                            win_acc_len = 0;
+                            let rows = u16::from_le_bytes([win_acc[0], win_acc[1]]);
+                            let cols = u16::from_le_bytes([win_acc[2], win_acc[3]]);
+                            if !try_forward(
+                                GuestEvent::Resize { rows, cols },
+                                &sender,
+                                &mut pending_events,
+                                &mut wake_guest,
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                } else if n == 0 {
+                    pollfds[3].fd = -1;
+                    pollfds[3].events = 0;
+                } else {
+                    let kind = io::Error::last_os_error().kind();
+                    if !matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                        pollfds[3].fd = -1;
+                        pollfds[3].events = 0;
+                    }
+                }
             }
         }
         if pollfds[4].fd >= 0
-            && pollfds[4].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+            && pollfds[4].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                != 0
         {
-            let mut tmp = [0u8; 64];
-            loop {
-                let n = unsafe { libc::read(pollfds[4].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-                if n <= 0 {
+            let mut close_gui =
+                pollfds[4].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+            if pollfds[4].revents & libc::POLLNVAL == 0 {
+                let mut tmp = [0u8; 64];
+                loop {
+                    let n =
+                        unsafe { libc::read(pollfds[4].fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                    if n > 0 {
+                        continue;
+                    }
+                    if n == 0 {
+                        close_gui = true;
+                        break;
+                    }
+                    let kind = io::Error::last_os_error().kind();
+                    if kind == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if kind != io::ErrorKind::WouldBlock {
+                        close_gui = true;
+                    }
                     break;
                 }
             }
             if let Some(ref rx) = gui_rx {
-                let mut forwarded = false;
                 loop {
                     match rx.try_recv() {
                         Ok(frame) => {
-                            if let Some(ref tx) = sender
-                                && tx.send(GuestEvent::GuiH2c(frame)).is_err()
-                            {
+                            if !try_forward(
+                                GuestEvent::GuiH2c(frame),
+                                &sender,
+                                &mut pending_events,
+                                &mut wake_guest,
+                            ) {
                                 return;
                             }
-                            forwarded = true;
+                            if !pending_events.is_empty() {
+                                gui_rx_has_backlog = true;
+                                break;
+                            }
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            pollfds[4].fd = -1;
-                            pollfds[4].events = 0;
+                            close_gui = true;
                             break;
                         }
                     }
                 }
-                if forwarded {
-                    io_pending.store(true, Ordering::Release);
-                    wfi_wake.notify();
-                    let _ = primary_vcpu.request_exit();
+            }
+            if close_gui {
+                pollfds[4].fd = -1;
+                pollfds[4].events = 0;
+            }
+        }
+        if pollfds[1].fd >= 0
+            && pollfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                != 0
+        {
+            if pollfds[1].revents & libc::POLLNVAL != 0
+                || (pollfds[1].revents & libc::POLLERR != 0
+                    && pollfds[1].revents & libc::POLLIN == 0)
+            {
+                pollfds[1].fd = -1;
+                pollfds[1].events = 0;
+            } else {
+                let sfd = pollfds[1].fd;
+                let read = unsafe { libc::read(sfd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if read > 0 {
+                    if !try_forward(
+                        GuestEvent::Stdin(buffer[..read as usize].to_vec()),
+                        &sender,
+                        &mut pending_events,
+                        &mut wake_guest,
+                    ) {
+                        break;
+                    }
+                } else if read == 0 {
+                    if !try_forward(
+                        GuestEvent::StdinEof,
+                        &sender,
+                        &mut pending_events,
+                        &mut wake_guest,
+                    ) {
+                        break;
+                    }
+                    pollfds[1].fd = -1;
+                    pollfds[1].events = 0;
+                } else {
+                    let kind = io::Error::last_os_error().kind();
+                    if !matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                        pollfds[1].fd = -1;
+                        pollfds[1].events = 0;
+                    }
                 }
             }
         }
-        if pollfds[1].fd >= 0 && pollfds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-            let sfd = pollfds[1].fd;
-            let read = unsafe { libc::read(sfd, buffer.as_mut_ptr().cast(), buffer.len()) };
-            if read > 0 {
-                if let Some(ref tx) = sender
-                    && tx
-                        .send(GuestEvent::Stdin(buffer[..read as usize].to_vec()))
-                        .is_err()
-                {
-                    break;
-                }
-                io_pending.store(true, Ordering::Release);
-                wfi_wake.notify();
-                let _ = primary_vcpu.request_exit();
-            } else if read == 0 {
-                if let Some(ref tx) = sender
-                    && tx.send(GuestEvent::StdinEof).is_ok()
-                {
-                    io_pending.store(true, Ordering::Release);
-                    wfi_wake.notify();
-                    let _ = primary_vcpu.request_exit();
-                }
-                pollfds[1].fd = -1;
-                pollfds[1].events = 0;
-            } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                pollfds[1].fd = -1;
-                pollfds[1].events = 0;
-            }
+        if wake_guest {
+            io_pending.store(true, Ordering::Release);
+            wfi_wake.notify();
+            let _ = primary_vcpu.request_exit();
         }
-        if pollfds[1..].iter().all(|p| p.events == 0) {
+        if pending_events.is_empty()
+            && !gui_rx_has_backlog
+            && pollfds[1..5].iter().all(|p| p.fd < 0)
+            && pollfds[cancel_start..].iter().all(|p| p.fd < 0)
+        {
             break;
         }
     }
@@ -3333,4 +4006,44 @@ pub fn make_wake_packet_with_flags(
         command,
         env: collect_safe_env(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psci_validates_entry_alignment_and_ram_bounds_and_completes_starting() {
+        let psci = PsciState::new(2, RAM_BASE, 0x10_0000);
+        assert_eq!(psci.cpu_on(1, RAM_BASE + 2, 0x55), (-9i64) as u64);
+        assert_eq!(psci.cpu_on(1, RAM_BASE - 0x1000, 0x55), (-9i64) as u64);
+        assert_eq!(psci.cpu_on(1, RAM_BASE + 0x10_0000, 0x55), (-9i64) as u64);
+        assert_eq!(psci.cpu_on(1, RAM_BASE + 0x1000, 0x55), 0);
+        assert_eq!(psci.take_starting(1), Some((RAM_BASE + 0x1000, 0x55)));
+        assert_eq!(psci.take_starting(1), None);
+        assert!(psci.is_online(1));
+    }
+
+    #[test]
+    fn validate_machine_layout_rejects_bad_vtimer_and_overlap() {
+        let good = cowsh_hv::GicParams {
+            distributor_size: 0x1_0000,
+            distributor_alignment: 0x1_0000,
+            redistributor_region_size: 0x20_0000,
+            redistributor_size: 0x2_0000,
+            redistributor_alignment: 0x1_0000,
+            spi_intid_base: 32,
+            spi_intid_count: 64,
+            vtimer_intid: 27,
+        };
+        assert!(validate_machine_layout(RAM_BASE, 128 * 1024 * 1024, 4, &good).is_ok());
+
+        let bad_vtimer = cowsh_hv::GicParams {
+            vtimer_intid: 26,
+            ..good
+        };
+        assert!(validate_machine_layout(RAM_BASE, 128 * 1024 * 1024, 1, &bad_vtimer).is_err());
+
+        assert!(validate_machine_layout(GICD_BASE, 0x4000, 1, &good).is_err());
+    }
 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +23,7 @@ const EXT4_LOST_FOUND_INO: u32 = 11;
 const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 const EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 const EXT4_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
+const EXT4_FEATURE_RO_COMPAT_DIR_NLINK: u32 = 0x0020;
 
 const EXT4_FT_REG_FILE: u8 = 1;
 const EXT4_FT_DIR: u8 = 2;
@@ -34,6 +35,11 @@ const S_IFLNK: u16 = 0xa000;
 
 const BLOCKS_PER_GROUP_CAP: u32 = 32768; // 8 * 4096 bitmap bits
 const PTRS_PER_BLOCK: usize = EXT_BLOCK_SIZE / 4; // 1024
+const MAX_FILE_BLOCKS: u64 = 12 + PTRS_PER_BLOCK as u64 + (PTRS_PER_BLOCK * PTRS_PER_BLOCK) as u64;
+const MAX_DIR_DEPTH: usize = 128;
+const DIR_NLINK_THRESHOLD: u32 = 65_000;
+const MIN_EXT4_EPOCH_SECS: i64 = i32::MIN as i64;
+const MAX_EXT4_EPOCH_SECS: i64 = (i32::MAX as i64) + (3i64 << 32);
 
 pub fn validate_disk_size(bytes: u64) -> io::Result<()> {
     if !(MIN_DISK_BYTES..=MAX_DISK_BYTES).contains(&bytes) || !bytes.is_multiple_of(512) {
@@ -84,13 +90,14 @@ pub fn create_ext4_image(path: &Path, size_bytes: u64) -> io::Result<()> {
     let total_inodes = inodes_per_group * num_groups;
 
     let now_secs = now_unix_secs();
-    let uuid = random_uuid();
+    let uuid = random_uuid()?;
 
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
 
     let mut group_descs = vec![0u8; (gdt_blocks as usize) * EXT_BLOCK_SIZE];
@@ -207,6 +214,7 @@ pub fn create_ext4_image(path: &Path, size_bytes: u64) -> io::Result<()> {
         inodes_per_group,
         now_secs,
         uuid,
+        false,
         &group_descs,
     )?;
 
@@ -222,6 +230,8 @@ enum SourceNodeKind {
     File {
         host_path: PathBuf,
         size: u64,
+        /// `(st_dev, st_ino)` captured during scan so `populate_file` verifies against TOCTOU swaps.
+        source_id: (u64, u64),
         /// `(st_dev, st_ino)` for files with `st_nlink > 1` so hardlinks share one ext4 inode.
         hardlink_id: Option<(u64, u64)>,
     },
@@ -233,7 +243,9 @@ enum SourceNodeKind {
 struct SourceEntry {
     name: Vec<u8>,
     mode_perm: u16,
-    mtime: u32,
+    uid: u32,
+    gid: u32,
+    mtime: i64,
     kind: SourceNodeKind,
 }
 
@@ -246,9 +258,19 @@ struct TreeStats {
 fn scan_source_dir(
     dir: &Path,
     is_root: bool,
+    depth: usize,
     stats: &mut TreeStats,
     seen_hardlinks: &mut HashSet<(u64, u64)>,
 ) -> io::Result<Vec<SourceEntry>> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "source directory nesting exceeds maximum depth {MAX_DIR_DEPTH} at {}",
+                dir.display()
+            ),
+        ));
+    }
     let mut raw_entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     raw_entries.sort_by_key(|e| e.file_name());
 
@@ -256,8 +278,9 @@ fn scan_source_dir(
     let mut dir_bytes_in_cur_block = 24usize; // "." (12) + ".." (12)
     let mut dir_blocks = 1u64;
     if is_root {
-        // Account for reserved /lost+found entry (8 + 10 = 18 -> 20 bytes)
+        // Account for reserved /lost+found entry (8 + 10 = 18 -> 20 bytes) and its data block.
         dir_bytes_in_cur_block += dir_entry_min_len(b"lost+found".len());
+        stats.blocks += 1;
     }
 
     for entry in raw_entries {
@@ -273,7 +296,9 @@ fn scan_source_dir(
         let meta = fs::symlink_metadata(&path)?;
         let ftype = meta.file_type();
         let mode_perm = (meta.mode() as u16) & 0o7777;
-        let mtime = meta.mtime().clamp(0, i64::from(u32::MAX)) as u32;
+        let uid = meta.uid();
+        let gid = meta.gid();
+        let mtime = meta.mtime();
 
         let kind = if ftype.is_symlink() {
             let target = fs::read_link(&path)?.into_os_string().into_vec();
@@ -284,21 +309,33 @@ fn scan_source_dir(
             SourceNodeKind::Symlink { target }
         } else if ftype.is_dir() {
             stats.inodes += 1;
-            let sub_children = scan_source_dir(&path, false, stats, seen_hardlinks)?;
+            let sub_children = scan_source_dir(&path, false, depth + 1, stats, seen_hardlinks)?;
             SourceNodeKind::Dir {
                 children: sub_children,
             }
         } else if ftype.is_file() {
             let size = meta.len();
-            let hardlink_id = (meta.nlink() > 1).then_some((meta.dev(), meta.ino()));
+            let data_blocks = size.div_ceil(EXT_BLOCK_SIZE as u64);
+            if data_blocks > MAX_FILE_BLOCKS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "file {} ({size} bytes) exceeds double-indirect ext4 block limit",
+                        path.display()
+                    ),
+                ));
+            }
+            let source_id = (meta.dev(), meta.ino());
+            let hardlink_id = (meta.nlink() > 1).then_some(source_id);
             let is_new_inode = hardlink_id.is_none_or(|id| seen_hardlinks.insert(id));
             if is_new_inode {
                 stats.inodes += 1;
-                stats.blocks += file_total_blocks(size);
+                stats.blocks += total_blocks_for_data(data_blocks);
             }
             SourceNodeKind::File {
                 host_path: path,
                 size,
+                source_id,
                 hardlink_id,
             }
         } else {
@@ -316,12 +353,14 @@ fn scan_source_dir(
         children.push(SourceEntry {
             name,
             mode_perm,
+            uid,
+            gid,
             mtime,
             kind,
         });
     }
 
-    stats.blocks += dir_blocks;
+    stats.blocks += total_blocks_for_data(dir_blocks);
     Ok(children)
 }
 
@@ -329,11 +368,10 @@ fn dir_entry_min_len(name_len: usize) -> usize {
     (8 + name_len + 3) & !3
 }
 
-fn file_total_blocks(size: u64) -> u64 {
-    if size == 0 {
+fn total_blocks_for_data(data: u64) -> u64 {
+    if data == 0 {
         return 0;
     }
-    let data = size.div_ceil(EXT_BLOCK_SIZE as u64);
     let mut indirect = 0u64;
     if data > 12 {
         indirect += 1; // single indirect block
@@ -345,6 +383,13 @@ fn file_total_blocks(size: u64) -> u64 {
         indirect += 1 + l1_blocks;
     }
     data + indirect
+}
+
+fn file_total_blocks(size: u64) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    total_blocks_for_data(size.div_ceil(EXT_BLOCK_SIZE as u64))
 }
 
 struct GroupState {
@@ -376,7 +421,8 @@ struct Ext4Builder {
     total_inodes: u32,
     total_free_blocks: u32,
     total_free_inodes: u32,
-    now_secs: u32,
+    now_secs: i64,
+    dir_nlink: bool,
     io_buf: Vec<u8>,
     hardlinks: HashMap<(u64, u64), u32>,
 }
@@ -436,6 +482,7 @@ impl Ext4Builder {
             .truncate(true)
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
 
         let mut groups = Vec::with_capacity(num_groups as usize);
@@ -505,6 +552,7 @@ impl Ext4Builder {
             total_free_blocks,
             total_free_inodes,
             now_secs: now_unix_secs(),
+            dir_nlink: false,
             io_buf: vec![0u8; EXT4_WRITE_CHUNK_BLOCKS * EXT_BLOCK_SIZE],
             hardlinks: HashMap::new(),
         })
@@ -562,10 +610,17 @@ impl Ext4Builder {
         &mut self.groups[g].itable[off..off + usize::from(EXT4_INODE_SIZE)]
     }
 
-    fn increment_inode_links(&mut self, ino: u32) {
+    fn increment_inode_links(&mut self, ino: u32) -> io::Result<()> {
         let ibuf = self.inode_slice_mut(ino);
         let cur = u16::from_le_bytes([ibuf[0x1a], ibuf[0x1b]]);
-        put_u16(ibuf, 0x1a, cur.saturating_add(1));
+        let next = cur.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hardlink count exceeds ext4 u16::MAX limit",
+            )
+        })?;
+        put_u16(ibuf, 0x1a, next);
+        Ok(())
     }
 
     fn write_blocks_for_data(&mut self, data_blocks: &[u32]) -> io::Result<([u32; 15], u32)> {
@@ -616,18 +671,47 @@ impl Ext4Builder {
         Ok((i_block, (data_blocks.len() as u32) + extra_meta_blocks))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_file(
         &mut self,
         host_path: &Path,
         size: u64,
+        source_id: (u64, u64),
         mode_perm: u16,
-        mtime: u32,
+        uid: u32,
+        gid: u32,
+        mtime: i64,
     ) -> io::Result<u32> {
         let ino = self.alloc_inode(false)?;
         let num_blocks = size.div_ceil(EXT_BLOCK_SIZE as u64) as usize;
         let mut data_blocks = Vec::with_capacity(num_blocks);
         if size > 0 {
-            let mut src = File::open(host_path)?;
+            let mut src = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(host_path)?;
+            let fmeta = src.metadata()?;
+            if !fmeta.file_type().is_file()
+                || fmeta.dev() != source_id.0
+                || fmeta.ino() != source_id.1
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "source file {} changed during ext4 population",
+                        host_path.display()
+                    ),
+                ));
+            }
+            if fmeta.len() != size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "source file {} size changed during ext4 population",
+                        host_path.display()
+                    ),
+                ));
+            }
             let max_chunk_blocks = self.io_buf.len() / EXT_BLOCK_SIZE;
             let mut remaining = size;
             while remaining > 0 {
@@ -651,32 +735,40 @@ impl Ext4Builder {
             }
         }
         let (i_block, total_blks) = self.write_blocks_for_data(&data_blocks)?;
-        let ts = if mtime == 0 { self.now_secs } else { mtime };
         let ibuf = self.inode_slice_mut(ino);
         write_inode_common(
             ibuf,
             S_IFREG | (mode_perm & 0o7777),
+            uid,
+            gid,
             size,
             1,
             total_blks * (EXT_BLOCK_SIZE as u32 / 512),
-            ts,
+            mtime,
             &i_block,
         );
         Ok(ino)
     }
 
-    fn populate_symlink(&mut self, target: &[u8], mtime: u32) -> io::Result<u32> {
+    fn populate_symlink(
+        &mut self,
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+        mtime: i64,
+    ) -> io::Result<u32> {
         let ino = self.alloc_inode(false)?;
-        let ts = if mtime == 0 { self.now_secs } else { mtime };
         if target.len() <= 60 {
             let ibuf = self.inode_slice_mut(ino);
             write_inode_common(
                 ibuf,
                 S_IFLNK | 0o777,
+                uid,
+                gid,
                 target.len() as u64,
                 1,
                 0,
-                ts,
+                mtime,
                 &[0u32; 15],
             );
             ibuf[0x28..0x28 + target.len()].copy_from_slice(target);
@@ -695,29 +787,41 @@ impl Ext4Builder {
             write_inode_common(
                 ibuf,
                 S_IFLNK | 0o777,
+                uid,
+                gid,
                 target.len() as u64,
                 1,
                 total_blks * (EXT_BLOCK_SIZE as u32 / 512),
-                ts,
+                mtime,
                 &i_block,
             );
         }
         Ok(ino)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_dir(
         &mut self,
         dir_ino: u32,
         parent_ino: u32,
         mode_perm: u16,
-        mtime: u32,
+        uid: u32,
+        gid: u32,
+        mtime: i64,
         children: &[SourceEntry],
         include_lost_found: bool,
+        depth: usize,
     ) -> io::Result<()> {
+        if depth > MAX_DIR_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("directory nesting exceeds maximum depth {MAX_DIR_DEPTH}"),
+            ));
+        }
         let mut dir_entries: Vec<(u32, Vec<u8>, u8)> = Vec::with_capacity(children.len() + 3);
         dir_entries.push((dir_ino, b".".to_vec(), EXT4_FT_DIR));
         dir_entries.push((parent_ino, b"..".to_vec(), EXT4_FT_DIR));
-        let mut subdir_count = 0u16;
+        let mut subdir_count = 0u32;
         if include_lost_found {
             dir_entries.push((EXT4_LOST_FOUND_INO, b"lost+found".to_vec(), EXT4_FT_DIR));
             subdir_count += 1;
@@ -733,9 +837,12 @@ impl Ext4Builder {
                         child_ino,
                         dir_ino,
                         child.mode_perm,
+                        child.uid,
+                        child.gid,
                         child.mtime,
                         sub_children,
                         false,
+                        depth + 1,
                     )?;
                     dir_entries.push((child_ino, child.name.clone(), EXT4_FT_DIR));
                     subdir_count = subdir_count.saturating_add(1);
@@ -743,16 +850,24 @@ impl Ext4Builder {
                 SourceNodeKind::File {
                     host_path,
                     size,
+                    source_id,
                     hardlink_id,
                 } => {
                     let child_ino = if let Some(id) = hardlink_id
                         && let Some(&existing_ino) = self.hardlinks.get(id)
                     {
-                        self.increment_inode_links(existing_ino);
+                        self.increment_inode_links(existing_ino)?;
                         existing_ino
                     } else {
-                        let ino =
-                            self.populate_file(host_path, *size, child.mode_perm, child.mtime)?;
+                        let ino = self.populate_file(
+                            host_path,
+                            *size,
+                            *source_id,
+                            child.mode_perm,
+                            child.uid,
+                            child.gid,
+                            child.mtime,
+                        )?;
                         if let Some(id) = hardlink_id {
                             self.hardlinks.insert(*id, ino);
                         }
@@ -761,7 +876,8 @@ impl Ext4Builder {
                     dir_entries.push((child_ino, child.name.clone(), EXT4_FT_REG_FILE));
                 }
                 SourceNodeKind::Symlink { target } => {
-                    let child_ino = self.populate_symlink(target, child.mtime)?;
+                    let child_ino =
+                        self.populate_symlink(target, child.uid, child.gid, child.mtime)?;
                     dir_entries.push((child_ino, child.name.clone(), EXT4_FT_SYMLINK));
                 }
             }
@@ -801,17 +917,24 @@ impl Ext4Builder {
             dir_data_blocks.push(blk);
         }
         let (i_block, total_blks) = self.write_blocks_for_data(&dir_data_blocks)?;
-        let ts = if mtime == 0 { self.now_secs } else { mtime };
-        let links = 2u16.saturating_add(subdir_count);
+        let raw_links = 2u32.saturating_add(subdir_count);
+        let links = if raw_links > DIR_NLINK_THRESHOLD {
+            self.dir_nlink = true;
+            1u16
+        } else {
+            raw_links as u16
+        };
         let dir_size = (blocks.len() * EXT_BLOCK_SIZE) as u64;
         let ibuf = self.inode_slice_mut(dir_ino);
         write_inode_common(
             ibuf,
             S_IFDIR | (mode_perm & 0o7777),
+            uid,
+            gid,
             dir_size,
             links,
             total_blks * (EXT_BLOCK_SIZE as u32 / 512),
-            ts,
+            mtime,
             &i_block,
         );
         Ok(())
@@ -861,7 +984,7 @@ impl Ext4Builder {
             group_descs[gd_off + 16..gd_off + 18].copy_from_slice(&g.dir_count.to_le_bytes());
         }
 
-        let uuid = random_uuid();
+        let uuid = random_uuid()?;
         write_superblocks_and_gdt(
             &mut self.file,
             num_groups,
@@ -873,6 +996,7 @@ impl Ext4Builder {
             self.inodes_per_group,
             self.now_secs,
             uuid,
+            self.dir_nlink,
             &group_descs,
         )?;
 
@@ -901,7 +1025,7 @@ pub fn create_ext4_from_dir(
     }
     let mut stats = TreeStats::default();
     let mut seen_hardlinks = HashSet::new();
-    let root_children = scan_source_dir(src_dir, true, &mut stats, &mut seen_hardlinks)?;
+    let root_children = scan_source_dir(src_dir, true, 0, &mut stats, &mut seen_hardlinks)?;
 
     let final_size = match size_bytes {
         Some(req) => {
@@ -909,29 +1033,62 @@ pub fn create_ext4_from_dir(
             req
         }
         None => {
-            // Estimate required bytes: data blocks + inode tables + 50% headroom + 16 MiB floor.
-            let data_bytes = (stats.blocks + 64) * EXT_BLOCK_SIZE as u64;
-            let inode_bytes = (stats.inodes + 256) * u64::from(EXT4_INODE_SIZE) * 2;
-            let needed = data_bytes.saturating_add(inode_bytes);
+            // Ensure enough block groups for ceil(needed_inodes / BLOCKS_PER_GROUP_CAP)
+            // as well as data blocks + inode tables + 50% headroom + 16 MiB floor.
+            let needed_inodes = stats
+                .inodes
+                .saturating_add(u64::from(EXT4_FIRST_INO))
+                .saturating_add(64);
+            let min_inode_groups = needed_inodes
+                .div_ceil(u64::from(BLOCKS_PER_GROUP_CAP))
+                .max(1);
+            let group_bytes = u64::from(BLOCKS_PER_GROUP_CAP) * EXT_BLOCK_SIZE as u64;
+            let min_bytes_for_inodes = (min_inode_groups - 1)
+                .saturating_mul(group_bytes)
+                .saturating_add(16 * 1024 * 1024);
+            let max_itable_blocks_per_group = (u64::from(BLOCKS_PER_GROUP_CAP)
+                * u64::from(EXT4_INODE_SIZE))
+                / EXT_BLOCK_SIZE as u64;
+            let group_overhead_bytes = min_inode_groups
+                .saturating_mul(max_itable_blocks_per_group + 64)
+                .saturating_mul(EXT_BLOCK_SIZE as u64);
+            let data_bytes = stats
+                .blocks
+                .saturating_add(64)
+                .saturating_mul(EXT_BLOCK_SIZE as u64);
+            let needed = data_bytes.saturating_add(group_overhead_bytes);
             let with_headroom = needed
                 .saturating_add(needed / 2)
                 .saturating_add(16 * 1024 * 1024)
+                .max(min_bytes_for_inodes)
                 .max(16 * 1024 * 1024);
             let mb = with_headroom.div_ceil(1024 * 1024);
-            (mb * 1024 * 1024).min(MAX_DISK_BYTES)
+            let rounded = mb.saturating_mul(1024 * 1024);
+            if rounded > MAX_DISK_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "source tree requires ~{mb} MiB ext4 image, exceeding MAX_DISK_BYTES ({} GiB)",
+                        MAX_DISK_BYTES / (1024 * 1024 * 1024)
+                    ),
+                ));
+            }
+            rounded
         }
     };
 
     let mut builder = Ext4Builder::new(dest_path, final_size, stats.inodes)?;
     let root_perm = (src_meta.mode() as u16) & 0o7777;
-    let root_mtime = src_meta.mtime().clamp(0, i64::from(u32::MAX)) as u32;
     builder.populate_dir(
         EXT4_ROOT_INO,
         EXT4_ROOT_INO,
         if root_perm == 0 { 0o755 } else { root_perm },
-        root_mtime,
+        src_meta.uid(),
+        src_meta.gid(),
+        src_meta.mtime(),
         &root_children,
         true,
+        0,
     )?;
     builder.finish(final_size)?;
     Ok(final_size)
@@ -947,8 +1104,9 @@ fn write_superblocks_and_gdt(
     total_free_blocks: u32,
     total_free_inodes: u32,
     inodes_per_group: u32,
-    now_secs: u32,
+    now_secs: i64,
     uuid: [u8; 16],
+    dir_nlink: bool,
     group_descs: &[u8],
 ) -> io::Result<()> {
     for g in 0..num_groups {
@@ -964,8 +1122,9 @@ fn write_superblocks_and_gdt(
             blocks_per_group,
             inodes_per_group,
             g as u16,
-            now_secs,
+            now_secs as u32,
             uuid,
+            dir_nlink,
         );
         let sb_offset = u64::from(sb_block) * EXT_BLOCK_SIZE as u64
             + if g == 0 { EXT4_SUPER_OFFSET } else { 0 };
@@ -980,19 +1139,22 @@ fn write_superblocks_and_gdt(
     Ok(())
 }
 
-fn now_unix_secs() -> u32 {
+fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as u32
+        .as_secs() as i64
 }
 
-fn random_uuid() -> [u8; 16] {
+fn random_uuid() -> io::Result<[u8; 16]> {
     let mut uuid = [0u8; 16];
-    let _ = unsafe { libc::getentropy(uuid.as_mut_ptr().cast(), uuid.len()) };
+    let rc = unsafe { libc::getentropy(uuid.as_mut_ptr().cast(), uuid.len()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    uuid
+    Ok(uuid)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1168,7 @@ fn build_superblock(
     group_nr: u16,
     now_secs: u32,
     uuid: [u8; 16],
+    dir_nlink: bool,
 ) -> [u8; 1024] {
     let mut sb = [0u8; 1024];
     put_u32(&mut sb, 0x00, total_inodes);
@@ -1033,31 +1196,45 @@ fn build_superblock(
     put_u16(&mut sb, 0x5a, group_nr);
     put_u32(&mut sb, 0x5c, 0);
     put_u32(&mut sb, 0x60, EXT4_FEATURE_INCOMPAT_FILETYPE);
-    put_u32(
-        &mut sb,
-        0x64,
-        EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_LARGE_FILE,
-    );
+    let mut ro_compat = EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER | EXT4_FEATURE_RO_COMPAT_LARGE_FILE;
+    if dir_nlink {
+        ro_compat |= EXT4_FEATURE_RO_COMPAT_DIR_NLINK;
+    }
+    put_u32(&mut sb, 0x64, ro_compat);
     sb[0x68..0x78].copy_from_slice(&uuid);
     sb[0x78..0x82].copy_from_slice(b"cowsh-disk");
-    put_u16(&mut sb, 0xe0, 32);
+    // s_desc_size lives at 0xfe; leave s_journal_inum (0xe0..0xe4) zero.
+    put_u16(&mut sb, 0xfe, 32);
     sb
 }
 
+fn encode_ext4_time(ts: i64) -> (u32, u32) {
+    let clamped = ts.clamp(MIN_EXT4_EPOCH_SECS, MAX_EXT4_EPOCH_SECS);
+    let lo = clamped as i32;
+    let extra = (((clamped.wrapping_sub(i64::from(lo))) >> 32) & 0x3) as u32;
+    (lo as u32, extra)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_inode_common(
     buf: &mut [u8],
     mode: u16,
+    uid: u32,
+    gid: u32,
     size: u64,
     links: u16,
     sectors_512: u32,
-    ts: u32,
+    ts: i64,
     i_block: &[u32; 15],
 ) {
+    let (ts_lo, ts_extra) = encode_ext4_time(ts);
     put_u16(buf, 0x00, mode);
+    put_u16(buf, 0x02, uid as u16);
     put_u32(buf, 0x04, size as u32);
-    put_u32(buf, 0x08, ts);
-    put_u32(buf, 0x0c, ts);
-    put_u32(buf, 0x10, ts);
+    put_u32(buf, 0x08, ts_lo);
+    put_u32(buf, 0x0c, ts_lo);
+    put_u32(buf, 0x10, ts_lo);
+    put_u16(buf, 0x18, gid as u16);
     put_u16(buf, 0x1a, links);
     put_u32(buf, 0x1c, sectors_512);
     for (idx, &blk) in i_block.iter().enumerate() {
@@ -1066,15 +1243,24 @@ fn write_inode_common(
     if (mode & 0xf000) == S_IFREG {
         put_u32(buf, 0x6c, (size >> 32) as u32);
     }
+    put_u16(buf, 0x78, (uid >> 16) as u16);
+    put_u16(buf, 0x7a, (gid >> 16) as u16);
     put_u16(buf, 0x80, 32);
+    put_u32(buf, 0x84, ts_extra); // i_ctime_extra
+    put_u32(buf, 0x88, ts_extra); // i_mtime_extra
+    put_u32(buf, 0x8c, ts_extra); // i_atime_extra
+    put_u32(buf, 0x90, ts_lo); // i_crtime
+    put_u32(buf, 0x94, ts_extra); // i_crtime_extra
 }
 
-fn write_dir_inode(buf: &mut [u8], mode_perm: u16, links: u16, blk0: u32, now_secs: u32) {
+fn write_dir_inode(buf: &mut [u8], mode_perm: u16, links: u16, blk0: u32, now_secs: i64) {
     let mut i_block = [0u32; 15];
     i_block[0] = blk0;
     write_inode_common(
         buf,
         S_IFDIR | mode_perm,
+        0,
+        0,
         EXT_BLOCK_SIZE as u64,
         links,
         (EXT_BLOCK_SIZE / 512) as u32,
@@ -1177,8 +1363,38 @@ mod tests {
             assert_eq!(u16::from_le_bytes([sb[0x38], sb[0x39]]), EXT4_SUPER_MAGIC);
             assert_eq!(u32::from_le_bytes(sb[0x18..0x1c].try_into().unwrap()), 2);
             assert_eq!(u16::from_le_bytes([sb[0x58], sb[0x59]]), EXT4_INODE_SIZE);
+            assert_eq!(u32::from_le_bytes(sb[0xe0..0xe4].try_into().unwrap()), 0);
+            assert_eq!(u16::from_le_bytes([sb[0xfe], sb[0xff]]), 32);
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn encodes_ext4_extra_timestamps_and_preserves_epoch_zero_and_uid_gid() {
+        let mut buf = [0u8; EXT4_INODE_SIZE as usize];
+        write_inode_common(
+            &mut buf,
+            S_IFREG | 0o644,
+            0x0001_0042,
+            0x0002_0077,
+            12,
+            1,
+            8,
+            0,
+            &[0; 15],
+        );
+        assert_eq!(u16::from_le_bytes([buf[0x02], buf[0x03]]), 0x0042);
+        assert_eq!(u16::from_le_bytes([buf[0x78], buf[0x79]]), 0x0001);
+        assert_eq!(u16::from_le_bytes([buf[0x18], buf[0x19]]), 0x0077);
+        assert_eq!(u16::from_le_bytes([buf[0x7a], buf[0x7b]]), 0x0002);
+        assert_eq!(u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(buf[0x88..0x8c].try_into().unwrap()), 0);
+
+        let y2040 = 2_208_988_800i64;
+        let (lo, extra) = encode_ext4_time(y2040);
+        assert_eq!(extra, 1);
+        let decoded = i64::from(lo as i32) + (i64::from(extra & 3) << 32);
+        assert_eq!(decoded, y2040);
     }
 
     #[test]

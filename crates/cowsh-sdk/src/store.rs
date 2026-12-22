@@ -1,8 +1,129 @@
-use std::fs;
-use std::io;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cowsh_vmm::snapshot::SnapshotManifest;
+
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_DEFAULT_SNAPSHOT_BYTES: u64 = 4096;
+const FRESH_TMP_PRUNE_AGE: Duration = Duration::from_secs(3600);
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_temp_nonce() -> u64 {
+    TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn write_file_atomic_nofollow(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} has no parent directory", path.display()),
+        )
+    })?;
+    let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} has invalid file name", path.display()),
+        )
+    })?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut attempt = 0u32;
+    let (tmp_path, mut tmp_file) = loop {
+        let nonce = next_temp_nonce();
+        let candidate = parent.join(format!(
+            ".{fname}.tmp-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(data)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, path)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn resolve_root_from_env(
+    cowsh_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> io::Result<PathBuf> {
+    match cowsh_home {
+        Some(val) if val.is_empty() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "COWSH_HOME is set but empty",
+        )),
+        Some(val) => Ok(PathBuf::from(val)),
+        None => home
+            .map(|h| PathBuf::from(h).join(".cowsh"))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "HOME is not set; set COWSH_HOME")
+            }),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OciCacheStats {
@@ -17,12 +138,7 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> io::Result<Self> {
-        let root = std::env::var_os("COWSH_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cowsh")))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "HOME is not set; set COWSH_HOME")
-            })?;
+        let root = resolve_root_from_env(std::env::var_os("COWSH_HOME"), std::env::var_os("HOME"))?;
         Ok(Self { root })
     }
 
@@ -73,11 +189,11 @@ impl Store {
         };
         for entry in entries {
             let entry = entry?;
-            let meta = match entry.metadata() {
+            let meta = match fs::symlink_metadata(entry.path()) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if !meta.is_file() {
+            if !meta.file_type().is_file() {
                 continue;
             }
             if entry.path().extension().and_then(|s| s.to_str()) == Some("blob") {
@@ -100,14 +216,26 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
             Err(e) => return Err(e),
         };
+        let now = SystemTime::now();
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            let meta = match entry.metadata() {
+            let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if !meta.is_file() {
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.starts_with('.')
+                && name.contains(".tmp-")
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age < FRESH_TMP_PRUNE_AGE)
+            {
                 continue;
             }
             let len = meta.len();
@@ -128,11 +256,11 @@ impl Store {
     }
     pub fn pool_lock(&self, name: &str) -> io::Result<PathBuf> {
         validate_name(name)?;
-        Ok(self.run_dir().join(format!("pool-{name}.lock")))
+        Ok(self.run_dir().join(format!("coord-{name}.lock")))
     }
     pub fn pool_start_lock(&self, name: &str) -> io::Result<PathBuf> {
         validate_name(name)?;
-        Ok(self.run_dir().join(format!("pool-{name}.start.lock")))
+        Ok(self.run_dir().join(format!("start-{name}.lock")))
     }
     pub fn pool_log(&self, name: &str) -> io::Result<PathBuf> {
         validate_name(name)?;
@@ -147,12 +275,36 @@ impl Store {
     }
     pub fn ensure_run_dir(&self) -> io::Result<()> {
         let dir = self.run_dir();
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
         }
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("run directory {} is not a real directory", dir.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&dir)?;
+                        if !meta.file_type().is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("run directory {} is not a real directory", dir.display()),
+                            ));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        #[cfg(unix)]
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
 
@@ -183,7 +335,7 @@ impl Store {
                 continue;
             }
             let path = entry.path().join("manifest.json");
-            let bytes = match fs::read(path) {
+            let bytes = match read_regular_file_bounded(&path, MAX_MANIFEST_BYTES) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
             };
@@ -202,7 +354,10 @@ impl Store {
     }
 
     pub fn configured_default_snapshot(&self) -> Option<String> {
-        let raw = fs::read_to_string(self.default_snapshot_file()).ok()?;
+        let bytes =
+            read_regular_file_bounded(&self.default_snapshot_file(), MAX_DEFAULT_SNAPSHOT_BYTES)
+                .ok()?;
+        let raw = String::from_utf8(bytes).ok()?;
         let name = raw.trim();
         if name.is_empty() || name == "default" || validate_name(name).is_err() {
             return None;
@@ -221,7 +376,11 @@ impl Store {
             return self.clear_default_snapshot();
         }
         fs::create_dir_all(&self.root)?;
-        fs::write(self.default_snapshot_file(), format!("{name}\n"))
+        write_file_atomic_nofollow(
+            &self.default_snapshot_file(),
+            format!("{name}\n").as_bytes(),
+            0o600,
+        )
     }
 
     pub fn clear_default_snapshot(&self) -> io::Result<()> {
@@ -235,8 +394,7 @@ impl Store {
 
 pub fn validate_name(name: &str) -> io::Result<()> {
     if name.is_empty()
-        || name == "."
-        || name == ".."
+        || name.starts_with('.')
         || name.len() > 64
         || !name
             .bytes()
@@ -244,7 +402,7 @@ pub fn validate_name(name: &str) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "snapshot name must use 1–64 letters, digits, dot, dash, or underscore",
+            "snapshot name must use 1–64 letters, digits, dot, dash, or underscore and cannot start with '.'",
         ));
     }
     Ok(())
@@ -330,6 +488,63 @@ mod tests {
         let after = store.oci_cache_stats().unwrap();
         assert_eq!(after.blob_count, 0);
         assert_eq!(after.total_bytes, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pool_locks_do_not_collide_and_leading_dot_names_rejected() {
+        let store = Store::with_root("/tmp/cowsh-lock-collision-test");
+        assert_ne!(
+            store.pool_lock("foo.start").unwrap(),
+            store.pool_start_lock("foo").unwrap()
+        );
+        assert_ne!(
+            store.pool_lock("foo").unwrap(),
+            store.pool_start_lock("foo").unwrap()
+        );
+        assert!(validate_name(".hidden").is_err());
+        assert!(validate_name(".").is_err());
+        assert!(validate_name("..").is_err());
+        assert!(validate_name("valid-snap_1.0").is_ok());
+        assert!(resolve_root_from_env(Some("".into()), Some("/Users/x".into())).is_err());
+    }
+
+    #[test]
+    fn cache_and_default_snapshot_skip_symlinks_and_fresh_tmp_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cowsh-store-symlink-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let store = Store::with_root(&root);
+        store.ensure_run_dir().unwrap();
+        let mode = fs::symlink_metadata(store.run_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        fs::create_dir_all(store.oci_cache_dir()).unwrap();
+        let secret = root.join("secret");
+        fs::write(&secret, b"keep").unwrap();
+        std::os::unix::fs::symlink(&secret, store.oci_cache_dir().join("evil.blob")).unwrap();
+        let fresh_tmp = store.oci_cache_dir().join(".abc.tmp-1-2");
+        fs::write(&fresh_tmp, b"inflight").unwrap();
+
+        let stats = store.oci_cache_stats().unwrap();
+        assert_eq!(stats.blob_count, 0);
+        let pruned = store.prune_oci_cache().unwrap();
+        assert_eq!(pruned.blob_count, 0);
+        assert!(secret.exists());
+        assert!(fresh_tmp.exists());
+
+        std::os::unix::fs::symlink(&secret, store.default_snapshot_file()).unwrap();
+        assert_eq!(store.configured_default_snapshot(), None);
 
         let _ = fs::remove_dir_all(&root);
     }

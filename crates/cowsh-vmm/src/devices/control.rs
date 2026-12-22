@@ -26,31 +26,48 @@ impl Write for ControlSink {
         let mut guard = self.events.lock().unwrap();
         guard.buf.extend_from_slice(data);
 
-        if guard.mailbox_active && data.contains(&MAILBOX_EXIT_DOORBELL) {
+        if guard.mailbox_active
+            && data == [MAILBOX_EXIT_DOORBELL]
+            && !guard.buf.ends_with(&EXIT_MAGIC[..6])
+        {
             guard.mailbox_exit_signaled = true;
             guard.buf.clear();
         } else if guard.buf.ends_with(FREEZE_MAGIC) {
-            if find_subslice(&guard.buf, VSOCK_MAGIC).is_some() {
+            let prefix_len = guard.buf.len() - FREEZE_MAGIC.len();
+            let vsock_ready = rfind_subslice(&guard.buf[..prefix_len], VSOCK_MAGIC).is_some();
+            let mailbox_ipa =
+                rfind_subslice(&guard.buf[..prefix_len], MAILBOX_MAGIC).and_then(|pos| {
+                    let ipa_start = pos + MAILBOX_MAGIC.len();
+                    if ipa_start + 8 <= prefix_len {
+                        let ipa_bytes: [u8; 8] =
+                            guard.buf[ipa_start..ipa_start + 8].try_into().unwrap();
+                        Some(u64::from_le_bytes(ipa_bytes))
+                    } else {
+                        None
+                    }
+                });
+            if vsock_ready {
                 guard.vsock_ready = true;
             }
-            if let Some(pos) = find_subslice(&guard.buf, MAILBOX_MAGIC) {
-                let ipa_start = pos + MAILBOX_MAGIC.len();
-                if ipa_start + 8 <= guard.buf.len() {
-                    let ipa_bytes: [u8; 8] =
-                        guard.buf[ipa_start..ipa_start + 8].try_into().unwrap();
-                    guard.mailbox_ipa = Some(u64::from_le_bytes(ipa_bytes));
-                }
+            if let Some(ipa) = mailbox_ipa {
+                guard.mailbox_ipa = Some(ipa);
             }
             guard.freeze_requested = true;
             guard.buf.clear();
-        } else if let Some(pos) = find_subslice(&guard.buf, EXIT_MAGIC)
-            && guard.buf.len() >= pos + ExitPacket::SIZE
-        {
-            let slice: [u8; ExitPacket::SIZE] =
-                guard.buf[pos..pos + ExitPacket::SIZE].try_into().unwrap();
-            if let Ok(pkt) = ExitPacket::decode(&slice) {
-                guard.exit_code = Some(pkt.exit_code);
-                guard.buf.drain(..pos + ExitPacket::SIZE);
+        } else {
+            while let Some(pos) = find_subslice(&guard.buf, EXIT_MAGIC) {
+                if guard.buf.len() < pos + ExitPacket::SIZE {
+                    break;
+                }
+                let slice: [u8; ExitPacket::SIZE] =
+                    guard.buf[pos..pos + ExitPacket::SIZE].try_into().unwrap();
+                if let Ok(pkt) = ExitPacket::decode(&slice) {
+                    guard.exit_code = Some(pkt.exit_code);
+                    guard.buf.drain(..pos + ExitPacket::SIZE);
+                    break;
+                }
+                // Advance past corrupt magic so a subsequent valid ExitPacket is still decoded.
+                guard.buf.drain(..pos + 1);
             }
         }
 
@@ -122,6 +139,10 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +183,41 @@ mod tests {
         assert!(ctl.take_freeze_requested());
         assert_eq!(ctl.mailbox_ipa(), Some(ipa));
         assert!(ctl.vsock_ready());
+    }
+
+    #[test]
+    fn skips_corrupt_exit_magic_and_ignores_embedded_doorbell() {
+        let mut ctl = ControlUart::new();
+        ctl.set_mailbox_active(true);
+
+        // Multi-byte write containing 'E' must not trigger mailbox exit doorbell.
+        ctl.uart.write(0x000, 4, b'C' as u64);
+        ctl.uart.write(0x000, 4, b'O' as u64);
+        ctl.uart.write(0x000, 4, b'W' as u64);
+        ctl.uart.write(0x000, 4, b'S' as u64);
+        ctl.uart.write(0x000, 4, b'H' as u64);
+        ctl.uart.write(0x000, 4, b'E' as u64);
+        assert!(!ctl.exit_signaled());
+
+        // Corrupt packet followed by a valid ExitPacket must still yield exit code.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(EXIT_MAGIC);
+        stream.extend_from_slice(&[0u8; ExitPacket::SIZE - EXIT_MAGIC.len()]);
+        stream.extend_from_slice(&ExitPacket { exit_code: 19 }.encode());
+        for b in stream {
+            ctl.uart.write(0x000, 4, u64::from(b));
+        }
+        assert_eq!(ctl.exit_code(), Some(19));
+
+        // Standalone 'E' byte after clearing triggers mailbox exit doorbell.
+        let ctl2 = ControlUart::new();
+        ctl2.set_mailbox_active(true);
+        let mut sink = ControlSink {
+            events: Arc::clone(&ctl2.events),
+        };
+        sink.write_all(b"HELLO").unwrap();
+        assert!(!ctl2.exit_signaled());
+        sink.write_all(b"E").unwrap();
+        assert!(ctl2.exit_signaled());
     }
 }

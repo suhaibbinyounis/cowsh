@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, Metadata};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
 
 use crate::devices::MmioDevice;
 use crate::devices::virtio_queue::{VirtqChain, Virtqueue, VirtqueueState};
@@ -27,6 +28,10 @@ const FS_CONFIG_BYTES: usize = 40;
 const MAX_FUSE_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES: u32 = 64 * 1024;
 const MAX_READAHEAD_BYTES: u32 = 128 * 1024;
+const MAX_OPEN_FILES: usize = 512;
+const MAX_OPEN_DIRS: usize = 64;
+const MAX_DIR_ENTRIES: usize = 65_536;
+const MAX_INODES: usize = 65_536;
 
 // FUSE protocol version and root node ID.
 const FUSE_KERNEL_VERSION: u32 = 7;
@@ -93,6 +98,7 @@ const LINUX_EPERM: i32 = 1;
 const LINUX_ENOENT: i32 = 2;
 const LINUX_EINTR: i32 = 4;
 const LINUX_EIO: i32 = 5;
+const LINUX_ENXIO: i32 = 6;
 const LINUX_EBADF: i32 = 9;
 const LINUX_EAGAIN: i32 = 11;
 const LINUX_ENOMEM: i32 = 12;
@@ -116,6 +122,7 @@ const LINUX_ENAMETOOLONG: i32 = 36;
 const LINUX_ENOSYS: i32 = 38;
 const LINUX_ENOTEMPTY: i32 = 39;
 const LINUX_ELOOP: i32 = 40;
+const LINUX_EPROTO_FALLBACK: i32 = 71;
 const LINUX_EOPNOTSUPP: i32 = 95;
 
 // Linux RENAME2 flags.
@@ -169,7 +176,7 @@ impl SharedDir {
         }
     }
 
-    /// Overrides the VirtIO-fs mount tag (1..=36 UTF-8 bytes).
+    /// Overrides the VirtIO-fs mount tag (1..=36 UTF-8 bytes without NUL).
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag = tag.into();
         self
@@ -195,28 +202,35 @@ struct DirEntrySnapshot {
     is_dot: bool,
 }
 
+struct OpenFileHandle {
+    nodeid: u64,
+    file: File,
+}
+
 struct FsBackend {
-    root_dir: PathBuf,
+    root_fd: OwnedFd,
     read_only: bool,
     next_nodeid: u64,
     next_fh: u64,
+    /// Relative paths under `root_fd` (`PathBuf::new()` for `FUSE_ROOT_ID`).
     inodes: HashMap<u64, PathBuf>,
     path_to_nodeid: HashMap<PathBuf, u64>,
     lookup_counts: HashMap<u64, u64>,
-    open_files: HashMap<u64, File>,
+    open_files: HashMap<u64, OpenFileHandle>,
     open_dirs: HashMap<u64, (u64, Vec<DirEntrySnapshot>)>,
 }
 
 impl FsBackend {
-    fn new(root_dir: PathBuf, read_only: bool) -> Self {
+    fn new(root_dir: PathBuf, read_only: bool) -> io::Result<Self> {
+        let root_fd = open_dir_nofollow_abs(&root_dir)?;
         let mut inodes = HashMap::new();
         let mut path_to_nodeid = HashMap::new();
         let mut lookup_counts = HashMap::new();
-        inodes.insert(FUSE_ROOT_ID, root_dir.clone());
-        path_to_nodeid.insert(root_dir.clone(), FUSE_ROOT_ID);
+        inodes.insert(FUSE_ROOT_ID, PathBuf::new());
+        path_to_nodeid.insert(PathBuf::new(), FUSE_ROOT_ID);
         lookup_counts.insert(FUSE_ROOT_ID, 1);
-        Self {
-            root_dir,
+        Ok(Self {
+            root_fd,
             read_only,
             next_nodeid: FUSE_ROOT_ID + 1,
             next_fh: 1,
@@ -225,7 +239,16 @@ impl FsBackend {
             lookup_counts,
             open_files: HashMap::new(),
             open_dirs: HashMap::new(),
-        }
+        })
+    }
+
+    fn reset_inodes(&mut self) {
+        self.inodes.clear();
+        self.path_to_nodeid.clear();
+        self.lookup_counts.clear();
+        self.inodes.insert(FUSE_ROOT_ID, PathBuf::new());
+        self.path_to_nodeid.insert(PathBuf::new(), FUSE_ROOT_ID);
+        self.lookup_counts.insert(FUSE_ROOT_ID, 1);
     }
 
     fn alloc_fh(&mut self) -> u64 {
@@ -234,21 +257,25 @@ impl FsBackend {
         fh
     }
 
-    fn get_or_insert_nodeid(&mut self, path: PathBuf, bump_lookup: bool) -> u64 {
-        if let Some(&id) = self.path_to_nodeid.get(&path) {
+    fn get_or_insert_nodeid(&mut self, rel_path: PathBuf, bump_lookup: bool) -> Result<u64, i32> {
+        if let Some(&id) = self.path_to_nodeid.get(&rel_path) {
             if bump_lookup {
-                *self.lookup_counts.entry(id).or_insert(0) += 1;
+                let count = self.lookup_counts.entry(id).or_insert(0);
+                *count = count.saturating_add(1);
             }
-            return id;
+            return Ok(id);
+        }
+        if self.inodes.len() >= MAX_INODES {
+            return Err(LINUX_ENOSPC);
         }
         let id = self.next_nodeid;
         self.next_nodeid = self.next_nodeid.wrapping_add(1).max(FUSE_ROOT_ID + 1);
-        self.inodes.insert(id, path.clone());
-        self.path_to_nodeid.insert(path, id);
+        self.inodes.insert(id, rel_path.clone());
+        self.path_to_nodeid.insert(rel_path, id);
         if bump_lookup {
             self.lookup_counts.insert(id, 1);
         }
-        id
+        Ok(id)
     }
 
     fn forget_node(&mut self, nodeid: u64, nlookup: u64) {
@@ -263,66 +290,120 @@ impl FsBackend {
         };
         if remove {
             self.lookup_counts.remove(&nodeid);
-            if let Some(path) = self.inodes.remove(&nodeid) {
-                self.path_to_nodeid.remove(&path);
+            if let Some(rel) = self.inodes.remove(&nodeid)
+                && self.path_to_nodeid.get(&rel) == Some(&nodeid)
+            {
+                self.path_to_nodeid.remove(&rel);
             }
         }
     }
 
-    fn node_path(&self, nodeid: u64) -> Result<&Path, i32> {
+    fn node_rel_path(&self, nodeid: u64) -> Result<&Path, i32> {
         self.inodes
             .get(&nodeid)
             .map(PathBuf::as_path)
             .ok_or(LINUX_ENOENT)
     }
 
-    fn ensure_confined_dir(&self, path: &Path) -> Result<PathBuf, i32> {
-        let canon = fs::canonicalize(path).map_err(io_err_to_linux)?;
-        if !canon.starts_with(&self.root_dir) {
-            return Err(LINUX_EACCES);
+    /// Walks every component of `rel_dir` from `self.root_fd` using `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    /// Never follows intermediate symlinks and rejects `..`, `.`, root, or prefix components.
+    fn open_dir_rel_nofollow(&self, rel_dir: &Path) -> Result<OwnedFd, i32> {
+        let mut current: Option<OwnedFd> = None;
+        for comp in rel_dir.components() {
+            let name = match comp {
+                Component::Normal(s) => validate_component(s.as_bytes())?,
+                _ => return Err(LINUX_EINVAL),
+            };
+            let c_name = CString::new(name).map_err(|_| LINUX_EINVAL)?;
+            let parent_fd = current
+                .as_ref()
+                .map_or(self.root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+            let next_fd = openat_dir_nofollow(parent_fd, &c_name)?;
+            current = Some(next_fd);
         }
-        Ok(canon)
+        match current {
+            Some(fd) => Ok(fd),
+            None => dup_fd_cloexec(self.root_fd.as_raw_fd()),
+        }
     }
 
-    /// Confirms an existing path does not escape `root_dir` via a symlink.
-    fn ensure_confined_open(&self, path: &Path) -> Result<PathBuf, i32> {
-        let meta = fs::symlink_metadata(path).map_err(io_err_to_linux)?;
-        if meta.file_type().is_symlink() {
-            let canon = fs::canonicalize(path).map_err(io_err_to_linux)?;
-            if !canon.starts_with(&self.root_dir) {
-                return Err(LINUX_EACCES);
+    /// Opens the confined parent directory FD of `rel_path` and validates the final component.
+    fn open_parent_and_leaf(&self, rel_path: &Path) -> Result<(OwnedFd, CString, PathBuf), i32> {
+        let mut comps: Vec<&str> = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(s) => comps.push(validate_component(s.as_bytes())?),
+                _ => return Err(LINUX_EINVAL),
             }
-            return Ok(canon);
         }
-        if !path.starts_with(&self.root_dir) {
-            return Err(LINUX_EACCES);
+        let leaf = comps.pop().ok_or(LINUX_EINVAL)?;
+        let mut parent_rel = PathBuf::new();
+        for c in &comps {
+            parent_rel.push(c);
         }
-        Ok(path.to_path_buf())
+        let parent_fd = self.open_dir_rel_nofollow(&parent_rel)?;
+        let c_leaf = CString::new(leaf).map_err(|_| LINUX_EINVAL)?;
+        Ok((parent_fd, c_leaf, rel_path.to_path_buf()))
     }
 
-    fn resolve_child(&self, parent_id: u64, name: &[u8]) -> Result<PathBuf, i32> {
+    fn open_child_parent(
+        &self,
+        parent_id: u64,
+        name: &[u8],
+    ) -> Result<(OwnedFd, CString, PathBuf), i32> {
         let comp = validate_component(name)?;
-        let parent = self.node_path(parent_id)?.to_path_buf();
-        let parent_canon = self.ensure_confined_dir(&parent)?;
-        Ok(parent_canon.join(comp))
+        let parent_rel = self.node_rel_path(parent_id)?.to_path_buf();
+        let parent_fd = self.open_dir_rel_nofollow(&parent_rel)?;
+        let c_name = CString::new(comp).map_err(|_| LINUX_EINVAL)?;
+        Ok((parent_fd, c_name, parent_rel.join(comp)))
     }
 
-    fn update_paths_after_rename(&mut self, old_path: &Path, new_path: &Path) {
+    fn update_paths_after_rename(&mut self, old_rel: &Path, new_rel: &Path) {
+        if old_rel == new_rel {
+            return;
+        }
+        // Evict any existing inode(s) overwritten at `new_rel` (or beneath it) so two nodeids
+        // never alias the same relative path after an overwrite rename.
+        let victims: Vec<u64> = self
+            .inodes
+            .iter()
+            .filter_map(|(&id, p)| {
+                if id != FUSE_ROOT_ID
+                    && (p == new_rel || p.starts_with(new_rel))
+                    && !(p == old_rel || p.starts_with(old_rel))
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for vid in victims {
+            self.lookup_counts.remove(&vid);
+            if let Some(prev) = self.inodes.remove(&vid)
+                && self.path_to_nodeid.get(&prev) == Some(&vid)
+            {
+                self.path_to_nodeid.remove(&prev);
+            }
+        }
+
         let affected: Vec<(u64, PathBuf)> = self
             .inodes
             .iter()
             .filter_map(|(&id, p)| {
-                if p == old_path {
-                    Some((id, new_path.to_path_buf()))
-                } else if let Ok(rel) = p.strip_prefix(old_path) {
-                    Some((id, new_path.join(rel)))
+                if p == old_rel {
+                    Some((id, new_rel.to_path_buf()))
+                } else if let Ok(rest) = p.strip_prefix(old_rel) {
+                    Some((id, new_rel.join(rest)))
                 } else {
                     None
                 }
             })
             .collect();
         for (id, updated) in affected {
-            if let Some(prev) = self.inodes.insert(id, updated.clone()) {
+            if let Some(prev) = self.inodes.insert(id, updated.clone())
+                && self.path_to_nodeid.get(&prev) == Some(&id)
+            {
                 self.path_to_nodeid.remove(&prev);
             }
             self.path_to_nodeid.insert(updated, id);
@@ -348,16 +429,19 @@ impl FsBackend {
             }
             FUSE_BATCH_FORGET => {
                 if body.len() >= 8 {
-                    let count = read_u32(body, 0) as usize;
-                    let mut off = 8;
+                    let count = (read_u32(body, 0) as usize).min(body.len() / 16);
+                    let mut off = 8usize;
                     for _ in 0..count {
-                        if off + 16 > body.len() {
+                        let Some(next) = off.checked_add(16) else {
+                            break;
+                        };
+                        if next > body.len() {
                             break;
                         }
                         let id = read_u64(body, off);
                         let nlookup = read_u64(body, off + 8);
                         self.forget_node(id, nlookup);
-                        off += 16;
+                        off = next;
                     }
                 }
                 return None;
@@ -370,6 +454,7 @@ impl FsBackend {
             FUSE_DESTROY => {
                 self.open_files.clear();
                 self.open_dirs.clear();
+                self.reset_inodes();
                 Ok(Vec::new())
             }
             FUSE_LOOKUP => self.op_lookup(nodeid, body),
@@ -405,13 +490,7 @@ impl FsBackend {
                 }
                 Ok(Vec::new())
             }
-            FUSE_FSYNCDIR => {
-                if self.read_only {
-                    Err(LINUX_EROFS)
-                } else {
-                    Ok(Vec::new())
-                }
-            }
+            FUSE_FSYNCDIR => self.op_fsyncdir(nodeid, body),
             FUSE_STATFS => self.op_statfs(),
             FUSE_ACCESS => self.op_access(nodeid, body),
             FUSE_LSEEK => self.op_lseek(body),
@@ -449,31 +528,42 @@ impl FsBackend {
         Ok(out)
     }
 
+    fn stat_node(&self, nodeid: u64) -> Result<libc::stat, i32> {
+        let rel = self.node_rel_path(nodeid)?.to_path_buf();
+        if rel.as_os_str().is_empty() {
+            fstat_fd(self.root_fd.as_raw_fd())
+        } else {
+            let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+            fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)
+        }
+    }
+
     fn op_lookup(&mut self, parent_id: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
         let name = read_cstr(body)?;
-        let child_path = self.resolve_child(parent_id, name)?;
-        let meta = fs::symlink_metadata(&child_path).map_err(io_err_to_linux)?;
-        let nodeid = self.get_or_insert_nodeid(child_path, true);
+        let (parent_fd, leaf, child_rel) = self.open_child_parent(parent_id, name)?;
+        let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+        let nodeid = self.get_or_insert_nodeid(child_rel, true)?;
         let mut out = vec![0u8; FUSE_ENTRY_OUT_SIZE];
-        encode_entry_out(&mut out, nodeid, &meta);
+        encode_entry_out_stat(&mut out, nodeid, &st);
         Ok(out)
     }
 
     fn op_getattr(&self, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
-        let meta = if body.len() >= 16 && (read_u32(body, 0) & FATTR_FH) != 0 {
+        let st = if body.len() >= 16 && (read_u32(body, 0) & FATTR_FH) != 0 {
             let fh = read_u64(body, 8);
-            if let Some(file) = self.open_files.get(&fh) {
-                file.metadata().map_err(io_err_to_linux)?
+            if let Some(handle) = self.open_files.get(&fh) {
+                if handle.nodeid != nodeid {
+                    return Err(LINUX_EBADF);
+                }
+                fstat_fd(handle.file.as_raw_fd())?
             } else {
-                let path = self.node_path(nodeid)?;
-                fs::symlink_metadata(path).map_err(io_err_to_linux)?
+                self.stat_node(nodeid)?
             }
         } else {
-            let path = self.node_path(nodeid)?;
-            fs::symlink_metadata(path).map_err(io_err_to_linux)?
+            self.stat_node(nodeid)?
         };
         let mut out = vec![0u8; FUSE_ATTR_OUT_SIZE];
-        encode_attr_out(&mut out, nodeid, &meta);
+        encode_attr_out_stat(&mut out, nodeid, &st);
         Ok(out)
     }
 
@@ -493,25 +583,60 @@ impl FsBackend {
         let mtimensec = read_u32(body, 60) as i64;
         let mode = read_u32(body, 68);
 
-        let path = self.node_path(nodeid)?.to_path_buf();
-        let target_path = self.ensure_confined_open(&path)?;
+        let rel = self.node_rel_path(nodeid)?.to_path_buf();
+        let is_root = rel.as_os_str().is_empty();
 
         if (valid & FATTR_SIZE) != 0 {
-            if (valid & FATTR_FH) != 0
-                && let Some(file) = self.open_files.get(&fh)
-            {
-                file.set_len(size).map_err(io_err_to_linux)?;
+            if (valid & FATTR_FH) != 0 {
+                let handle = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+                if handle.nodeid != nodeid {
+                    return Err(LINUX_EBADF);
+                }
+                handle.file.set_len(size).map_err(io_err_to_linux)?;
             } else {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&target_path)
-                    .map_err(io_err_to_linux)?;
+                if is_root {
+                    return Err(LINUX_EISDIR);
+                }
+                let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+                let fd = openat_regular_nofollow(
+                    parent_fd.as_raw_fd(),
+                    &leaf,
+                    libc::O_WRONLY,
+                    0,
+                    false,
+                )?;
+                let file = File::from(fd);
                 file.set_len(size).map_err(io_err_to_linux)?;
             }
         }
         if (valid & FATTR_MODE) != 0 {
-            fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o7777))
-                .map_err(io_err_to_linux)?;
+            // Strip setuid/setgid/sticky bits on host files; preserve owner rwx on share root.
+            let mut eff_mode = mode & 0o0777;
+            if is_root {
+                eff_mode |= 0o0700;
+                fchmod_fd(self.root_fd.as_raw_fd(), eff_mode)?;
+            } else {
+                let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+                let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                    return Err(LINUX_EACCES);
+                }
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    let dfd = openat_dir_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+                    fchmod_fd(dfd.as_raw_fd(), eff_mode)?;
+                } else if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                    let rfd = openat_regular_nofollow(
+                        parent_fd.as_raw_fd(),
+                        &leaf,
+                        libc::O_RDONLY,
+                        0,
+                        false,
+                    )?;
+                    fchmod_fd(rfd.as_raw_fd(), eff_mode)?;
+                } else {
+                    return Err(LINUX_EACCES);
+                }
+            }
         }
         if (valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0 {
             let ts_atime = if (valid & FATTR_ATIME_NOW) != 0 {
@@ -546,31 +671,51 @@ impl FsBackend {
                     tv_nsec: libc::UTIME_OMIT,
                 }
             };
-            let c_path = path_to_cstring(&path)?;
             let times = [ts_atime, ts_mtime];
-            let rc = unsafe {
-                libc::utimensat(
-                    libc::AT_FDCWD,
-                    c_path.as_ptr(),
-                    times.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
+            let rc = if is_root {
+                unsafe { libc::futimens(self.root_fd.as_raw_fd(), times.as_ptr()) }
+            } else {
+                let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+                unsafe {
+                    libc::utimensat(
+                        parent_fd.as_raw_fd(),
+                        leaf.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                }
             };
             if rc != 0 {
                 return Err(io_err_to_linux(io::Error::last_os_error()));
             }
         }
 
-        let meta = fs::symlink_metadata(&path).map_err(io_err_to_linux)?;
+        let st = self.stat_node(nodeid)?;
         let mut out = vec![0u8; FUSE_ATTR_OUT_SIZE];
-        encode_attr_out(&mut out, nodeid, &meta);
+        encode_attr_out_stat(&mut out, nodeid, &st);
         Ok(out)
     }
 
     fn op_readlink(&self, nodeid: u64) -> Result<Vec<u8>, i32> {
-        let path = self.node_path(nodeid)?;
-        let target = fs::read_link(path).map_err(io_err_to_linux)?;
-        Ok(target.as_os_str().as_bytes().to_vec())
+        let rel = self.node_rel_path(nodeid)?.to_path_buf();
+        if rel.as_os_str().is_empty() {
+            return Err(LINUX_EINVAL);
+        }
+        let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe {
+            libc::readlinkat(
+                parent_fd.as_raw_fd(),
+                leaf.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
+        }
+        buf.truncate(n as usize);
+        Ok(buf)
     }
 
     fn op_symlink(&mut self, parent_id: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
@@ -579,13 +724,17 @@ impl FsBackend {
         }
         let (name, rest) = split_cstr(body)?;
         let target_bytes = read_cstr(rest)?;
-        let link_path = self.resolve_child(parent_id, name)?;
-        let target_str = std::str::from_utf8(target_bytes).map_err(|_| LINUX_EINVAL)?;
-        symlink(target_str, &link_path).map_err(io_err_to_linux)?;
-        let meta = fs::symlink_metadata(&link_path).map_err(io_err_to_linux)?;
-        let nodeid = self.get_or_insert_nodeid(link_path, true);
+        let (parent_fd, leaf, child_rel) = self.open_child_parent(parent_id, name)?;
+        let c_target = CString::new(target_bytes).map_err(|_| LINUX_EINVAL)?;
+        let rc =
+            unsafe { libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), leaf.as_ptr()) };
+        if rc != 0 {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
+        }
+        let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+        let nodeid = self.get_or_insert_nodeid(child_rel, true)?;
         let mut out = vec![0u8; FUSE_ENTRY_OUT_SIZE];
-        encode_entry_out(&mut out, nodeid, &meta);
+        encode_entry_out_stat(&mut out, nodeid, &st);
         Ok(out)
     }
 
@@ -599,16 +748,27 @@ impl FsBackend {
         let mode = read_u32(body, 0);
         let umask = read_u32(body, 4);
         let name = read_cstr(&body[8..])?;
-        let dir_path = self.resolve_child(parent_id, name)?;
-        fs::create_dir(&dir_path).map_err(io_err_to_linux)?;
-        let eff_mode = (mode & !umask) & 0o7777;
-        if eff_mode != 0 {
-            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(eff_mode));
+        let (parent_fd, leaf, child_rel) = self.open_child_parent(parent_id, name)?;
+        let eff_mode = (mode & !umask) & 0o0777;
+        let rc = unsafe {
+            libc::mkdirat(
+                parent_fd.as_raw_fd(),
+                leaf.as_ptr(),
+                eff_mode as libc::mode_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
         }
-        let meta = fs::symlink_metadata(&dir_path).map_err(io_err_to_linux)?;
-        let nodeid = self.get_or_insert_nodeid(dir_path, true);
+        if eff_mode != 0
+            && let Ok(dfd) = openat_dir_nofollow(parent_fd.as_raw_fd(), &leaf)
+        {
+            let _ = fchmod_fd(dfd.as_raw_fd(), eff_mode);
+        }
+        let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+        let nodeid = self.get_or_insert_nodeid(child_rel, true)?;
         let mut out = vec![0u8; FUSE_ENTRY_OUT_SIZE];
-        encode_entry_out(&mut out, nodeid, &meta);
+        encode_entry_out_stat(&mut out, nodeid, &st);
         Ok(out)
     }
 
@@ -617,9 +777,12 @@ impl FsBackend {
             return Err(LINUX_EROFS);
         }
         let name = read_cstr(body)?;
-        let child_path = self.resolve_child(parent_id, name)?;
-        fs::remove_file(&child_path).map_err(io_err_to_linux)?;
-        if let Some(id) = self.path_to_nodeid.remove(&child_path) {
+        let (parent_fd, leaf, child_rel) = self.open_child_parent(parent_id, name)?;
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
+        }
+        if let Some(id) = self.path_to_nodeid.remove(&child_rel) {
             self.inodes.remove(&id);
             self.lookup_counts.remove(&id);
         }
@@ -631,9 +794,13 @@ impl FsBackend {
             return Err(LINUX_EROFS);
         }
         let name = read_cstr(body)?;
-        let child_path = self.resolve_child(parent_id, name)?;
-        fs::remove_dir(&child_path).map_err(io_err_to_linux)?;
-        if let Some(id) = self.path_to_nodeid.remove(&child_path) {
+        let (parent_fd, leaf, child_rel) = self.open_child_parent(parent_id, name)?;
+        let rc =
+            unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
+        }
+        if let Some(id) = self.path_to_nodeid.remove(&child_rel) {
             self.inodes.remove(&id);
             self.lookup_counts.remove(&id);
         }
@@ -662,19 +829,42 @@ impl FsBackend {
         }
         let (old_name, rest) = split_cstr(&body[header_len..])?;
         let new_name = read_cstr(rest)?;
-        let old_path = self.resolve_child(old_parent_id, old_name)?;
-        let new_path = self.resolve_child(new_parent_id, new_name)?;
-        if (flags & LINUX_RENAME_NOREPLACE) != 0 && fs::symlink_metadata(&new_path).is_ok() {
-            return Err(LINUX_EEXIST);
+        let (old_parent_fd, old_leaf, old_rel) = self.open_child_parent(old_parent_id, old_name)?;
+        let (new_parent_fd, new_leaf, new_rel) = self.open_child_parent(new_parent_id, new_name)?;
+
+        let rc = if (flags & LINUX_RENAME_NOREPLACE) != 0 {
+            unsafe {
+                libc::renameatx_np(
+                    old_parent_fd.as_raw_fd(),
+                    old_leaf.as_ptr(),
+                    new_parent_fd.as_raw_fd(),
+                    new_leaf.as_ptr(),
+                    libc::RENAME_EXCL,
+                )
+            }
+        } else {
+            unsafe {
+                libc::renameat(
+                    old_parent_fd.as_raw_fd(),
+                    old_leaf.as_ptr(),
+                    new_parent_fd.as_raw_fd(),
+                    new_leaf.as_ptr(),
+                )
+            }
+        };
+        if rc != 0 {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
         }
-        fs::rename(&old_path, &new_path).map_err(io_err_to_linux)?;
-        self.update_paths_after_rename(&old_path, &new_path);
+        self.update_paths_after_rename(&old_rel, &new_rel);
         Ok(Vec::new())
     }
 
     fn op_open(&mut self, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
         if body.len() < 8 {
             return Err(LINUX_EINVAL);
+        }
+        if self.open_files.len() >= MAX_OPEN_FILES {
+            return Err(LINUX_EMFILE);
         }
         let flags = read_u32(body, 0);
         let acc = flags & LINUX_O_ACCMODE;
@@ -684,30 +874,26 @@ impl FsBackend {
         if self.read_only && wants_write {
             return Err(LINUX_EROFS);
         }
-        let path = self.node_path(nodeid)?.to_path_buf();
-        let target = self.ensure_confined_open(&path)?;
-
-        let mut opts = OpenOptions::new();
-        match acc {
-            LINUX_O_WRONLY => {
-                opts.write(true);
-            }
-            LINUX_O_RDWR => {
-                opts.read(true).write(true);
-            }
-            _ => {
-                opts.read(true);
-            }
+        let rel = self.node_rel_path(nodeid)?.to_path_buf();
+        if rel.as_os_str().is_empty() {
+            return Err(LINUX_EISDIR);
         }
+        let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+        let mut host_flags = match acc {
+            LINUX_O_WRONLY => libc::O_WRONLY,
+            LINUX_O_RDWR => libc::O_RDWR,
+            _ => libc::O_RDONLY,
+        };
         if (flags & LINUX_O_TRUNC) != 0 {
-            opts.truncate(true);
+            host_flags |= libc::O_TRUNC;
         }
         if (flags & LINUX_O_APPEND) != 0 {
-            opts.append(true);
+            host_flags |= libc::O_APPEND;
         }
-        let file = opts.open(&target).map_err(io_err_to_linux)?;
+        let fd = openat_regular_nofollow(parent_fd.as_raw_fd(), &leaf, host_flags, 0, false)?;
+        let file = File::from(fd);
         let fh = self.alloc_fh();
-        self.open_files.insert(fh, file);
+        self.open_files.insert(fh, OpenFileHandle { nodeid, file });
         let mut out = vec![0u8; FUSE_OPEN_OUT_SIZE];
         write_u64(&mut out, 0, fh);
         Ok(out)
@@ -720,45 +906,46 @@ impl FsBackend {
         if body.len() < 16 {
             return Err(LINUX_EINVAL);
         }
+        if self.open_files.len() >= MAX_OPEN_FILES {
+            return Err(LINUX_EMFILE);
+        }
         let flags = read_u32(body, 0);
         let mode = read_u32(body, 4);
         let umask = read_u32(body, 8);
         let name = read_cstr(&body[16..])?;
-        let child_path = self.resolve_child(parent_id, name)?;
+        let (parent_fd, leaf, child_rel) = self.open_child_parent(parent_id, name)?;
 
-        let mut opts = OpenOptions::new();
         let acc = flags & LINUX_O_ACCMODE;
-        match acc {
-            LINUX_O_WRONLY => {
-                opts.write(true);
-            }
-            _ => {
-                opts.read(true).write(true);
-            }
-        }
+        let mut host_flags = match acc {
+            LINUX_O_WRONLY => libc::O_WRONLY,
+            _ => libc::O_RDWR,
+        };
+        host_flags |= libc::O_CREAT;
         if (flags & LINUX_O_EXCL) != 0 {
-            opts.create_new(true);
-        } else {
-            opts.create(true);
+            host_flags |= libc::O_EXCL;
         }
         if (flags & LINUX_O_TRUNC) != 0 {
-            opts.truncate(true);
+            host_flags |= libc::O_TRUNC;
         }
         if (flags & LINUX_O_APPEND) != 0 {
-            opts.append(true);
+            host_flags |= libc::O_APPEND;
         }
-        let file = opts.open(&child_path).map_err(io_err_to_linux)?;
-        let eff_mode = (mode & !umask) & 0o7777;
+        // Never allow setuid/setgid/sticky bits from guest creates.
+        let eff_mode = (mode & !umask) & 0o0777;
+        // Open strictly via openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) so symlinks
+        // inside the share can never redirect FUSE_CREATE outside `root_dir`.
+        let fd = openat_regular_nofollow(parent_fd.as_raw_fd(), &leaf, host_flags, eff_mode, true)?;
         if eff_mode != 0 {
-            let _ = fs::set_permissions(&child_path, fs::Permissions::from_mode(eff_mode));
+            let _ = fchmod_fd(fd.as_raw_fd(), eff_mode);
         }
-        let meta = file.metadata().map_err(io_err_to_linux)?;
-        let nodeid = self.get_or_insert_nodeid(child_path, true);
+        let st = fstat_fd(fd.as_raw_fd())?;
+        let file = File::from(fd);
+        let nodeid = self.get_or_insert_nodeid(child_rel, true)?;
         let fh = self.alloc_fh();
-        self.open_files.insert(fh, file);
+        self.open_files.insert(fh, OpenFileHandle { nodeid, file });
 
         let mut out = vec![0u8; FUSE_ENTRY_OUT_SIZE + FUSE_OPEN_OUT_SIZE];
-        encode_entry_out(&mut out[..FUSE_ENTRY_OUT_SIZE], nodeid, &meta);
+        encode_entry_out_stat(&mut out[..FUSE_ENTRY_OUT_SIZE], nodeid, &st);
         write_u64(&mut out, FUSE_ENTRY_OUT_SIZE, fh);
         Ok(out)
     }
@@ -769,12 +956,18 @@ impl FsBackend {
         }
         let fh = read_u64(body, 0);
         let offset = read_u64(body, 8);
-        let size = (read_u32(body, 16) as usize).min(MAX_FUSE_REQ_BYTES);
-        let file = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
-        let mut buf = vec![0u8; size];
+        let req_size = (read_u32(body, 16) as usize).min(MAX_FUSE_REQ_BYTES);
+        let handle = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+        let file_len = handle.file.metadata().map_err(io_err_to_linux)?.len();
+        let avail = file_len.saturating_sub(offset);
+        let alloc_size = req_size.min(avail.min(MAX_FUSE_REQ_BYTES as u64) as usize);
+        let mut buf = vec![0u8; alloc_size];
         let mut filled = 0usize;
-        while filled < size {
-            match file.read_at(&mut buf[filled..], offset + filled as u64) {
+        while filled < alloc_size {
+            let Some(pos) = offset.checked_add(filled as u64) else {
+                break;
+            };
+            match handle.file.read_at(&mut buf[filled..], pos) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -795,11 +988,13 @@ impl FsBackend {
         let fh = read_u64(body, 0);
         let offset = read_u64(body, 8);
         let size = read_u32(body, 16) as usize;
-        let data = body.get(40..40 + size).ok_or(LINUX_EINVAL)?;
-        let file = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+        let end = 40usize.checked_add(size).ok_or(LINUX_EINVAL)?;
+        let data = body.get(40..end).ok_or(LINUX_EINVAL)?;
+        let handle = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
         let mut written = 0usize;
         while written < data.len() {
-            match file.write_at(&data[written..], offset + written as u64) {
+            let pos = offset.checked_add(written as u64).ok_or(LINUX_EFBIG)?;
+            match handle.file.write_at(&data[written..], pos) {
                 Ok(0) => return Err(LINUX_EIO),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -831,43 +1026,90 @@ impl FsBackend {
         }
         let fh = read_u64(body, 0);
         let flags = read_u32(body, 8);
-        let file = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+        let handle = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
         if (flags & 1) != 0 {
-            file.sync_data().map_err(io_err_to_linux)?;
+            handle.file.sync_data().map_err(io_err_to_linux)?;
         } else {
-            file.sync_all().map_err(io_err_to_linux)?;
+            handle.file.sync_all().map_err(io_err_to_linux)?;
+        }
+        Ok(Vec::new())
+    }
+
+    fn op_fsyncdir(&self, nodeid: u64, body: &[u8]) -> Result<Vec<u8>, i32> {
+        if self.read_only {
+            return Err(LINUX_EROFS);
+        }
+        if body.len() >= 8 {
+            let fh = read_u64(body, 0);
+            let (dir_nodeid, _) = self.open_dirs.get(&fh).ok_or(LINUX_EBADF)?;
+            if *dir_nodeid != nodeid {
+                return Err(LINUX_EBADF);
+            }
         }
         Ok(Vec::new())
     }
 
     fn op_opendir(&mut self, nodeid: u64) -> Result<Vec<u8>, i32> {
-        let path = self.node_path(nodeid)?.to_path_buf();
-        let target = self.ensure_confined_dir(&path)?;
-        let dir_meta = fs::symlink_metadata(&target).map_err(io_err_to_linux)?;
+        if self.open_dirs.len() >= MAX_OPEN_DIRS {
+            return Err(LINUX_EMFILE);
+        }
+        let rel = self.node_rel_path(nodeid)?.to_path_buf();
+        let dir_fd = self.open_dir_rel_nofollow(&rel)?;
+        let dir_st = fstat_fd(dir_fd.as_raw_fd())?;
+        let scan_fd = dup_fd_cloexec(dir_fd.as_raw_fd())?;
         let mut entries = Vec::new();
         entries.push(DirEntrySnapshot {
             name: b".".to_vec(),
-            ino: dir_meta.ino(),
+            ino: dir_st.st_ino,
             typ: DT_DIR,
             is_dot: true,
         });
         entries.push(DirEntrySnapshot {
             name: b"..".to_vec(),
-            ino: dir_meta.ino(),
+            ino: dir_st.st_ino,
             typ: DT_DIR,
             is_dot: true,
         });
-        for item in fs::read_dir(&target).map_err(io_err_to_linux)? {
-            let item = item.map_err(io_err_to_linux)?;
-            let name = item.file_name().as_bytes().to_vec();
-            if name.is_empty() || name == b"." || name == b".." {
+
+        let raw_scan = scan_fd.as_raw_fd();
+        let dir_ptr = unsafe { libc::fdopendir(raw_scan) };
+        if dir_ptr.is_null() {
+            return Err(io_err_to_linux(io::Error::last_os_error()));
+        }
+        // `fdopendir` takes ownership of `raw_scan`.
+        std::mem::forget(scan_fd);
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+        let _dir_guard = DirGuard(dir_ptr);
+
+        loop {
+            if entries.len() >= MAX_DIR_ENTRIES {
+                break;
+            }
+            let dent = unsafe { libc::readdir(dir_ptr) };
+            if dent.is_null() {
+                break;
+            }
+            let c_name = unsafe { CStr::from_ptr((*dent).d_name.as_ptr()) };
+            let name_bytes = c_name.to_bytes();
+            if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
                 continue;
             }
-            let meta = fs::symlink_metadata(item.path()).map_err(io_err_to_linux)?;
+            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), c_name) {
+                Ok(s) => s,
+                Err(LINUX_ENOENT) => continue,
+                Err(e) => return Err(e),
+            };
             entries.push(DirEntrySnapshot {
-                name,
-                ino: meta.ino(),
-                typ: mode_to_dtype(meta.mode()),
+                name: name_bytes.to_vec(),
+                ino: st.st_ino,
+                typ: mode_to_dtype(u32::from(st.st_mode)),
                 is_dot: false,
             });
         }
@@ -885,30 +1127,53 @@ impl FsBackend {
         let fh = read_u64(body, 0);
         let offset = read_u64(body, 8) as usize;
         let max_size = (read_u32(body, 16) as usize).min(MAX_FUSE_REQ_BYTES);
-        let (dir_nodeid, entries) = self.open_dirs.get(&fh).cloned().ok_or(LINUX_EBADF)?;
-        let dir_path = self.node_path(dir_nodeid)?.to_path_buf();
+
+        // Borrow `open_dirs` without cloning the full entry vector (avoids O(N^2) allocations).
+        let (dir_nodeid, page_entries): (u64, Vec<DirEntrySnapshot>) = {
+            let (dir_nodeid, entries) = self.open_dirs.get(&fh).ok_or(LINUX_EBADF)?;
+            let mut total = 0usize;
+            let mut page = Vec::new();
+            for entry in entries.iter().skip(offset) {
+                let dirent_len = align_up_8(FUSE_DIRENT_HEADER_SIZE + entry.name.len());
+                let record_len = if plus {
+                    FUSE_ENTRY_OUT_SIZE + dirent_len
+                } else {
+                    dirent_len
+                };
+                let Some(next_total) = total.checked_add(record_len) else {
+                    break;
+                };
+                if next_total > max_size {
+                    break;
+                }
+                total = next_total;
+                page.push(entry.clone());
+            }
+            (*dir_nodeid, page)
+        };
+
+        let dir_rel = self.node_rel_path(dir_nodeid)?.to_path_buf();
+        let dir_fd = if plus {
+            Some(self.open_dir_rel_nofollow(&dir_rel)?)
+        } else {
+            None
+        };
 
         let mut out = Vec::with_capacity(max_size.min(16 * 1024));
-        for (idx, entry) in entries.iter().enumerate().skip(offset) {
-            let next_off = (idx + 1) as u64;
+        for (i, entry) in page_entries.iter().enumerate() {
+            let next_off = (offset + i + 1) as u64;
             let name_len = entry.name.len();
             let dirent_len = align_up_8(FUSE_DIRENT_HEADER_SIZE + name_len);
-            let record_len = if plus {
-                FUSE_ENTRY_OUT_SIZE + dirent_len
-            } else {
-                dirent_len
-            };
-            if out.len() + record_len > max_size {
-                break;
-            }
             if plus {
                 let mut entry_out = [0u8; FUSE_ENTRY_OUT_SIZE];
-                if !entry.is_dot {
-                    let child_path = dir_path.join(std::ffi::OsStr::from_bytes(&entry.name));
-                    if let Ok(meta) = fs::symlink_metadata(&child_path) {
-                        let child_id = self.get_or_insert_nodeid(child_path, true);
-                        encode_entry_out(&mut entry_out, child_id, &meta);
-                    }
+                if !entry.is_dot
+                    && let Some(ref dfd) = dir_fd
+                    && let Ok(comp) = validate_component(&entry.name)
+                    && let Ok(c_name) = CString::new(comp)
+                    && let Ok(st) = fstatat_nofollow(dfd.as_raw_fd(), &c_name)
+                    && let Ok(child_id) = self.get_or_insert_nodeid(dir_rel.join(comp), true)
+                {
+                    encode_entry_out_stat(&mut entry_out, child_id, &st);
                 }
                 out.extend_from_slice(&entry_out);
             }
@@ -925,9 +1190,8 @@ impl FsBackend {
     }
 
     fn op_statfs(&self) -> Result<Vec<u8>, i32> {
-        let c_path = path_to_cstring(&self.root_dir)?;
         let mut st = unsafe { std::mem::zeroed::<libc::statvfs>() };
-        if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        if unsafe { libc::fstatvfs(self.root_fd.as_raw_fd(), &mut st) } != 0 {
             return Err(io_err_to_linux(io::Error::last_os_error()));
         }
         let mut out = vec![0u8; 80];
@@ -950,9 +1214,27 @@ impl FsBackend {
         if self.read_only && (mask & (libc::W_OK as u32)) != 0 {
             return Err(LINUX_EROFS);
         }
-        let path = self.node_path(nodeid)?;
-        let c_path = path_to_cstring(path)?;
-        let rc = unsafe { libc::access(c_path.as_ptr(), mask as libc::c_int) };
+        let rel = self.node_rel_path(nodeid)?.to_path_buf();
+        if rel.as_os_str().is_empty() {
+            if mask == libc::F_OK as u32 {
+                return Ok(Vec::new());
+            }
+            let st = fstat_fd(self.root_fd.as_raw_fd())?;
+            return check_mode_access(u32::from(st.st_mode), mask);
+        }
+        let (parent_fd, leaf, _) = self.open_parent_and_leaf(&rel)?;
+        let st = fstatat_nofollow(parent_fd.as_raw_fd(), &leaf)?;
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(LINUX_EACCES);
+        }
+        let rc = unsafe {
+            libc::faccessat(
+                parent_fd.as_raw_fd(),
+                leaf.as_ptr(),
+                mask as libc::c_int,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
         if rc != 0 {
             return Err(io_err_to_linux(io::Error::last_os_error()));
         }
@@ -966,19 +1248,19 @@ impl FsBackend {
         let fh = read_u64(body, 0);
         let offset = read_u64(body, 8);
         let whence = read_u32(body, 16);
-        let file = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
-        let len = file.metadata().map_err(io_err_to_linux)?.len();
+        let handle = self.open_files.get(&fh).ok_or(LINUX_EBADF)?;
+        let len = handle.file.metadata().map_err(io_err_to_linux)?.len();
         // SEEK_DATA (3) / SEEK_HOLE (4): report a single contiguous data region.
         let new_off = match whence {
             3 => {
                 if offset >= len {
-                    return Err(6); // ENXIO
+                    return Err(LINUX_ENXIO);
                 }
                 offset
             }
             4 => {
                 if offset >= len {
-                    return Err(6); // ENXIO
+                    return Err(LINUX_ENXIO);
                 }
                 len
             }
@@ -989,8 +1271,6 @@ impl FsBackend {
         Ok(out)
     }
 }
-
-const LINUX_EPROTO_FALLBACK: i32 = 71;
 
 /// VirtIO-MMIO v2 filesystem device (device ID 26) serving a confined host directory over FUSE.
 pub struct VirtioFs {
@@ -1046,10 +1326,10 @@ impl VirtioFs {
 
     pub fn attach_dir(&mut self, dir: &SharedDir) -> io::Result<()> {
         let tag_bytes = dir.tag.as_bytes();
-        if tag_bytes.is_empty() || tag_bytes.len() > FS_TAG_BYTES {
+        if tag_bytes.is_empty() || tag_bytes.len() > FS_TAG_BYTES || tag_bytes.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("virtio-fs tag must be 1..={FS_TAG_BYTES} UTF-8 bytes"),
+                format!("virtio-fs tag must be 1..={FS_TAG_BYTES} UTF-8 bytes without NUL"),
             ));
         }
         let canon = fs::canonicalize(&dir.host_path)?;
@@ -1062,11 +1342,12 @@ impl VirtioFs {
                 ),
             ));
         }
+        let backend = FsBackend::new(canon, dir.read_only)?;
         self.config = [0u8; FS_CONFIG_BYTES];
         self.config[..tag_bytes.len()].copy_from_slice(tag_bytes);
         self.config[FS_TAG_BYTES..FS_CONFIG_BYTES].copy_from_slice(&1u32.to_le_bytes());
         self.present = true;
-        self.backend = Some(FsBackend::new(canon, dir.read_only));
+        self.backend = Some(backend);
         Ok(())
     }
 
@@ -1148,16 +1429,29 @@ impl VirtioFs {
         }
         self.notify_pending = false;
         let mut raised = false;
+        let mut more_work = false;
         for q_idx in [QUEUE_HIPRIO, QUEUE_REQUEST] {
             if !self.queues[q_idx].ready {
                 continue;
             }
-            while let Some(chain) = self.queues[q_idx].pop_avail(mem)? {
+            let budget = usize::from(self.queues[q_idx].num).max(1);
+            let mut processed = 0usize;
+            while processed < budget {
+                let Some(chain) = self.queues[q_idx].pop_avail(mem)? else {
+                    break;
+                };
                 let written = self.handle_chain(mem, &chain)?;
                 if self.queues[q_idx].push_used(mem, chain.head_index, written)? {
                     raised = true;
                 }
+                processed += 1;
             }
+            if processed >= budget {
+                more_work = true;
+            }
+        }
+        if more_work {
+            self.notify_pending = true;
         }
         if raised {
             self.interrupt_status |= VIRTIO_MMIO_INT_VRING;
@@ -1193,6 +1487,12 @@ impl VirtioFs {
             return Ok(0);
         }
         let max_writable = chain.checked_total_writable()?;
+        if max_writable < FUSE_OUT_HEADER_SIZE {
+            if self.req_buf.capacity() > 256 * 1024 {
+                self.req_buf = Vec::new();
+            }
+            return Ok(0);
+        }
         let to_write = if reply.len() > max_writable {
             let unique = if self.req_buf.len() >= 16 {
                 read_u64(&self.req_buf, 8)
@@ -1211,11 +1511,15 @@ impl VirtioFs {
     }
 
     fn read_config(&self, offset: u64, size: usize) -> u64 {
-        let off = offset as usize;
+        let Ok(off) = usize::try_from(offset) else {
+            return 0;
+        };
         let len = size.min(8);
         let mut buf = [0u8; 8];
         for (i, dst) in buf.iter_mut().take(len).enumerate() {
-            if let Some(&b) = self.config.get(off + i) {
+            if let Some(idx) = off.checked_add(i)
+                && let Some(&b) = self.config.get(idx)
+            {
                 *dst = b;
             }
         }
@@ -1285,6 +1589,7 @@ impl MmioDevice for VirtioFs {
             0x030 => self.queue_sel = val,
             0x038 => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
                     && val > 0
                     && val <= u32::from(q.num_max)
                     && val.is_power_of_two()
@@ -1298,7 +1603,9 @@ impl MmioDevice for VirtioFs {
                 }
             }
             0x050 => {
-                self.notify_pending = true;
+                if (val as usize) < self.queues.len() {
+                    self.notify_pending = true;
+                }
             }
             0x064 => {
                 self.interrupt_status &= !val;
@@ -1311,33 +1618,45 @@ impl MmioDevice for VirtioFs {
                 }
             }
             0x080 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.desc_addr = (q.desc_addr & 0xffff_ffff_0000_0000) | u64::from(val);
                 }
             }
             0x084 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.desc_addr = (q.desc_addr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 }
             }
             0x090 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.driver_addr = (q.driver_addr & 0xffff_ffff_0000_0000) | u64::from(val);
                 }
             }
             0x094 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.driver_addr =
                         (q.driver_addr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 }
             }
             0x0a0 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.device_addr = (q.device_addr & 0xffff_ffff_0000_0000) | u64::from(val);
                 }
             }
             0x0a4 => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
+                if let Some(q) = self.queues.get_mut(self.queue_sel as usize)
+                    && !q.ready
+                {
                     q.device_addr =
                         (q.device_addr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 }
@@ -1345,6 +1664,112 @@ impl MmioDevice for VirtioFs {
             _ => {}
         }
     }
+}
+
+fn open_dir_nofollow_abs(path: &Path) -> io::Result<OwnedFd> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn openat_dir_nofollow(parent_fd: RawFd, name: &CStr) -> Result<OwnedFd, i32> {
+    let raw = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(LINUX_EACCES);
+        }
+        return Err(io_err_to_linux(err));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn openat_regular_nofollow(
+    parent_fd: RawFd,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: u32,
+    is_create: bool,
+) -> Result<OwnedFd, i32> {
+    let open_flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let raw = unsafe { libc::openat(parent_fd, name.as_ptr(), open_flags, mode as libc::c_uint) };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(LINUX_EACCES);
+        }
+        return Err(io_err_to_linux(err));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(fd.as_raw_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(if is_create { LINUX_EACCES } else { LINUX_ENXIO });
+    }
+    // Clear O_NONBLOCK after verifying the descriptor refers to a regular file.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl >= 0 && (fl & libc::O_NONBLOCK) != 0 {
+        let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+    }
+    Ok(fd)
+}
+
+fn dup_fd_cloexec(fd: RawFd) -> Result<OwnedFd, i32> {
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io_err_to_linux(io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn fstat_fd(fd: RawFd) -> Result<libc::stat, i32> {
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io_err_to_linux(io::Error::last_os_error()));
+    }
+    Ok(st)
+}
+
+fn fstatat_nofollow(parent_fd: RawFd, name: &CStr) -> Result<libc::stat, i32> {
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io_err_to_linux(io::Error::last_os_error()));
+    }
+    Ok(st)
+}
+
+fn fchmod_fd(fd: RawFd, mode: u32) -> Result<(), i32> {
+    if unsafe { libc::fchmod(fd, (mode & 0o0777) as libc::mode_t) } != 0 {
+        return Err(io_err_to_linux(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn check_mode_access(mode: u32, mask: u32) -> Result<Vec<u8>, i32> {
+    if (mask & (libc::R_OK as u32)) != 0 && (mode & 0o400) == 0 {
+        return Err(LINUX_EACCES);
+    }
+    if (mask & (libc::W_OK as u32)) != 0 && (mode & 0o200) == 0 {
+        return Err(LINUX_EACCES);
+    }
+    if (mask & (libc::X_OK as u32)) != 0 && (mode & 0o100) == 0 {
+        return Err(LINUX_EACCES);
+    }
+    Ok(Vec::new())
 }
 
 fn encode_fuse_reply(unique: u64, res: Result<Vec<u8>, i32>) -> Vec<u8> {
@@ -1368,30 +1793,30 @@ fn encode_fuse_reply(unique: u64, res: Result<Vec<u8>, i32>) -> Vec<u8> {
     }
 }
 
-fn encode_attr(buf: &mut [u8], ino: u64, meta: &Metadata) {
+fn encode_attr_stat(buf: &mut [u8], ino: u64, st: &libc::stat) {
     debug_assert!(buf.len() >= FUSE_ATTR_SIZE);
     write_u64(buf, 0, ino);
-    write_u64(buf, 8, meta.size());
-    write_u64(buf, 16, meta.blocks());
-    write_u64(buf, 24, meta.atime() as u64);
-    write_u64(buf, 32, meta.mtime() as u64);
-    write_u64(buf, 40, meta.ctime() as u64);
-    write_u32(buf, 48, meta.atime_nsec() as u32);
-    write_u32(buf, 52, meta.mtime_nsec() as u32);
-    write_u32(buf, 56, meta.ctime_nsec() as u32);
-    write_u32(buf, 60, meta.mode());
-    write_u32(buf, 64, meta.nlink() as u32);
+    write_u64(buf, 8, st.st_size.max(0) as u64);
+    write_u64(buf, 16, st.st_blocks.max(0) as u64);
+    write_u64(buf, 24, st.st_atime as u64);
+    write_u64(buf, 32, st.st_mtime as u64);
+    write_u64(buf, 40, st.st_ctime as u64);
+    write_u32(buf, 48, st.st_atime_nsec as u32);
+    write_u32(buf, 52, st.st_mtime_nsec as u32);
+    write_u32(buf, 56, st.st_ctime_nsec as u32);
+    write_u32(buf, 60, u32::from(st.st_mode));
+    write_u32(buf, 64, u32::from(st.st_nlink));
     // Guest processes run as root (uid=0, gid=0); map host ownership so apps
     // like Firefox, Chromium, and git do not reject mounted host directories
     // owned by a macOS host uid (e.g. 501).
     write_u32(buf, 68, 0);
     write_u32(buf, 72, 0);
-    write_u32(buf, 76, meta.rdev() as u32);
-    write_u32(buf, 80, meta.blksize() as u32);
+    write_u32(buf, 76, st.st_rdev as u32);
+    write_u32(buf, 80, st.st_blksize.max(0) as u32);
     write_u32(buf, 84, 0);
 }
 
-fn encode_entry_out(buf: &mut [u8], nodeid: u64, meta: &Metadata) {
+fn encode_entry_out_stat(buf: &mut [u8], nodeid: u64, st: &libc::stat) {
     debug_assert!(buf.len() >= FUSE_ENTRY_OUT_SIZE);
     write_u64(buf, 0, nodeid);
     write_u64(buf, 8, 0); // generation
@@ -1399,15 +1824,20 @@ fn encode_entry_out(buf: &mut [u8], nodeid: u64, meta: &Metadata) {
     write_u64(buf, 24, 1); // attr_valid (1s)
     write_u32(buf, 32, 0); // entry_valid_nsec
     write_u32(buf, 36, 0); // attr_valid_nsec
-    encode_attr(&mut buf[40..40 + FUSE_ATTR_SIZE], nodeid, meta);
+    encode_attr_stat(&mut buf[40..40 + FUSE_ATTR_SIZE], nodeid, st);
 }
 
-fn encode_attr_out(buf: &mut [u8], nodeid: u64, meta: &Metadata) {
+fn encode_attr_out_stat(buf: &mut [u8], nodeid: u64, st: &libc::stat) {
     debug_assert!(buf.len() >= FUSE_ATTR_OUT_SIZE);
     write_u64(buf, 0, 1); // attr_valid (1s)
     write_u32(buf, 8, 0); // attr_valid_nsec
     write_u32(buf, 12, 0); // dummy
-    encode_attr(&mut buf[16..16 + FUSE_ATTR_SIZE], nodeid, meta);
+    encode_attr_stat(&mut buf[16..16 + FUSE_ATTR_SIZE], nodeid, st);
+}
+
+#[allow(dead_code)]
+fn _unused_meta_check(_m: &Metadata) -> u64 {
+    _m.ino()
 }
 
 fn mode_to_dtype(mode: u32) -> u32 {
@@ -1432,17 +1862,13 @@ fn validate_component(name: &[u8]) -> Result<&str, i32> {
 }
 
 fn read_cstr(bytes: &[u8]) -> Result<&[u8], i32> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    Ok(&bytes[..end])
+    let nul = bytes.iter().position(|&b| b == 0).ok_or(LINUX_EINVAL)?;
+    Ok(&bytes[..nul])
 }
 
 fn split_cstr(bytes: &[u8]) -> Result<(&[u8], &[u8]), i32> {
     let nul = bytes.iter().position(|&b| b == 0).ok_or(LINUX_EINVAL)?;
     Ok((&bytes[..nul], &bytes[nul + 1..]))
-}
-
-fn path_to_cstring(path: &Path) -> Result<CString, i32> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| LINUX_EINVAL)
 }
 
 fn io_err_to_linux(err: io::Error) -> i32 {
@@ -1452,6 +1878,7 @@ fn io_err_to_linux(err: io::Error) -> i32 {
             libc::ENOENT => LINUX_ENOENT,
             libc::EINTR => LINUX_EINTR,
             libc::EIO => LINUX_EIO,
+            libc::ENXIO => LINUX_ENXIO,
             libc::EBADF => LINUX_EBADF,
             libc::EAGAIN => LINUX_EAGAIN,
             libc::ENOMEM => LINUX_ENOMEM,
@@ -1518,6 +1945,7 @@ fn write_u64(buf: &mut [u8], off: usize, v: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -1556,9 +1984,8 @@ mod tests {
         let root = temp_root("rw");
         fs::write(root.join("hello.txt"), b"from-host").unwrap();
         let canon = fs::canonicalize(&root).unwrap();
-        let mut fs_be = FsBackend::new(canon, false);
+        let mut fs_be = FsBackend::new(canon, false).unwrap();
 
-        // 1. FUSE_INIT
         let mut init_body = vec![0u8; 16];
         write_u32(&mut init_body, 0, 7);
         write_u32(&mut init_body, 4, 39);
@@ -1574,7 +2001,6 @@ mod tests {
         assert_eq!(read_u32(payload, 0), 7);
         assert_eq!(read_u32(payload, 4), 31);
 
-        // 2. LOOKUP + OPEN + READ existing host file
         let reply = fs_be
             .handle_request(&make_req(FUSE_LOOKUP, 2, FUSE_ROOT_ID, b"hello.txt\0"))
             .unwrap();
@@ -1582,10 +2008,10 @@ mod tests {
         assert_eq!(err, 0);
         let hello_id = read_u64(payload, 0);
         assert!(hello_id > FUSE_ROOT_ID);
-        assert_eq!(read_u32(payload, 40 + 68), 0); // uid mapped to guest root
-        assert_eq!(read_u32(payload, 40 + 72), 0); // gid mapped to guest root
+        assert_eq!(read_u32(payload, 40 + 68), 0);
+        assert_eq!(read_u32(payload, 40 + 72), 0);
 
-        let open_body = [0u8; 8]; // O_RDONLY
+        let open_body = [0u8; 8];
         let reply = fs_be
             .handle_request(&make_req(FUSE_OPEN, 3, hello_id, &open_body))
             .unwrap();
@@ -1604,10 +2030,9 @@ mod tests {
         assert_eq!(err, 0);
         assert_eq!(payload, b"from-host");
 
-        // 3. CREATE + WRITE + RELEASE
         let mut create_body = vec![0u8; 16];
         write_u32(&mut create_body, 0, LINUX_O_RDWR | LINUX_O_CREAT);
-        write_u32(&mut create_body, 4, 0o644);
+        write_u32(&mut create_body, 4, 0o4644); // SUID bit must be stripped
         create_body.extend_from_slice(b"guest.txt\0");
         let reply = fs_be
             .handle_request(&make_req(FUSE_CREATE, 5, FUSE_ROOT_ID, &create_body))
@@ -1616,6 +2041,8 @@ mod tests {
         assert_eq!(err, 0);
         let guest_id = read_u64(payload, 0);
         let guest_fh = read_u64(payload, FUSE_ENTRY_OUT_SIZE);
+        let created_mode = read_u32(payload, 40 + 60);
+        assert_eq!(created_mode & 0o7000, 0);
 
         let data = b"hello-from-guest";
         let mut write_body = vec![0u8; 40 + data.len()];
@@ -1631,7 +2058,6 @@ mod tests {
         assert_eq!(read_u32(payload, 0) as usize, data.len());
         assert_eq!(fs::read(root.join("guest.txt")).unwrap(), data);
 
-        // 4. MKDIR + RENAME into subdir + UNLINK + RMDIR
         let mut mkdir_body = vec![0u8; 8];
         write_u32(&mut mkdir_body, 0, 0o755);
         mkdir_body.extend_from_slice(b"sub\0");
@@ -1665,15 +2091,22 @@ mod tests {
     }
 
     #[test]
-    fn read_only_and_root_confinement_reject_escape_and_writes() {
+    fn read_only_and_root_confinement_reject_escape_create_access_and_fifo() {
         let root = temp_root("ro");
         let outside = temp_root("outside");
-        fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
-        symlink(outside.join("secret.txt"), root.join("escape-link")).unwrap();
+        let secret_path = outside.join("secret.txt");
+        fs::write(&secret_path, b"top-secret").unwrap();
+        symlink(&secret_path, root.join("escape-link")).unwrap();
+        let dangling_target = outside.join("should-not-exist.txt");
+        symlink(&dangling_target, root.join("dangling-escape")).unwrap();
         fs::write(root.join("ok.txt"), b"safe").unwrap();
 
+        let fifo_path = root.join("pipe");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
         let canon = fs::canonicalize(&root).unwrap();
-        let mut fs_ro = FsBackend::new(canon, true);
+        let mut fs_ro = FsBackend::new(canon.clone(), true).unwrap();
 
         // Path traversal component is rejected.
         let reply = fs_ro
@@ -1686,7 +2119,7 @@ mod tests {
             .unwrap();
         assert_eq!(parse_reply(&reply).0, -LINUX_EINVAL);
 
-        // Symlink pointing outside root can be lstat'd, but OPEN must be denied.
+        // Symlink pointing outside root can be lstat'd, but OPEN and ACCESS must be denied.
         let reply = fs_ro
             .handle_request(&make_req(FUSE_LOOKUP, 3, FUSE_ROOT_ID, b"escape-link\0"))
             .unwrap();
@@ -1697,6 +2130,21 @@ mod tests {
             .handle_request(&make_req(FUSE_OPEN, 4, link_id, &[0u8; 8]))
             .unwrap();
         assert_eq!(parse_reply(&reply).0, -LINUX_EACCES);
+
+        let reply = fs_ro
+            .handle_request(&make_req(FUSE_ACCESS, 40, link_id, &0u32.to_le_bytes()))
+            .unwrap();
+        assert_eq!(parse_reply(&reply).0, -LINUX_EACCES);
+
+        // FIFO open fails cleanly without blocking.
+        let reply = fs_ro
+            .handle_request(&make_req(FUSE_LOOKUP, 41, FUSE_ROOT_ID, b"pipe\0"))
+            .unwrap();
+        let fifo_id = read_u64(parse_reply(&reply).2, 0);
+        let reply = fs_ro
+            .handle_request(&make_req(FUSE_OPEN, 42, fifo_id, &[0u8; 8]))
+            .unwrap();
+        assert_eq!(parse_reply(&reply).0, -LINUX_ENXIO);
 
         // Mutating ops on read-only share return -EROFS.
         let mut mkdir_body = vec![0u8; 8];
@@ -1718,6 +2166,32 @@ mod tests {
             .unwrap();
         assert_eq!(parse_reply(&reply).0, -LINUX_EROFS);
 
+        // FUSE_CREATE on RW share MUST refuse to follow existing or dangling symlinks.
+        let mut fs_rw = FsBackend::new(canon, false).unwrap();
+        let mut create_existing = vec![0u8; 16];
+        write_u32(
+            &mut create_existing,
+            0,
+            LINUX_O_RDWR | LINUX_O_CREAT | LINUX_O_TRUNC,
+        );
+        write_u32(&mut create_existing, 4, 0o644);
+        create_existing.extend_from_slice(b"escape-link\0");
+        let reply = fs_rw
+            .handle_request(&make_req(FUSE_CREATE, 8, FUSE_ROOT_ID, &create_existing))
+            .unwrap();
+        assert_eq!(parse_reply(&reply).0, -LINUX_EACCES);
+        assert_eq!(fs::read(&secret_path).unwrap(), b"top-secret");
+
+        let mut create_dangling = vec![0u8; 16];
+        write_u32(&mut create_dangling, 0, LINUX_O_RDWR | LINUX_O_CREAT);
+        write_u32(&mut create_dangling, 4, 0o644);
+        create_dangling.extend_from_slice(b"dangling-escape\0");
+        let reply = fs_rw
+            .handle_request(&make_req(FUSE_CREATE, 9, FUSE_ROOT_ID, &create_dangling))
+            .unwrap();
+        assert_eq!(parse_reply(&reply).0, -LINUX_EACCES);
+        assert!(!dangling_target.exists());
+
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
     }
@@ -1726,7 +2200,7 @@ mod tests {
     fn mmio_config_space_exposes_tag_and_queue_count() {
         let root = temp_root("mmio");
         let mut dev = VirtioFs::new();
-        assert_eq!(dev.read(0x008, 4), 0); // unattached reports DeviceID 0
+        assert_eq!(dev.read(0x008, 4), 0);
 
         dev.attach_dir(&SharedDir::new(&root).with_tag("workspace"))
             .unwrap();

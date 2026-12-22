@@ -420,6 +420,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut keep_disk = false;
     let mut persist = false;
     let mut memory_mb = 128usize;
+    let mut memory_seen = false;
     let mut cpus = None;
     let mut net = false;
     let mut gui = false;
@@ -456,6 +457,7 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             "--persist" => persist = true,
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
+                memory_seen = true;
             }
             "--cpus" => {
                 cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
@@ -467,13 +469,10 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             }
             "--net-allow" => {
                 let raw = args.next().ok_or("missing rule for --net-allow")?;
-                for part in raw.split(',') {
-                    let t = part.trim();
-                    if !t.is_empty() {
-                        net_allow.push(t.to_owned());
-                    }
+                parse_net_allow_list(&raw, &mut net_allow)?;
+                if !net_allow.is_empty() {
+                    net = true;
                 }
-                net = true;
             }
             "-p" | "--publish" => {
                 let spec = args.next().ok_or("missing HOST:GUEST for --publish")?;
@@ -509,6 +508,14 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     if volume.is_some() && disk.is_some() {
         return Err("`--volume` and `--disk` cannot be used together".into());
     }
+    if volume.is_some() && mount.is_some() {
+        return Err("`--volume` and `--mount` cannot be used together".into());
+    }
+    if snapshot.is_some() && (cold || volume.is_some()) {
+        return Err(
+            "`--snapshot`/`--distro` cannot be combined with `--cold` or `--volume`".into(),
+        );
+    }
     if volume.is_some() && (keep_disk || persist) {
         return Err("`--volume` syncs changes back to the host directory and cannot be combined with `--keep-disk` or `--persist`".into());
     }
@@ -524,6 +531,12 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     if disk.is_some() && !cold {
         return Err(
             "`--disk` requires `--cold`, or bake the disk into a snapshot via `cowsh freeze <name> --disk PATH`"
+                .into(),
+        );
+    }
+    if memory_seen && !cold && volume.is_none() {
+        return Err(
+            "`--memory` requires `--cold` (or `-v`), or freeze a snapshot with `cowsh freeze <name> --memory MB`"
                 .into(),
         );
     }
@@ -557,6 +570,36 @@ fn parse_run(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     })
 }
 
+fn parse_net_allow_list(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("`--net-allow` value cannot be empty".into());
+    }
+    let mut added = 0usize;
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            return Err(format!(
+                "empty entry in `--net-allow {raw}`; remove empty comma-separated items"
+            ));
+        }
+        out.push(t.to_owned());
+        added += 1;
+    }
+    if added == 0 {
+        return Err("`--net-allow` requires at least one rule".into());
+    }
+    Ok(())
+}
+
+fn is_valid_posix_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn parse_mount_spec(raw: &str, flag: &str) -> Result<VolumeMount, String> {
     let parts: Vec<&str> = raw.split(':').collect();
     if !(2..=3).contains(&parts.len()) {
@@ -564,17 +607,17 @@ fn parse_mount_spec(raw: &str, flag: &str) -> Result<VolumeMount, String> {
             "invalid mount spec `{raw}` for `{flag}`; expected HOST_DIR:GUEST_PATH[:ro|rw]"
         ));
     }
-    let host = parts[0].trim();
-    let guest = parts[1].trim();
-    if host.is_empty() {
-        return Err(format!("empty host path in `{flag} {raw}`"));
+    let host = parts[0];
+    let guest = parts[1];
+    if host.is_empty() || host.contains('\0') {
+        return Err(format!("invalid host path in `{flag} {raw}`"));
     }
     if !guest.starts_with('/') || guest.contains('\0') {
         return Err(format!(
             "guest mount path `{guest}` in `{flag} {raw}` must be an absolute Linux path"
         ));
     }
-    let read_only = match parts.get(2).copied() {
+    let read_only = match parts.get(2).map(|m| m.trim()) {
         None | Some("rw") => false,
         Some("ro") => true,
         Some(mode) => {
@@ -626,6 +669,7 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
     let mut disk_size_mb = None;
     let mut image = None;
     let mut memory_mb = 128usize;
+    let mut memory_seen = false;
     let mut cpus: Option<u32> = None;
     let mut force = false;
     let mut from_running = false;
@@ -651,13 +695,10 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             "--net" => net = true,
             "--net-allow" => {
                 let raw = args.next().ok_or("missing rule for --net-allow")?;
-                for part in raw.split(',') {
-                    let t = part.trim();
-                    if !t.is_empty() {
-                        net_allow.push(t.to_owned());
-                    }
+                parse_net_allow_list(&raw, &mut net_allow)?;
+                if !net_allow.is_empty() {
+                    net = true;
                 }
-                net = true;
             }
             "-p" | "--publish" => {
                 let spec = args.next().ok_or("missing HOST:GUEST for --publish")?;
@@ -693,6 +734,7 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             }
             "-m" | "--memory" => {
                 memory_mb = parse_memory_mb(args.next().ok_or("missing value for --memory")?)?;
+                memory_seen = true;
             }
             "--cpus" => {
                 cpus = Some(parse_cpus(args.next().ok_or("missing value for --cpus")?)?);
@@ -719,10 +761,11 @@ fn parse_freeze(mut args: impl Iterator<Item = String>) -> Result<Action, String
             || disk.is_some()
             || disk_size_mb.is_some()
             || image.is_some()
+            || memory_seen
             || cpus.is_some())
     {
         return Err(
-            "`--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, `--image`, or `--cpus`"
+            "`--from-snapshot` cannot be combined with `--kernel`, `--initrd`, `--disk`, `--disk-size`, `--image`, `--memory`, or `--cpus`"
                 .into(),
         );
     }
@@ -820,11 +863,17 @@ fn parse_shim(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
         Some("list" | "ls") => no_extra(args, Action::ShimList),
         Some("rm" | "remove") => {
             let alias = args.next().ok_or("missing alias for `cowsh shim rm`")?;
+            if alias == "-h" || alias == "--help" {
+                return Ok(Action::Help);
+            }
             no_extra(args, Action::ShimRemove { alias })
         }
         Some("path") => no_extra(args, Action::ShimPath),
         Some("exec") => {
             let alias = args.next().ok_or("missing alias for `cowsh shim exec`")?;
+            if alias == "-h" || alias == "--help" {
+                return Ok(Action::Help);
+            }
             let mut passthrough = Vec::new();
             if let Some(first) = args.next() {
                 if first != "--" {
@@ -1034,6 +1083,8 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             let mut dir: Option<PathBuf> = None;
             let mut terminal = false;
             let mut gui = true;
+            let mut explicit_gui = false;
+            let mut no_gui = false;
             let mut net = true;
             let mut persist_flag = false;
             let mut ephemeral_flag = false;
@@ -1059,8 +1110,14 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                         terminal = true;
                         gui = false;
                     }
-                    "--gui" => gui = true,
-                    "--no-gui" => gui = false,
+                    "--gui" => {
+                        explicit_gui = true;
+                        gui = true;
+                    }
+                    "--no-gui" => {
+                        no_gui = true;
+                        gui = false;
+                    }
                     "--no-net" => net = false,
                     "--persist" => persist_flag = true,
                     "--ephemeral" => ephemeral_flag = true,
@@ -1078,6 +1135,12 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                         command = Some(arg);
                     }
                 }
+            }
+            if terminal && explicit_gui {
+                return Err("`--terminal` and `--gui` cannot be used together".into());
+            }
+            if explicit_gui && no_gui {
+                return Err("`--gui` and `--no-gui` cannot be used together".into());
             }
             if persist_flag && ephemeral_flag {
                 return Err("`--persist` and `--ephemeral` cannot be used together".into());
@@ -1114,17 +1177,17 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                         break;
                     }
                     "-h" | "--help" if slug.is_none() => return Ok(Action::Help),
-                    "--x11" => {
+                    "--x11" if passthrough.is_empty() => {
                         x11_flag = true;
                         backend = cowsh_sdk::AppBackend::X11;
                     }
-                    "--wayland" => {
+                    "--wayland" if passthrough.is_empty() => {
                         wayland_flag = true;
                         backend = cowsh_sdk::AppBackend::Wayland;
                     }
-                    "--no-sandbox" => no_sandbox = true,
-                    "--software-gl" => software_gl = true,
-                    "-v" | "--verbose" => verbose = true,
+                    "--no-sandbox" if passthrough.is_empty() => no_sandbox = true,
+                    "--software-gl" if passthrough.is_empty() => software_gl = true,
+                    "-v" | "--verbose" if passthrough.is_empty() => verbose = true,
                     _ if slug.is_none() && arg.starts_with('-') => {
                         return Err(format!("unknown option `{arg}` for `app launch`"));
                     }
@@ -1165,7 +1228,13 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
                         let raw = args.next().ok_or("missing count for `--lines`")?;
                         lines = raw
                             .parse::<usize>()
-                            .map_err(|_| format!("invalid `--lines` value `{raw}`"))?;
+                            .ok()
+                            .filter(|&n| (1..=MAX_APP_LOG_LINES).contains(&n))
+                            .ok_or_else(|| {
+                                format!(
+                                    "invalid `--lines` value `{raw}`; expected 1..={MAX_APP_LOG_LINES}"
+                                )
+                            })?;
                     }
                     "--clear" => clear = true,
                     _ if arg.starts_with('-') => {
@@ -1214,6 +1283,9 @@ fn parse_app(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             let slug = args
                 .next()
                 .ok_or("missing app slug for `cowsh app reset`")?;
+            if slug == "-h" || slug == "--help" {
+                return Ok(Action::Help);
+            }
             no_extra(args, Action::AppReset { slug })
         }
         Some("rm" | "remove") => {
@@ -1309,9 +1381,11 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                         push_agent_list(&raw, &mut agents);
                     }
                     "--dir" | "--project" => {
-                        project_dir = Some(PathBuf::from(
-                            args.next().ok_or("missing path for `--dir`/`--project`")?,
-                        ));
+                        let raw = args.next().ok_or("missing path for `--dir`/`--project`")?;
+                        if raw.is_empty() {
+                            return Err("missing path for `--dir`/`--project`".into());
+                        }
+                        project_dir = Some(PathBuf::from(raw));
                     }
                     _ if arg.starts_with('-') => {
                         return Err(format!("unknown option `{arg}` for `skill install`"));
@@ -1364,9 +1438,11 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                         push_agent_list(&raw, &mut agents);
                     }
                     "--dir" | "--project" => {
-                        project_dir = Some(PathBuf::from(
-                            args.next().ok_or("missing path for `--dir`/`--project`")?,
-                        ));
+                        let raw = args.next().ok_or("missing path for `--dir`/`--project`")?;
+                        if raw.is_empty() {
+                            return Err("missing path for `--dir`/`--project`".into());
+                        }
+                        project_dir = Some(PathBuf::from(raw));
                     }
                     _ if arg.starts_with('-') => {
                         return Err(format!("unknown option `{arg}` for `skill update`"));
@@ -1407,9 +1483,11 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                     "--all" => all_scopes = true,
                     "--json" => json = true,
                     "--dir" | "--project" => {
-                        project_dir = Some(PathBuf::from(
-                            args.next().ok_or("missing path for `--dir`/`--project`")?,
-                        ));
+                        let raw = args.next().ok_or("missing path for `--dir`/`--project`")?;
+                        if raw.is_empty() {
+                            return Err("missing path for `--dir`/`--project`".into());
+                        }
+                        project_dir = Some(PathBuf::from(raw));
                     }
                     _ => return Err(format!("unknown option `{arg}` for `skill list`")),
                 }
@@ -1455,9 +1533,11 @@ fn parse_skill(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                         push_agent_list(&raw, &mut agents);
                     }
                     "--dir" | "--project" => {
-                        project_dir = Some(PathBuf::from(
-                            args.next().ok_or("missing path for `--dir`/`--project`")?,
-                        ));
+                        let raw = args.next().ok_or("missing path for `--dir`/`--project`")?;
+                        if raw.is_empty() {
+                            return Err("missing path for `--dir`/`--project`".into());
+                        }
+                        project_dir = Some(PathBuf::from(raw));
                     }
                     _ if arg.starts_with('-') => {
                         return Err(format!("unknown option `{arg}` for `skill remove`"));
@@ -1551,6 +1631,7 @@ fn parse_pkg(
                     "missing package name for `cowsh {mgr} install <PACKAGE...>`"
                 ));
             }
+            validate_pkg_tokens(&packages, mgr, "install")?;
             Ok(Action::PkgInstall {
                 manager,
                 packages,
@@ -1588,6 +1669,7 @@ fn parse_pkg(
                     "missing package name for `cowsh {mgr} remove <PACKAGE...>`"
                 ));
             }
+            validate_pkg_tokens(&packages, mgr, "remove")?;
             Ok(Action::PkgRemove {
                 manager,
                 packages,
@@ -1619,6 +1701,7 @@ fn parse_pkg(
                     "missing search term for `cowsh {mgr} search <QUERY>`"
                 ));
             }
+            validate_pkg_tokens(&query, mgr, "search")?;
             Ok(Action::PkgSearch {
                 manager,
                 query,
@@ -1634,6 +1717,19 @@ fn parse_pkg(
 }
 
 const MAX_DISK_SIZE_MB: u64 = 64 * 1024;
+const MAX_APP_LOG_LINES: usize = 10_000;
+const MAX_BENCH_ITERS: usize = 100_000;
+
+fn validate_pkg_tokens(tokens: &[String], mgr: &str, sub: &str) -> Result<(), String> {
+    for tok in tokens {
+        if tok.is_empty() || tok.starts_with('-') || tok.contains('\0') {
+            return Err(format!(
+                "invalid package/query token `{tok}` for `cowsh {mgr} {sub}` (must not be empty or start with `-`)"
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn parse_disk_size_mb(raw: String) -> Result<u64, String> {
     let mb: u64 = raw
@@ -1775,6 +1871,12 @@ fn parse_diff(args: impl Iterator<Item = String>) -> Result<Action, String> {
     if commit && discard {
         return Err("`--commit` and `--discard` cannot be used together".into());
     }
+    if patch && stat {
+        return Err("`--patch` and `--stat` cannot be used together".into());
+    }
+    if keep_clone && !commit {
+        return Err("`--keep-clone` requires `--commit`".into());
+    }
     Ok(Action::Diff {
         base: base.ok_or("expected `<BASE>` snapshot or ext4 path in `cowsh diff`")?,
         clone: clone.ok_or("expected `<CLONE>` ext4 path in `cowsh diff`")?,
@@ -1815,21 +1917,27 @@ fn parse_snapshot(mut args: impl Iterator<Item = String>) -> Result<Action, Stri
     match args.next().as_deref() {
         Some("list" | "ls") => no_extra(args, Action::SnapshotList),
         Some("rm" | "remove") => {
-            let action = Action::SnapshotRemove {
-                name: args.next().ok_or("missing snapshot name")?,
-            };
+            let name = args.next().ok_or("missing snapshot name")?;
+            if name == "-h" || name == "--help" {
+                return Ok(Action::Help);
+            }
+            let action = Action::SnapshotRemove { name };
             no_extra(args, action)
         }
         Some("inspect") => {
-            let action = Action::SnapshotInspect {
-                name: args.next().ok_or("missing snapshot name")?,
-            };
+            let name = args.next().ok_or("missing snapshot name")?;
+            if name == "-h" || name == "--help" {
+                return Ok(Action::Help);
+            }
+            let action = Action::SnapshotInspect { name };
             no_extra(args, action)
         }
         Some("verify") => {
-            let action = Action::SnapshotVerify {
-                name: args.next().ok_or("missing snapshot name")?,
-            };
+            let name = args.next().ok_or("missing snapshot name")?;
+            if name == "-h" || name == "--help" {
+                return Ok(Action::Help);
+            }
+            let action = Action::SnapshotVerify { name };
             no_extra(args, action)
         }
         Some("commit") => {
@@ -1893,11 +2001,19 @@ fn parse_snapshot_default(
 }
 
 fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
-    let mut iterations = std::env::var("COWSH_BENCH_ITERS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(100);
+    let mut iterations = match std::env::var("COWSH_BENCH_ITERS") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=MAX_BENCH_ITERS).contains(&n))
+            .ok_or_else(|| {
+                format!(
+                    "invalid COWSH_BENCH_ITERS `{v}`; expected integer in 1..={MAX_BENCH_ITERS}"
+                )
+            })?,
+        _ => 100,
+    };
     let mut pool = false;
     let mut pool_matrix = false;
     let mut raw_csv = None;
@@ -1916,8 +2032,10 @@ fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                 iterations = raw
                     .parse::<usize>()
                     .ok()
-                    .filter(|&n| n > 0)
-                    .ok_or("--iters must be a positive integer")?;
+                    .filter(|&n| (1..=MAX_BENCH_ITERS).contains(&n))
+                    .ok_or_else(|| {
+                        format!("--iters must be an integer between 1 and {MAX_BENCH_ITERS}")
+                    })?;
             }
             other => return Err(format!("unknown bench option `{other}`")),
         }
@@ -1933,12 +2051,21 @@ fn parse_bench(mut args: impl Iterator<Item = String>) -> Result<Action, String>
     })
 }
 
-fn default_pool_size() -> usize {
-    std::env::var("COWSH_POOL_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| (1..=cowsh_sdk::pool::MAX_POOL_SIZE).contains(&n))
-        .unwrap_or(cowsh_sdk::pool::DEFAULT_POOL_SIZE)
+fn default_pool_size() -> Result<usize, String> {
+    match std::env::var("COWSH_POOL_SIZE") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=cowsh_sdk::pool::MAX_POOL_SIZE).contains(&n))
+            .ok_or_else(|| {
+                format!(
+                    "invalid COWSH_POOL_SIZE `{v}`; expected integer in 1..={}",
+                    cowsh_sdk::pool::MAX_POOL_SIZE
+                )
+            }),
+        _ => Ok(cowsh_sdk::pool::DEFAULT_POOL_SIZE),
+    }
 }
 
 fn parse_pool_size(raw: String) -> Result<usize, String> {
@@ -1958,7 +2085,7 @@ fn parse_pool(mut args: impl Iterator<Item = String>) -> Result<Action, String> 
     match args.next().as_deref() {
         Some("start") => {
             let mut snapshot = None;
-            let mut size = default_pool_size();
+            let mut size = default_pool_size()?;
             let mut foreground = false;
             let mut name_seen = false;
             while let Some(arg) = args.next() {
@@ -2101,7 +2228,7 @@ fn parse_pool_worker(mut args: impl Iterator<Item = String>) -> Result<Action, S
 
 fn parse_pool_coordinator(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     let mut snapshot = "default".to_owned();
-    let mut size = default_pool_size();
+    let mut size = default_pool_size()?;
     let mut ready_fd = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2114,6 +2241,9 @@ fn parse_pool_coordinator(mut args: impl Iterator<Item = String>) -> Result<Acti
             "--ready-fd" => {
                 let raw = args.next().ok_or("missing value for --ready-fd")?;
                 let fd: i32 = raw.parse().map_err(|_| "--ready-fd must be an integer")?;
+                if fd < 0 {
+                    return Err("--ready-fd must be a non-negative file descriptor".into());
+                }
                 ready_fd = Some(fd);
             }
             other => return Err(format!("unknown coordinator option `{other}`")),
@@ -2242,6 +2372,9 @@ fn parse_distro(mut args: impl Iterator<Item = String>) -> Result<Action, String
         Some("default") => parse_snapshot_default(args, false),
         Some("rm" | "remove") => {
             let name = args.next().ok_or("missing distro snapshot name")?;
+            if name == "-h" || name == "--help" {
+                return Ok(Action::Help);
+            }
             no_extra(args, Action::DistroRemove { name })
         }
         Some("-h" | "--help") => Ok(Action::Help),
@@ -2313,8 +2446,13 @@ fn parse_matrix(mut args: impl Iterator<Item = String>) -> Result<Action, String
             }
             "-e" | "--env" => {
                 let kv = args.next().ok_or("missing KEY=VALUE for --env")?;
-                if !kv.contains('=') {
+                let Some((k, v)) = kv.split_once('=') else {
                     return Err(format!("invalid `--env {kv}`; expected KEY=VALUE"));
+                };
+                if !is_valid_posix_env_key(k) || v.contains('\0') {
+                    return Err(format!(
+                        "invalid `--env {kv}`; expected valid POSIX KEY=VALUE"
+                    ));
                 }
                 env.push(kv);
             }
@@ -2403,6 +2541,11 @@ fn parse_build(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                 let Some((k, v)) = raw.split_once('=') else {
                     return Err(format!("invalid `--build-arg {raw}`; expected KEY=VALUE"));
                 };
+                if !is_valid_posix_env_key(k) || v.contains('\0') {
+                    return Err(format!(
+                        "invalid `--build-arg {raw}`; key must be a valid POSIX identifier"
+                    ));
+                }
                 build_args.push((k.to_owned(), v.to_owned()));
             }
             "-m" | "--memory" => {
@@ -2459,10 +2602,8 @@ fn parse_matrix_copy(raw: &str) -> Result<cowsh_sdk::MatrixCopySpec, String> {
             "invalid copy spec `{raw}`; expected HOST_PATH:GUEST_PATH"
         ));
     };
-    let host = host.trim();
-    let guest = guest.trim();
-    if host.is_empty() {
-        return Err(format!("empty host path in `--copy {raw}`"));
+    if host.is_empty() || host.contains('\0') {
+        return Err(format!("invalid host path in `--copy {raw}`"));
     }
     if !guest.starts_with('/') || guest.contains('\0') {
         return Err(format!(
@@ -2481,31 +2622,31 @@ pub fn help() -> &'static str {
 USAGE:
     cowsh [OPTIONS] [-d DISTRO] [--auto-create] [-v HOST:GUEST[:ro]] [--persist] [-c COMMAND]
     cowsh build [-f COWFILE] [-t NAME] [--build-arg K=V] [--no-cache] [--force] [-m MB] [--cpus N] [--disk-size MB] [--net | --no-net] [-T SECS] [PATH]
-    cowsh matrix [-d|--distro LIST] [--copy HOST:GUEST] [-w DIR] [-e KEY=VAL] [-j N] [--auto-create] [--fail-fast] [--net] [-T SECS] [-v] [--json] (-c CMD | -- CMD...)
+    cowsh matrix [-d|--distro|-s LIST] [--copy HOST:GUEST] [--exclude PAT] [-w DIR] [-e KEY=VAL] [-j N] [--auto-create] [--fail-fast] [--net] [-T SECS] [-v] [--json] (-c CMD | -- CMD...)
     cowsh distro list|create DISTRO [NAME] [--disk-size MB] [-m MB] [--cpus N] [-f|--force]|use NAME|--reset|default [NAME|--reset]|rm NAME
-    cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
+    cowsh freeze [NAME] [--image OCI_REF] [--kernel PATH] [--initrd PATH] [--disk PATH | --disk-size MB] [-m MB] [--cpus N] [--net] [--net-allow RULE] [-p H:G] [-f|--force] [--from-running | --from-snapshot BASE] [-c COMMAND] [-T SECS]
     cowsh disk create PATH --size MB
     cowsh disk import SRC_DIR DEST.ext4 [--size MB]
     cowsh disk resize PATH --size MB
     cowsh disk discard PATH
-    cowsh diff BASE CLONE [-p|--patch] [--stat] [--json] [--commit | --discard] [--keep-clone]
+    cowsh diff BASE CLONE [-p|--patch | --stat] [--json] [--commit | --discard] [--keep-clone]
     cowsh snapshot list|default [NAME|--reset]|inspect NAME|verify NAME|commit NAME CLONE [--keep-clone]|rm NAME
     cowsh cache info|prune
     cowsh shim add COMMAND [--as ALIAS] [-s|-d SNAPSHOT] [--guest-dir PATH] [--net] [--ro]
-    cowsh shim list|rm ALIAS|path
-    cowsh ide up [PATH] [--name NAME] [-s|-d SNAPSHOT] [--port PORT] [--guest-dir PATH] [--ro] [--open vscode|cursor|zed]
+    cowsh shim list|rm ALIAS|path|exec ALIAS [-- ARGS...]
+    cowsh ide up [PATH] [--name NAME] [-s|-d SNAPSHOT] [--port PORT] [--guest-dir PATH] [--ro] [--foreground] [--open vscode|cursor|zed]
     cowsh ide list|down NAME|--all|ssh-config [--install]
-    cowsh apt|apk|dnf|flatpak install PACKAGE... [--persist | --ephemeral] [-s|-d SNAPSHOT] [--dir PATH] [--no-bundle]
+    cowsh apt|apk|dnf|flatpak install PACKAGE... [--persist | --ephemeral] [-s|-d SNAPSHOT] [--dir PATH] [--no-home] [--guest-home PATH] [--include-terminal] [--no-bundle]
     cowsh apt|apk|dnf|flatpak remove PACKAGE... [-s|-d SNAPSHOT]
     cowsh apt|apk|dnf|flatpak search QUERY [-s|-d SNAPSHOT]
-    cowsh app sync [SNAPSHOT] [--persist | --ephemeral] [--dir PATH] [--only LIST] [--include-terminal] [--prune]
-    cowsh app add COMMAND [--name NAME] [--as SLUG] [-s|-d SNAPSHOT] [--persist | --ephemeral] [--terminal] [--no-gui] [--no-net] [--dir PATH]
+    cowsh app sync [SNAPSHOT] [--persist | --ephemeral] [--dir PATH] [--only LIST] [--no-home] [--guest-home PATH] [--include-terminal] [--prune]
+    cowsh app add COMMAND [--name NAME] [--as SLUG] [-s|-d SNAPSHOT] [--persist | --ephemeral] [--terminal | --gui | --no-gui] [--no-net] [--no-home] [--guest-home PATH] [--dir PATH]
     cowsh app list|launch SLUG [--x11|--wayland] [--no-sandbox] [--software-gl] [-v|--verbose] [-- ARGS...]
     cowsh app doctor SLUG | logs SLUG [-n N] [--clear] | repair SLUG|--all | reset SLUG | rm SLUG|--all
     cowsh pool start|status|stop [NAME] [--size N] [--foreground] [--json]
     cowsh pool exec [-s NAME] [--no-fallback] [-T SECS] [--trace-startup] (-c COMMAND | --batch)
     cowsh mcp
-    cowsh skill install|update|list|remove|print [-a|--agent AGENT|all] [-g|--global | --all] [--dir PATH] [--dry-run] [--force] [--json] [--ref]
+    cowsh skill install|update|list|remove|print [-a|--agent AGENT|all] [-g|--global | --all] [--dir|--project PATH] [--dry-run] [--force] [--json] [--ref|--reference]
     cowsh doctor
     cowsh update [VERSION] [--version TAG] [--refresh] [-f|--force]   (or `cowsh --update`)
     cowsh uninstall [-y|--yes] [--keep-data | --data-only]            (or `cowsh --uninstall`)
@@ -2526,6 +2667,7 @@ OPTIONS:
     --disk PATH           Attach an ext4/ext2 disk image (with `--cold` or `freeze`)
     --disk-size MB        Create a fresh sparse ext4 disk image of MB MiB during `freeze`
     --keep-disk           Preserve the APFS `clonefile(2)` disk clone path on exit
+    --exclude PAT         With `matrix`: exclude glob pattern when packing `--copy`
     -p, --patch           With `diff`: include unified text diffs for modified UTF-8 files
     --stat                With `diff`: print summary counts only
     --commit              With `diff`: commit the clone into the base snapshot via re-freeze
@@ -2533,28 +2675,52 @@ OPTIONS:
     --keep-clone          With `snapshot commit` / `diff --commit`: keep `$COWSH_HOME/tmp` clone
     -k, --kernel PATH     ARM64 Linux Image for freeze
     --initrd PATH         Initramfs for freeze
-    -m, --memory MB       Guest RAM size in MiB (default: 128)
-    --cpus N              Number of guest vCPUs (1..=8, default: 1; with `--cold` or `freeze`)
+    -m, --memory MB       Guest RAM size in MiB (default: 128; with `--cold`, `-v`, or non-branching `freeze`)
+    --cpus N              Number of guest vCPUs (1..=8, default: 1; with `--cold`, `-v`, or non-branching `freeze`)
     --net                 Enable user-space NAT networking (`eth0` at 10.0.2.15, gateway 10.0.2.2)
-    --gui                 Open Linux GUI apps in native macOS windows via built-in Wayland compositor (zero external setup)
+    --gui                 Open Linux GUI apps in native macOS windows via built-in Wayland compositor (implies `--net`)
     --net-allow RULE      Restrict NAT egress to allowed domains/IPs/CIDRs (blocks LAN/metadata; implies `--net`)
     -p, --publish H:G     Forward host localhost port H to guest port G (implies `--net`)
     -T, --timeout SECS    Abort guest execution if it exceeds SECS seconds
     --trace-startup       Print phase-by-phase restore, exit, IPC hops, and memory fault timings to stderr
     -f, --force           Replace an existing snapshot atomically during freeze
-    --size N              Number of pre-warmed workers in `cowsh pool start` (default: 4)
-    --foreground          Run `cowsh pool start` in the foreground instead of daemonizing
-    --json                Emit machine-readable JSON for `cowsh pool status`
+    --no-home             Disable default read-write `$HOME` VirtIO-fs mount for GUI app launchers
+    --guest-home PATH     Guest mount path for `$HOME` in GUI app launchers (default: `/host-home`)
+    --include-terminal    Include terminal `.desktop` entries during app sync/install
+    --size N              Number of pre-warmed workers in `cowsh pool start` (1..=64, default: 4 or COWSH_POOL_SIZE)
+    --foreground          Run `cowsh pool start` or `cowsh ide up` in the foreground instead of daemonizing
+    --json                Emit machine-readable JSON output
     --batch               Read newline-delimited commands from stdin over one persistent CLI client
     --no-fallback         Fail instead of falling back to direct thaw if the pool is unavailable/busy
     --pool                Include pooled warm execution measurements in `cowsh bench`
     --pool-matrix         Benchmark concurrency (1..16) across pool sizes (1..8) and report economics
     --raw-csv PATH        Write interleaved cold/thaw samples to a CSV file
     --refresh             With `update`: clear cached base kernel/initramfs and rebuild `default`
+    --project PATH        Alias for `--dir PATH` in `cowsh skill`
+    --reference           Alias for `--ref` in `cowsh skill print`
     -y, --yes             With `uninstall`: skip confirmation prompt
     --keep-data           With `uninstall`: remove binaries only and preserve $COWSH_HOME, app launchers, and SSH hooks
     --data-only           With `uninstall`: remove $COWSH_HOME, app launchers, SSH hooks, and temp files while keeping binaries
     -h, --help            Show this help
+
+ENVIRONMENT:
+    COWSH_HOME            Override state directory (default: ~/.cowsh)
+    COWSH_KERNEL          Path to custom ARM64 Linux Image
+    COWSH_INITRD          Path to custom initramfs cpio.gz
+    COWSH_BASE_URL        Override base kernel/initramfs tarball URL
+    COWSH_BASE_SHA256     Expected SHA-256 digest for COWSH_BASE_URL
+    COWSH_RELEASE_URL     Override release mirror URL for `cowsh update`
+    COWSH_UPDATE_PUBKEY   Optional PEM public key path for detached `.sig` verification on `cowsh update`
+    COWSH_VERSION         Default target version tag for `cowsh update`
+    COWSH_POOL_SIZE       Default worker pool size (1..=64)
+    COWSH_NO_POOL         Disable automatic warm pool usage when set
+    COWSH_BENCH_ITERS     Default iteration count for `cowsh bench` (1..=100000)
+    COWSH_TRACE_STARTUP   Enable startup timing trace output when set
+    COWSH_APPS_DIR        Override macOS `.app` launcher output directory
+    COWSH_BOOTSTRAP       Internal non-clobbering bootstrap flag for snapshot creation
+    COWSH_MCP_ALLOW_MOUNTS   Set to 0 to disable host mounts/copies in `cowsh mcp`
+    COWSH_MCP_ALLOWED_ROOTS  Colon-separated host directory roots allowed for `cowsh mcp` mounts/copies
+    COWSH_MCP_ALLOW_COMMIT   Set to 0 to disable `commit: true` in `cowsh_session_close`
 
 Snapshots live under $COWSH_HOME or ~/.cowsh."#
 }
@@ -3631,6 +3797,64 @@ mod tests {
         }
         assert!(parse_vec(&["apt", "install", "firefox", "--persist", "--ephemeral"]).is_err());
         assert!(parse_vec(&["apt", "install"]).is_err());
+        assert!(parse_vec(&["apt", "install", "--", "-evil"]).is_err());
         assert!(parse_vec(&["snap", "install", "firefox"]).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_flags_and_edge_cases() {
+        assert!(parse_vec(&["--net-allow", "", "-c", "true"]).is_err());
+        assert!(parse_vec(&["--net-allow", " , ", "-c", "true"]).is_err());
+        assert!(parse_vec(&["--net-allow", "a.com,", "-c", "true"]).is_err());
+        assert!(parse_vec(&["freeze", "x", "--net-allow", ""]).is_err());
+        assert!(parse_vec(&["-v", "/tmp/a:/a", "--mount", "/tmp/b:/b"]).is_err());
+        assert!(parse_vec(&["-s", "ubuntu", "--cold"]).is_err());
+        assert!(parse_vec(&["-m", "256", "-c", "true"]).is_err());
+        assert!(parse_vec(&["freeze", "b", "--from-snapshot", "a", "-m", "256"]).is_err());
+        assert!(parse_vec(&["app", "add", "xclock", "--terminal", "--gui"]).is_err());
+        assert!(parse_vec(&["app", "logs", "xclock", "--lines", "0"]).is_err());
+        assert!(parse_vec(&["diff", "a", "b", "--patch", "--stat"]).is_err());
+        assert!(parse_vec(&["diff", "a", "b", "--keep-clone"]).is_err());
+        assert!(parse_vec(&["build", "--build-arg", "=foo"]).is_err());
+        assert!(parse_vec(&["skill", "install", "--dir", ""]).is_err());
+        assert!(parse_vec(&["matrix", "-d", "alpine", "-e", "1BAD=x", "--", "true"]).is_err());
+        assert!(parse_vec(&["__pool-coordinator", "--ready-fd", "-1"]).is_err());
+        assert!(matches!(
+            parse_vec(&["app", "reset", "--help"]).unwrap(),
+            Action::Help
+        ));
+        assert!(matches!(
+            parse_vec(&["distro", "rm", "--help"]).unwrap(),
+            Action::Help
+        ));
+        assert!(matches!(
+            parse_vec(&["snapshot", "rm", "--help"]).unwrap(),
+            Action::Help
+        ));
+        assert!(matches!(
+            parse_vec(&["snapshot", "inspect", "--help"]).unwrap(),
+            Action::Help
+        ));
+        assert!(matches!(
+            parse_vec(&["snapshot", "verify", "--help"]).unwrap(),
+            Action::Help
+        ));
+        assert!(matches!(
+            parse_vec(&["shim", "rm", "--help"]).unwrap(),
+            Action::Help
+        ));
+        assert!(matches!(
+            parse_vec(&["shim", "exec", "--help"]).unwrap(),
+            Action::Help
+        ));
+
+        // Flags after positional passthrough argument in `app launch` stay passthrough.
+        match parse_vec(&["app", "launch", "mytool", "file.txt", "-v"]).unwrap() {
+            Action::AppLaunch { args, verbose, .. } => {
+                assert!(!verbose);
+                assert_eq!(args, vec!["file.txt", "-v"]);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

@@ -1,6 +1,7 @@
 use std::io;
 use std::ops::Deref;
-use std::sync::atomic::{Ordering, fence};
+use std::ptr;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering, fence};
 
 use crate::memory::GuestMemory;
 
@@ -106,7 +107,7 @@ impl RawDesc {
             .checked_add(u64::from(index) * DESC_SIZE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "virtq desc overflow"))?;
         let mut raw = [0u8; 16];
-        mem.read_at_ipa(addr, &mut raw)?;
+        read_volatile_bytes(mem, addr, &mut raw)?;
         Ok(Self {
             addr: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
             len: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
@@ -173,9 +174,14 @@ impl VirtqChain {
                 "virtqueue read buffer allocation failed",
             )
         })?;
+        out.resize(total, 0);
+        let mut off = 0usize;
         for &(addr, len) in self.readable.iter() {
-            let slice = mem.host_slice_at_ipa(addr, len as usize)?;
-            out.extend_from_slice(slice);
+            let len = len as usize;
+            if len > 0 {
+                read_volatile_bytes(mem, addr, &mut out[off..off + len])?;
+                off += len;
+            }
         }
         Ok(())
     }
@@ -203,7 +209,8 @@ impl VirtqChain {
                 let seg_rem = (dst_len as usize) - seg_off;
                 let chunk = (src.len() - src_off).min(seg_rem);
                 if chunk > 0 {
-                    mem.write_dma_relaxed_at_ipa(
+                    write_volatile_bytes(
+                        mem,
                         dst_addr + seg_off as u64,
                         &src[src_off..src_off + chunk],
                     )?;
@@ -227,7 +234,7 @@ impl VirtqChain {
                 "virtqueue writable chain has no byte for status",
             ));
         };
-        mem.write_dma_relaxed_at_ipa(addr + u64::from(len - 1), &[value])
+        write_volatile_bytes(mem, addr + u64::from(len - 1), &[value])
     }
 }
 
@@ -280,13 +287,24 @@ impl Virtqueue {
     }
 
     pub fn restore(&mut self, state: VirtqueueState) {
-        self.num = state.num.min(self.num_max);
-        self.ready = state.ready;
-        self.desc_addr = state.desc_addr;
-        self.driver_addr = state.driver_addr;
-        self.device_addr = state.device_addr;
-        self.last_avail_idx = state.last_avail_idx;
-        self.used_idx = state.used_idx;
+        let valid_num = state.num > 0 && state.num <= self.num_max && state.num.is_power_of_two();
+        if valid_num {
+            self.num = state.num;
+            self.ready = state.ready;
+            self.desc_addr = state.desc_addr;
+            self.driver_addr = state.driver_addr;
+            self.device_addr = state.device_addr;
+            self.last_avail_idx = state.last_avail_idx;
+            self.used_idx = state.used_idx;
+        } else {
+            self.num = 0;
+            self.ready = false;
+            self.desc_addr = 0;
+            self.driver_addr = 0;
+            self.device_addr = 0;
+            self.last_avail_idx = 0;
+            self.used_idx = 0;
+        }
     }
 
     fn is_configured(&self) -> bool {
@@ -333,12 +351,23 @@ impl Virtqueue {
                 format!("virtqueue descriptor index {head_index} >= {}", self.num),
             ));
         }
-        self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
 
         let mut readable = SegList::new();
         let mut writable = SegList::new();
         let first = RawDesc::read(mem, self.desc_addr, head_index)?;
         if (first.flags & VRING_DESC_F_INDIRECT) != 0 {
+            if (first.flags & (VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "indirect virtqueue head descriptor must not set NEXT or WRITE",
+                ));
+            }
+            if !first.addr.is_multiple_of(DESC_SIZE) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "indirect virtqueue descriptor table is not 16-byte aligned",
+                ));
+            }
             let byte_len = u64::from(first.len);
             let count = byte_len / DESC_SIZE;
             if count == 0
@@ -367,6 +396,7 @@ impl Virtqueue {
             )?;
         }
 
+        self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
         Ok(Some(VirtqChain {
             head_index,
             readable,
@@ -390,14 +420,12 @@ impl Virtqueue {
         let used_idx_addr = self.device_addr.checked_add(2).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "virtqueue used idx overflow")
         })?;
-        let mut elem = [0u8; 8];
-        elem[0..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
-        elem[4..8].copy_from_slice(&len.to_le_bytes());
-        mem.write_dma_relaxed_at_ipa(elem_addr, &elem)?;
+        write_used_elem(mem, elem_addr, u32::from(head_index), len)?;
 
         fence(Ordering::Release);
-        self.used_idx = self.used_idx.wrapping_add(1);
-        mem.write_dma_relaxed_at_ipa(used_idx_addr, &self.used_idx.to_le_bytes())?;
+        let next_used = self.used_idx.wrapping_add(1);
+        write_u16_release(mem, used_idx_addr, next_used)?;
+        self.used_idx = next_used;
 
         fence(Ordering::SeqCst);
         let avail_flags = read_u16(mem, self.driver_addr)?;
@@ -431,6 +459,7 @@ fn walk_table(
     let mut steps = 0u16;
     let mut total_r = 0usize;
     let mut total_w = 0usize;
+    let mut seen_write = false;
     loop {
         if idx >= table_num || steps >= table_num {
             return Err(io::Error::new(
@@ -454,6 +483,7 @@ fn walk_table(
         })?;
         mem.validate_ipa_range(desc.addr, len)?;
         if (desc.flags & VRING_DESC_F_WRITE) != 0 {
+            seen_write = true;
             total_w = total_w.checked_add(len).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "virtqueue write len overflow")
             })?;
@@ -465,6 +495,12 @@ fn walk_table(
             }
             writable.push((desc.addr, desc.len));
         } else {
+            if seen_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "readable virtqueue descriptor after writable descriptor",
+                ));
+            }
             total_r = total_r.checked_add(len).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "virtqueue read len overflow")
             })?;
@@ -484,10 +520,84 @@ fn walk_table(
     Ok(())
 }
 
+fn read_volatile_bytes(mem: &GuestMemory, ipa: u64, out: &mut [u8]) -> io::Result<()> {
+    let src = mem.host_mut_ptr_at_ipa(ipa, out.len())?.cast_const();
+    let mut i = 0usize;
+    let total = out.len();
+    while i < total && !((src as usize + i).is_multiple_of(8)) {
+        out[i] = unsafe { ptr::read_volatile(src.add(i)) };
+        i += 1;
+    }
+    while i + 8 <= total {
+        let word = unsafe { ptr::read_volatile(src.add(i).cast::<u64>()) };
+        out[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+        i += 8;
+    }
+    while i < total {
+        out[i] = unsafe { ptr::read_volatile(src.add(i)) };
+        i += 1;
+    }
+    Ok(())
+}
+
+fn write_volatile_bytes(mem: &GuestMemory, ipa: u64, data: &[u8]) -> io::Result<()> {
+    let dst = mem.host_mut_ptr_at_ipa(ipa, data.len())?;
+    let mut i = 0usize;
+    let total = data.len();
+    while i < total && !((dst as usize + i).is_multiple_of(8)) {
+        unsafe { ptr::write_volatile(dst.add(i), data[i]) };
+        i += 1;
+    }
+    while i + 8 <= total {
+        let word = u64::from_ne_bytes(data[i..i + 8].try_into().unwrap());
+        unsafe { ptr::write_volatile(dst.add(i).cast::<u64>(), word) };
+        i += 8;
+    }
+    while i < total {
+        unsafe { ptr::write_volatile(dst.add(i), data[i]) };
+        i += 1;
+    }
+    Ok(())
+}
+
 fn read_u16(mem: &GuestMemory, ipa: u64) -> io::Result<u16> {
-    let mut raw = [0u8; 2];
-    mem.read_at_ipa(ipa, &mut raw)?;
-    Ok(u16::from_le_bytes(raw))
+    let ptr = mem.host_mut_ptr_at_ipa(ipa, 2)?;
+    if !(ptr as usize).is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "virtqueue ring u16 address is misaligned",
+        ));
+    }
+    let val = unsafe { AtomicU16::from_ptr(ptr.cast()) }.load(Ordering::Acquire);
+    Ok(u16::from_le(val))
+}
+
+fn write_u16_release(mem: &GuestMemory, ipa: u64, value: u16) -> io::Result<()> {
+    let ptr = mem.host_mut_ptr_at_ipa(ipa, 2)?;
+    if !(ptr as usize).is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "virtqueue ring u16 address is misaligned",
+        ));
+    }
+    unsafe { AtomicU16::from_ptr(ptr.cast()) }.store(value.to_le(), Ordering::Release);
+    Ok(())
+}
+
+fn write_used_elem(mem: &GuestMemory, ipa: u64, id: u32, len: u32) -> io::Result<()> {
+    let ptr = mem.host_mut_ptr_at_ipa(ipa, 8)?;
+    if (ptr as usize).is_multiple_of(4) {
+        unsafe {
+            AtomicU32::from_ptr(ptr.cast()).store(id.to_le(), Ordering::Relaxed);
+            AtomicU32::from_ptr(ptr.add(4).cast()).store(len.to_le(), Ordering::Relaxed);
+        }
+        Ok(())
+    } else {
+        let mut elem = [0u8; 8];
+        elem[0..4].copy_from_slice(&id.to_le_bytes());
+        elem[4..8].copy_from_slice(&len.to_le_bytes());
+        write_volatile_bytes(mem, ipa, &elem)
+    }
 }
 
 #[cfg(test)]
@@ -633,5 +743,76 @@ mod tests {
             vq.push_used(&mem, 0, 0).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn enforces_indirect_flags_alignment_order_and_restore_validation() {
+        let mut mem = GuestMemory::allocate_anonymous(RAM_BASE, 1024 * 1024).unwrap();
+        let desc_addr = RAM_BASE + 0x1_0000;
+        let driver_addr = RAM_BASE + 0x1_1000;
+        let device_addr = RAM_BASE + 0x1_2000;
+        let ind_addr = RAM_BASE + 0x2_0000;
+
+        let mut vq = Virtqueue::new(8);
+        vq.num = 8;
+        vq.ready = true;
+        vq.desc_addr = desc_addr;
+        vq.driver_addr = driver_addr;
+        vq.device_addr = device_addr;
+
+        // 1. Indirect head with F_NEXT must fail without advancing last_avail_idx.
+        let mut d0 = [0u8; 16];
+        d0[0..8].copy_from_slice(&ind_addr.to_le_bytes());
+        d0[8..12].copy_from_slice(&16u32.to_le_bytes());
+        d0[12..14].copy_from_slice(&(VRING_DESC_F_INDIRECT | VRING_DESC_F_NEXT).to_le_bytes());
+        mem.write_at_ipa(desc_addr, &d0).unwrap();
+        mem.write_at_ipa(driver_addr + 2, &1u16.to_le_bytes())
+            .unwrap();
+        mem.write_at_ipa(driver_addr + 4, &0u16.to_le_bytes())
+            .unwrap();
+        assert!(vq.pop_avail(&mem).is_err());
+        assert_eq!(vq.last_avail_idx, 0);
+
+        // 2. Indirect head with F_WRITE must fail.
+        d0[12..14].copy_from_slice(&(VRING_DESC_F_INDIRECT | VRING_DESC_F_WRITE).to_le_bytes());
+        mem.write_at_ipa(desc_addr, &d0).unwrap();
+        assert!(vq.pop_avail(&mem).is_err());
+        assert_eq!(vq.last_avail_idx, 0);
+
+        // 3. Misaligned indirect table address must fail.
+        d0[0..8].copy_from_slice(&(ind_addr + 8).to_le_bytes());
+        d0[12..14].copy_from_slice(&VRING_DESC_F_INDIRECT.to_le_bytes());
+        mem.write_at_ipa(desc_addr, &d0).unwrap();
+        assert!(vq.pop_avail(&mem).is_err());
+        assert_eq!(vq.last_avail_idx, 0);
+
+        // 4. Readable descriptor after writable descriptor must fail without advancing last_avail_idx.
+        let mut w_desc = [0u8; 16];
+        w_desc[0..8].copy_from_slice(&(RAM_BASE + 0x3_0000).to_le_bytes());
+        w_desc[8..12].copy_from_slice(&16u32.to_le_bytes());
+        w_desc[12..14].copy_from_slice(&(VRING_DESC_F_WRITE | VRING_DESC_F_NEXT).to_le_bytes());
+        w_desc[14..16].copy_from_slice(&1u16.to_le_bytes());
+        let mut r_desc = [0u8; 16];
+        r_desc[0..8].copy_from_slice(&(RAM_BASE + 0x3_1000).to_le_bytes());
+        r_desc[8..12].copy_from_slice(&16u32.to_le_bytes());
+        mem.write_at_ipa(desc_addr, &w_desc).unwrap();
+        mem.write_at_ipa(desc_addr + 16, &r_desc).unwrap();
+        assert!(vq.pop_avail(&mem).is_err());
+        assert_eq!(vq.last_avail_idx, 0);
+
+        // 5. restore() disables queue when num is invalid (0, non-power-of-two, > num_max).
+        for bad_num in [0u16, 3u16, 16u16] {
+            vq.restore(VirtqueueState {
+                num: bad_num,
+                ready: true,
+                desc_addr,
+                driver_addr,
+                device_addr,
+                last_avail_idx: 2,
+                used_idx: 1,
+            });
+            assert!(!vq.ready);
+            assert_eq!(vq.num, 0);
+        }
     }
 }

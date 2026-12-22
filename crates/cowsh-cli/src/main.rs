@@ -6,9 +6,11 @@ mod tty;
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            if is_missing_hypervisor_entitlement(&error.to_string())
+            if is_missing_hypervisor_entitlement(&*error)
                 && std::env::var_os("COWSH_RESIGNED").is_none()
             {
                 try_self_sign_and_reexec();
@@ -48,8 +50,41 @@ fn main() -> ExitCode {
     }
 }
 
-fn is_missing_hypervisor_entitlement(msg: &str) -> bool {
-    msg.contains("HV_DENIED") || msg.contains("com.apple.security.hypervisor")
+fn is_missing_hypervisor_entitlement(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = cur {
+        if let Some(hv) = err.downcast_ref::<cowsh_hv::HvError>() {
+            return hv.is_denied();
+        }
+        if let Some(io_err) = err.downcast_ref::<io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(hv) = inner.downcast_ref::<cowsh_hv::HvError>()
+        {
+            return hv.is_denied();
+        }
+        cur = err.source();
+    }
+    false
+}
+
+fn is_unsigned_or_adhoc(exe: &Path) -> bool {
+    let Ok(out) = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(exe)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if text.contains("TeamIdentifier=") && !text.contains("TeamIdentifier=not set") {
+        return false;
+    }
+    text.contains("code object is not signed at all") || text.contains("Signature=adhoc")
 }
 
 /// Automatically applies the ad-hoc macOS `com.apple.security.hypervisor` entitlement
@@ -63,15 +98,33 @@ fn try_self_sign_and_reexec() {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
+        if !is_unsigned_or_adhoc(&exe) {
+            return;
+        }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let plist = std::env::temp_dir().join(format!(
-            "cowsh-entitlements-{}-{nanos}.plist",
-            std::process::id()
-        ));
-        if fs::write(&plist, self_manage::ENTITLEMENTS_PLIST).is_err() {
+        let dir =
+            std::env::temp_dir().join(format!("cowsh-entitlements-{}-{nanos}", std::process::id()));
+        if DirBuilder::new()
+            .recursive(false)
+            .mode(0o700)
+            .create(&dir)
+            .is_err()
+        {
+            return;
+        }
+        let plist = dir.join("entitlements.plist");
+        let write_ok = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&plist)
+            .and_then(|mut f| f.write_all(self_manage::ENTITLEMENTS_PLIST.as_bytes()))
+            .is_ok();
+        if !write_ok {
+            let _ = fs::remove_dir_all(&dir);
             return;
         }
         let status = Command::new("/usr/bin/codesign")
@@ -81,7 +134,7 @@ fn try_self_sign_and_reexec() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = fs::remove_file(&plist);
+        let _ = fs::remove_dir_all(&dir);
         if !matches!(status, Ok(s) if s.success()) {
             return;
         }
@@ -708,13 +761,74 @@ fn ram_bytes_from_mb(memory_mb: usize) -> io::Result<usize> {
     Ok(ram_size)
 }
 
+fn normalize_exit_code(code: i32) -> u8 {
+    if code < 0 {
+        if (-127..=-2).contains(&code) {
+            (128 + (-code)) as u8
+        } else {
+            1
+        }
+    } else {
+        code.min(255) as u8
+    }
+}
+
+fn normalize_guest_path(raw: &str) -> io::Result<String> {
+    if raw.is_empty() || !raw.starts_with('/') || raw.contains('\0') {
+        return Err(invalid_input(format!(
+            "guest path `{raw}` must be an absolute Linux path"
+        )));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn validate_volume_guest_path(raw: &str) -> io::Result<String> {
+    let norm = normalize_guest_path(raw)?;
+    const FORBIDDEN: &[&str] = &["/", "/proc", "/sys", "/dev", "/etc", "/bin", "/usr", "/lib"];
+    if FORBIDDEN
+        .iter()
+        .any(|p| norm == *p || (*p != "/" && norm.starts_with(&format!("{p}/"))))
+    {
+        return Err(invalid_input(format!(
+            "refusing to mount volume onto critical guest system path `{norm}`"
+        )));
+    }
+    Ok(norm)
+}
+
 fn resolve_base_images(store: &Store) -> io::Result<(PathBuf, PathBuf)> {
+    let env_kernel = std::env::var_os("COWSH_KERNEL").filter(|v| !v.is_empty());
+    let env_initrd = std::env::var_os("COWSH_INITRD").filter(|v| !v.is_empty());
     let kernel = find_kernel(store);
     let initrd = find_initrd(store);
-    let using_store_kernel =
-        std::env::var_os("COWSH_KERNEL").is_none() && kernel == store.kernel_default();
-    let using_store_initrd =
-        std::env::var_os("COWSH_INITRD").is_none() && initrd == store.initrd_default();
+    if env_kernel.is_some() && !kernel.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("COWSH_KERNEL not found at `{}`", kernel.display()),
+        ));
+    }
+    if env_initrd.is_some() && !initrd.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("COWSH_INITRD not found at `{}`", initrd.display()),
+        ));
+    }
+    let using_store_kernel = env_kernel.is_none() && kernel == store.kernel_default();
+    let using_store_initrd = env_initrd.is_none() && initrd == store.initrd_default();
     if using_store_kernel && using_store_initrd {
         return fetch::ensure_base_images(store);
     }
@@ -819,19 +933,21 @@ fn freeze(
 
     let warm_mode = from_running || from_snapshot.is_some();
     let net_policy = NetPolicy::from_allowlist(&net_allow)?;
-    let mut term = if warm_mode {
-        Some(TerminalSession::start(command.is_none())?)
-    } else {
-        None
-    };
+    let net_active = net || !publish.is_empty() || !net_allow.is_empty();
+    let timeout = timeout_secs.map(Duration::from_secs_f64);
+    let interactive = command.is_none();
+    let mut term: Option<TerminalSession> = None;
 
-    let warm_setup = if let Some(ref t) = term {
-        let mode = if command.is_none() {
+    let mut _oci_tmp_guard = TempFilesGuard::default();
+    let result = if let Some(ref base_name) = from_snapshot {
+        ensure_snapshot(base_name, &store).map_err(|e| io::Error::other(e.to_string()))?;
+        let base_dir = store.snapshot(base_name)?;
+        let t = TerminalSession::start(interactive)?;
+        let mode = if interactive {
             WakeMode::WarmSetupInteractive
         } else {
             WakeMode::WarmSetupExec
         };
-        let net_active = net || !publish.is_empty() || !net_allow.is_empty();
         let wake = make_wake_packet_with_net(
             mode,
             net_active,
@@ -839,8 +955,7 @@ fn freeze(
             t.rows,
             t.cols,
         )?;
-        let timeout = timeout_secs.map(Duration::from_secs_f64);
-        Some(WarmFreezeSetup {
+        let setup = WarmFreezeSetup {
             wake,
             io: RunIo {
                 stdout: Box::new(io::stdout()),
@@ -860,17 +975,9 @@ fn freeze(
             },
             publish,
             net_policy,
-        })
-    } else {
-        None
-    };
-
-    let mut _oci_tmp_guard = TempFilesGuard::default();
-    let result = if let Some(ref base_name) = from_snapshot {
-        ensure_snapshot(base_name, &store).map_err(|e| io::Error::other(e.to_string()))?;
-        let base_dir = store.snapshot(base_name)?;
+        };
+        term = Some(t);
         eprintln!("Warming snapshot `{name}` from `{base_name}`...");
-        let setup = warm_setup.expect("warm_setup initialized for from_snapshot");
         freeze_from_snapshot(&base_dir, &dir, setup, if_exists)
     } else {
         let freeze_disk = if let Some(ref img_ref) = image {
@@ -937,13 +1044,53 @@ fn freeze(
             ));
         }
         let ram_size = ram_bytes_from_mb(memory_mb)?;
+        let kernel_bytes = fs::read(&kernel)?;
+        let initrd_bytes = fs::read(&initrd)?;
+        let warm_setup = if warm_mode {
+            let t = TerminalSession::start(interactive)?;
+            let mode = if interactive {
+                WakeMode::WarmSetupInteractive
+            } else {
+                WakeMode::WarmSetupExec
+            };
+            let wake = make_wake_packet_with_net(
+                mode,
+                net_active,
+                command.unwrap_or_default(),
+                t.rows,
+                t.cols,
+            )?;
+            let setup = WarmFreezeSetup {
+                wake,
+                io: RunIo {
+                    stdout: Box::new(io::stdout()),
+                    stderr: Box::new(io::stderr()),
+                    enable_stdin: true,
+                    stdin_fd: None,
+                    cancel_fds: Vec::new(),
+                    signal_fd: Some(t.signal_fd()),
+                    resize_fd: t.resize_fd(),
+                    cold_disk: None,
+                    shared_dir: None,
+                    disk_tmp_dir: None,
+                    keep_disk: false,
+                    timeout,
+                    trace_startup: None,
+                    gui_bridge: None,
+                },
+                publish,
+                net_policy,
+            };
+            term = Some(t);
+            Some(setup)
+        } else {
+            None
+        };
         if quiet_stdout {
             eprintln!("Booting ARM64 Linux to freeze snapshot `{name}`...");
         } else {
             println!("Booting ARM64 Linux to freeze snapshot `{name}`...");
         }
-        let kernel_bytes = fs::read(&kernel)?;
-        let initrd_bytes = fs::read(&initrd)?;
         boot_and_freeze_with_options(
             &dir,
             &kernel_bytes,
@@ -1096,10 +1243,11 @@ fn run_guest(
         };
         effective_cold = true;
         effective_disk = Some(work_img);
-        if vol.guest_path != "/workspace" && vol.guest_path != "/mnt" {
-            let quoted = shell_single_quote(&vol.guest_path);
+        let norm_guest = validate_volume_guest_path(&vol.guest_path)?;
+        if norm_guest != "/workspace" && norm_guest != "/mnt" {
+            let quoted = shell_single_quote(&norm_guest);
             let link_cmd = format!(
-                "mkdir -p \"$(dirname {quoted})\" && rm -rf {quoted} && ln -s /mnt {quoted}"
+                "mkdir -p \"$(dirname {quoted})\" && if [ -L {quoted} ]; then rm -f {quoted}; elif [ -d {quoted} ]; then rmdir {quoted}; elif [ -e {quoted} ]; then printf '%s\\n' 'cowsh: volume guest path already exists' >&2; exit 1; fi && ln -s /mnt {quoted}"
             );
             if let Some(cmd) = effective_command {
                 effective_command = Some(format!("{link_cmd} && {cmd}"));
@@ -1146,6 +1294,15 @@ fn run_guest(
             g = m.guest_path
         );
     }
+    let cold_artifacts = if effective_cold {
+        let (kernel, initrd) = resolve_base_images(&store)?;
+        let ram_size = ram_bytes_from_mb(memory_mb)?;
+        let kernel_bytes = fs::read(kernel)?;
+        let initrd_bytes = fs::read(initrd)?;
+        Some((kernel_bytes, initrd_bytes, ram_size))
+    } else {
+        None
+    };
     let mut term = TerminalSession::start(interactive)?;
     let rows = term.rows;
     let cols = term.cols;
@@ -1159,166 +1316,20 @@ fn run_guest(
     let cmd_str = effective_command.unwrap_or_default();
     let timeout = timeout_secs.map(Duration::from_secs_f64);
     let preserve_disk = keep_disk || persist;
-    let result: io::Result<(i32, Option<PathBuf>)> = if effective_cold {
-        let (kernel, initrd) = resolve_base_images(&store)?;
-        let ram_size = ram_bytes_from_mb(memory_mb)?;
-        let kernel_bytes = fs::read(kernel)?;
-        let initrd_bytes = fs::read(initrd)?;
-        let cold_cmd = if !interactive && let Some(ref m) = mount {
-            cowsh_sdk::wrap_virtiofs_mount_command(&m.guest_path, m.read_only, &cmd_str)
-        } else {
-            cmd_str
-        };
-        let wake = make_wake_packet_with_flags(mode, net_active, gui, cold_cmd, rows, cols)?;
-        let signal_fd = Some(term.signal_fd());
-        let resize_fd = term.resize_fd();
-        if gui {
-            let (gui_host, gui_bridge) = cowsh_sdk::GuiHost::new()?;
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let publish_bg = publish.clone();
-            let vmm_handle =
-                thread::Builder::new()
-                    .name("cowsh-gui-vmm".into())
-                    .spawn(move || {
-                        let io_cfg = RunIo {
-                            stdout: Box::new(io::stdout()),
-                            stderr: Box::new(io::stderr()),
-                            enable_stdin: true,
-                            stdin_fd: None,
-                            cancel_fds: Vec::new(),
-                            signal_fd,
-                            resize_fd,
-                            cold_disk: effective_disk,
-                            shared_dir: mount_shared_dir,
-                            disk_tmp_dir: None,
-                            keep_disk: false,
-                            timeout,
-                            trace_startup: trace_start,
-                            gui_bridge: Some(gui_bridge),
-                        };
-                        let res = cowsh_vmm::cold_boot_and_run_with_net_policy(
-                            &kernel_bytes,
-                            Some(&initrd_bytes),
-                            ram_size,
-                            cpus,
-                            wake,
-                            io_cfg,
-                            &publish_bg,
-                            net_policy,
-                        )
-                        .map(|code| (code, None));
-                        let _ = done_tx.send(());
-                        res
-                    })?;
-            let gui_res = gui_host.run_event_loop(done_rx);
-            let vmm_res = vmm_handle
-                .join()
-                .map_err(|_| io::Error::other("GUI VMM worker thread panicked"))?;
-            gui_res.and(vmm_res)
-        } else {
-            let io_cfg = RunIo {
-                stdout: Box::new(io::stdout()),
-                stderr: Box::new(io::stderr()),
-                enable_stdin: true,
-                stdin_fd: None,
-                cancel_fds: Vec::new(),
-                signal_fd,
-                resize_fd,
-                cold_disk: effective_disk,
-                shared_dir: mount_shared_dir,
-                disk_tmp_dir: None,
-                keep_disk: false,
-                timeout,
-                trace_startup: trace_start,
-                gui_bridge: None,
+    let result: io::Result<(i32, Option<PathBuf>)> =
+        if let Some((kernel_bytes, initrd_bytes, ram_size)) = cold_artifacts {
+            let cold_cmd = if !interactive && let Some(ref m) = mount {
+                cowsh_sdk::wrap_virtiofs_mount_command(&m.guest_path, m.read_only, &cmd_str)
+            } else {
+                cmd_str
             };
-            cowsh_vmm::cold_boot_and_run_with_net_policy(
-                &kernel_bytes,
-                Some(&initrd_bytes),
-                ram_size,
-                cpus,
-                wake,
-                io_cfg,
-                &publish,
-                net_policy,
-            )
-            .map(|code| (code, None))
-        }
-    } else {
-        let dir = store.snapshot(name)?;
-        let runtime = cowsh_sdk::cowfile::read_runtime_config(&dir);
-        let mut env = cowsh_vmm::collect_safe_env();
-        if let Some(ref rt) = runtime {
-            rt.merge_env(&mut env);
-        }
-        let mut effective_cmd = if !interactive {
-            runtime
-                .as_ref()
-                .map_or_else(|| cmd_str.clone(), |rt| rt.wrap_exec_command(&cmd_str))
-        } else {
-            cmd_str
-        };
-        if !interactive && let Some(ref m) = mount {
-            effective_cmd =
-                cowsh_sdk::wrap_virtiofs_mount_command(&m.guest_path, m.read_only, &effective_cmd);
-        }
-        let use_pool = !preserve_disk
-            && !gui
-            && publish.is_empty()
-            && net_allow.is_empty()
-            && mount_shared_dir.is_none()
-            && std::env::var_os("COWSH_NO_POOL").is_none();
-        let pooled = if use_pool {
-            match pool::try_exec_with_net(
-                &store,
-                name,
-                mode,
-                &effective_cmd,
-                rows,
-                cols,
-                &env,
-                libc::STDIN_FILENO,
-                libc::STDOUT_FILENO,
-                libc::STDERR_FILENO,
-                true,
-                net,
-                Some(term.signal_fd()),
-                term.resize_fd(),
-                timeout,
-                trace_start.is_some(),
-            ) {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    let _ = term.restore();
-                    return Err(err.into());
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(outcome) = pooled {
-            if let Some(report) = outcome.trace_report {
-                eprint!("{report}");
-            }
-            if let Some(t0) = trace_start {
-                eprintln!(
-                    "  pool_client_e2e:     {:7.3} ms",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-            Ok((outcome.exit_code, None))
-        } else {
-            let mut wake =
-                make_wake_packet_with_flags(mode, net_active, gui, effective_cmd, rows, cols)?;
-            wake.env = env;
+            let wake = make_wake_packet_with_flags(mode, net_active, gui, cold_cmd, rows, cols)?;
             let signal_fd = Some(term.signal_fd());
             let resize_fd = term.resize_fd();
-            let tmp_dir = Some(store.root().join("tmp"));
-            let run_res = if gui {
+            if gui {
                 let (gui_host, gui_bridge) = cowsh_sdk::GuiHost::new()?;
                 let (done_tx, done_rx) = std::sync::mpsc::channel();
                 let publish_bg = publish.clone();
-                let dir_bg = dir.clone();
                 let vmm_handle =
                     thread::Builder::new()
                         .name("cowsh-gui-vmm".into())
@@ -1331,21 +1342,25 @@ fn run_guest(
                                 cancel_fds: Vec::new(),
                                 signal_fd,
                                 resize_fd,
-                                cold_disk: None,
+                                cold_disk: effective_disk,
                                 shared_dir: mount_shared_dir,
-                                disk_tmp_dir: tmp_dir,
-                                keep_disk: preserve_disk,
+                                disk_tmp_dir: None,
+                                keep_disk: false,
                                 timeout,
                                 trace_startup: trace_start,
                                 gui_bridge: Some(gui_bridge),
                             };
-                            let res = cowsh_vmm::thaw_and_run_with_net_policy(
-                                &dir_bg,
+                            let res = cowsh_vmm::cold_boot_and_run_with_net_policy(
+                                &kernel_bytes,
+                                Some(&initrd_bytes),
+                                ram_size,
+                                cpus,
                                 wake,
                                 io_cfg,
                                 &publish_bg,
                                 net_policy,
-                            );
+                            )
+                            .map(|code| (code, None));
                             let _ = done_tx.send(());
                             res
                         })?;
@@ -1353,7 +1368,7 @@ fn run_guest(
                 let vmm_res = vmm_handle
                     .join()
                     .map_err(|_| io::Error::other("GUI VMM worker thread panicked"))?;
-                gui_res.and(vmm_res)
+                combine_gui_vmm_results(gui_res, vmm_res)
             } else {
                 let io_cfg = RunIo {
                     stdout: Box::new(io::stdout()),
@@ -1363,37 +1378,192 @@ fn run_guest(
                     cancel_fds: Vec::new(),
                     signal_fd,
                     resize_fd,
-                    cold_disk: None,
+                    cold_disk: effective_disk,
                     shared_dir: mount_shared_dir,
-                    disk_tmp_dir: tmp_dir,
-                    keep_disk: preserve_disk,
+                    disk_tmp_dir: None,
+                    keep_disk: false,
                     timeout,
                     trace_startup: trace_start,
                     gui_bridge: None,
                 };
-                cowsh_vmm::thaw_and_run_with_net_policy(&dir, wake, io_cfg, &publish, net_policy)
+                cowsh_vmm::cold_boot_and_run_with_net_policy(
+                    &kernel_bytes,
+                    Some(&initrd_bytes),
+                    ram_size,
+                    cpus,
+                    wake,
+                    io_cfg,
+                    &publish,
+                    net_policy,
+                )
+                .map(|code| (code, None))
+            }
+        } else {
+            let dir = store.snapshot(name)?;
+            let runtime = cowsh_sdk::cowfile::read_runtime_config(&dir);
+            let mut env = cowsh_vmm::collect_safe_env();
+            if let Some(ref rt) = runtime {
+                rt.merge_env(&mut env);
+            }
+            let mut effective_cmd = if !interactive {
+                runtime
+                    .as_ref()
+                    .map_or_else(|| cmd_str.clone(), |rt| rt.wrap_exec_command(&cmd_str))
+            } else {
+                cmd_str
             };
-            run_res.and_then(|(code, preserved)| {
-                if preserve_disk && preserved.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("snapshot `{name}` does not contain a base.ext4 disk"),
-                    ));
+            if !interactive && let Some(ref m) = mount {
+                effective_cmd = cowsh_sdk::wrap_virtiofs_mount_command(
+                    &m.guest_path,
+                    m.read_only,
+                    &effective_cmd,
+                );
+            }
+            let use_pool = !preserve_disk
+                && !gui
+                && publish.is_empty()
+                && net_allow.is_empty()
+                && mount_shared_dir.is_none()
+                && std::env::var_os("COWSH_NO_POOL").is_none();
+            let pooled = if use_pool {
+                match pool::try_exec_with_net(
+                    &store,
+                    name,
+                    mode,
+                    &effective_cmd,
+                    rows,
+                    cols,
+                    &env,
+                    libc::STDIN_FILENO,
+                    libc::STDOUT_FILENO,
+                    libc::STDERR_FILENO,
+                    true,
+                    net,
+                    Some(term.signal_fd()),
+                    term.resize_fd(),
+                    timeout,
+                    trace_start.is_some(),
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        let _ = term.restore();
+                        return Err(err.into());
+                    }
                 }
-                if keep_disk && let Some(ref path) = preserved {
-                    eprintln!("Preserved CoW disk clone at {}", path.display());
+            } else {
+                None
+            };
+            if let Some(outcome) = pooled {
+                if let Some(report) = outcome.trace_report {
+                    eprint!("{report}");
                 }
-                Ok((code, preserved))
-            })
-        }
-    };
+                if let Some(t0) = trace_start {
+                    eprintln!(
+                        "  pool_client_e2e:     {:7.3} ms",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Ok((outcome.exit_code, None))
+            } else {
+                let mut wake =
+                    make_wake_packet_with_flags(mode, net_active, gui, effective_cmd, rows, cols)?;
+                wake.env = env;
+                let signal_fd = Some(term.signal_fd());
+                let resize_fd = term.resize_fd();
+                let tmp_dir = Some(store.root().join("tmp"));
+                let run_res = if gui {
+                    let (gui_host, gui_bridge) = cowsh_sdk::GuiHost::new()?;
+                    let (done_tx, done_rx) = std::sync::mpsc::channel();
+                    let publish_bg = publish.clone();
+                    let dir_bg = dir.clone();
+                    let vmm_handle =
+                        thread::Builder::new()
+                            .name("cowsh-gui-vmm".into())
+                            .spawn(move || {
+                                let io_cfg = RunIo {
+                                    stdout: Box::new(io::stdout()),
+                                    stderr: Box::new(io::stderr()),
+                                    enable_stdin: true,
+                                    stdin_fd: None,
+                                    cancel_fds: Vec::new(),
+                                    signal_fd,
+                                    resize_fd,
+                                    cold_disk: None,
+                                    shared_dir: mount_shared_dir,
+                                    disk_tmp_dir: tmp_dir,
+                                    keep_disk: preserve_disk,
+                                    timeout,
+                                    trace_startup: trace_start,
+                                    gui_bridge: Some(gui_bridge),
+                                };
+                                let res = cowsh_vmm::thaw_and_run_with_net_policy(
+                                    &dir_bg,
+                                    wake,
+                                    io_cfg,
+                                    &publish_bg,
+                                    net_policy,
+                                );
+                                let _ = done_tx.send(());
+                                res
+                            })?;
+                    let gui_res = gui_host.run_event_loop(done_rx);
+                    let vmm_res = vmm_handle
+                        .join()
+                        .map_err(|_| io::Error::other("GUI VMM worker thread panicked"))?;
+                    combine_gui_vmm_results(gui_res, vmm_res)
+                } else {
+                    let io_cfg = RunIo {
+                        stdout: Box::new(io::stdout()),
+                        stderr: Box::new(io::stderr()),
+                        enable_stdin: true,
+                        stdin_fd: None,
+                        cancel_fds: Vec::new(),
+                        signal_fd,
+                        resize_fd,
+                        cold_disk: None,
+                        shared_dir: mount_shared_dir,
+                        disk_tmp_dir: tmp_dir,
+                        keep_disk: preserve_disk,
+                        timeout,
+                        trace_startup: trace_start,
+                        gui_bridge: None,
+                    };
+                    cowsh_vmm::thaw_and_run_with_net_policy(
+                        &dir, wake, io_cfg, &publish, net_policy,
+                    )
+                };
+                run_res.and_then(|(code, preserved)| {
+                    if preserve_disk && preserved.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("snapshot `{name}` does not contain a base.ext4 disk"),
+                        ));
+                    }
+                    if keep_disk && let Some(ref path) = preserved {
+                        eprintln!("Preserved CoW disk clone at {}", path.display());
+                    }
+                    Ok((code, preserved))
+                })
+            }
+        };
     term.restore()?;
     drop(term);
     let (code, preserved_disk) = result?;
     if let Some((base_img, work_img, host_dir)) = vol_sync {
-        let report = diff_ext4(&base_img, &work_img, false)?;
+        let mut report = diff_ext4(&base_img, &work_img, false)?;
+        if code != 0 && report.deleted > 0 {
+            eprintln!(
+                "cowsh: guest exited {code}; skipping {} volume deletion(s) while syncing back to {}",
+                report.deleted,
+                host_dir.display()
+            );
+            report
+                .entries
+                .retain(|e| e.change != Ext4DiffChange::Deleted);
+            report.deleted = 0;
+        }
         if !report.entries.is_empty() {
-            let _ = apply_ext4_diff_to_host(&work_img, &report, &host_dir)?;
+            apply_ext4_diff_to_host(&work_img, &report, &host_dir)?;
         }
     }
     if persist && let Some(clone_path) = preserved_disk {
@@ -1416,7 +1586,16 @@ fn run_guest(
             eprintln!("Guest exited {code}; discarded disk changes (snapshot `{name}` unchanged)");
         }
     }
-    Ok(code.clamp(0, 255) as u8)
+    Ok(normalize_exit_code(code))
+}
+
+fn combine_gui_vmm_results<T>(gui_res: io::Result<()>, vmm_res: io::Result<T>) -> io::Result<T> {
+    match (gui_res, vmm_res) {
+        (Ok(()), Ok(v)) => Ok(v),
+        (Err(ge), Ok(_)) => Err(ge),
+        (Ok(()), Err(ve)) => Err(ve),
+        (Err(ge), Err(ve)) => Err(io::Error::other(format!("{ge}; VMM error: {ve}"))),
+    }
 }
 
 fn ensure_snapshot(name: &str, store: &Store) -> Result<(), Box<dyn std::error::Error>> {
@@ -1608,7 +1787,13 @@ fn pool_status(snapshot: Option<&str>, json_out: bool) -> Result<(), Box<dyn std
             format_mib(total_rss)
         );
     } else if json_out {
-        println!("{{\"running\":false,\"snapshot\":\"{snapshot}\"}}");
+        println!(
+            "{}",
+            serde_json::json!({
+                "running": false,
+                "snapshot": snapshot
+            })
+        );
     } else {
         println!("Pool for `{snapshot}` is not running");
     }
@@ -1645,7 +1830,7 @@ fn pool_exec(
         }
         let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
         let sig_forwarder = tty::GuestSignalForwarder::new(false, libc::STDIN_FILENO)?;
-        if let Some(outcome) = pool::try_exec(
+        let pooled = pool::try_exec(
             &store,
             snapshot,
             WakeMode::Exec,
@@ -1661,7 +1846,9 @@ fn pool_exec(
             None,
             timeout,
             trace_enabled,
-        )? {
+        )?;
+        drop(sig_forwarder);
+        if let Some(outcome) = pooled {
             if let Some(report) = outcome.trace_report {
                 eprint!("{report}");
             }
@@ -1671,7 +1858,7 @@ fn pool_exec(
                     process_start.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            return Ok(outcome.exit_code.clamp(0, 255) as u8);
+            return Ok(normalize_exit_code(outcome.exit_code));
         }
         if no_fallback {
             return Err(io::Error::new(
@@ -1711,16 +1898,37 @@ fn pool_exec(
         rt.merge_env(&mut env);
     }
     let trace_enabled = trace_startup || std::env::var_os("COWSH_TRACE_STARTUP").is_some();
-    let client = match pool::PoolClient::connect(&store, snapshot, "") {
-        Ok(c) => Some(c),
-        Err(_) if !no_fallback => None,
-        Err(err) => return Err(err.into()),
-    };
-
+    let pool_available = pool::query_status_light(&store, snapshot)?.is_some();
+    if !pool_available && no_fallback {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("pool for `{snapshot}` is unavailable (--no-fallback set)"),
+        )
+        .into());
+    }
+    let null_file = fs::File::open("/dev/null")?;
+    let sig_forwarder = tty::GuestSignalForwarder::new(false, libc::STDIN_FILENO)?;
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut overall_code = 0i32;
-    for line in stdin.lock().lines() {
-        let cmd = line?;
+    const MAX_BATCH_LINE_BYTES: usize = 1024 * 1024;
+    loop {
+        let mut buf = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_BATCH_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_BATCH_LINE_BYTES {
+            return Err(invalid_input(format!(
+                "batch command line exceeds maximum length of {MAX_BATCH_LINE_BYTES} bytes"
+            ))
+            .into());
+        }
+        let cmd = String::from_utf8(buf).map_err(|e| invalid_input(e.to_string()))?;
+        let cmd = cmd.trim_end_matches(&['\r', '\n'][..]).to_owned();
         if cmd.trim().is_empty() {
             continue;
         }
@@ -1728,14 +1936,21 @@ fn pool_exec(
             .as_ref()
             .map_or_else(|| cmd.clone(), |rt| rt.wrap_exec_command(&cmd));
         let cmd_start = Instant::now();
-        let code = if let Some(ref client) = client {
-            match client.exec_command(
+        let code = if pool_available {
+            match pool::try_exec(
+                &store,
+                snapshot,
+                WakeMode::Exec,
                 &effective_cmd,
+                24,
+                80,
                 &env,
-                None,
+                null_file.as_raw_fd(),
                 libc::STDOUT_FILENO,
                 libc::STDERR_FILENO,
                 false,
+                Some(sig_forwarder.signal_fd()),
+                None,
                 timeout,
                 trace_enabled,
             )? {
@@ -1768,6 +1983,7 @@ fn pool_exec(
                             stdout: Box::new(io::stdout()),
                             stderr: Box::new(io::stderr()),
                             enable_stdin: false,
+                            signal_fd: Some(sig_forwarder.signal_fd()),
                             timeout,
                             trace_startup: trace_enabled.then_some(cmd_start),
                             ..RunIo::default()
@@ -1785,6 +2001,7 @@ fn pool_exec(
                     stdout: Box::new(io::stdout()),
                     stderr: Box::new(io::stderr()),
                     enable_stdin: false,
+                    signal_fd: Some(sig_forwarder.signal_fd()),
                     timeout,
                     trace_startup: trace_enabled.then_some(cmd_start),
                     ..RunIo::default()
@@ -1795,7 +2012,7 @@ fn pool_exec(
             overall_code = code;
         }
     }
-    Ok(overall_code.clamp(0, 255) as u8)
+    Ok(normalize_exit_code(overall_code))
 }
 
 fn pool_stop(snapshot: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1821,6 +2038,28 @@ fn host_command_value(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+fn metadata_path_for(raw_csv: &Path) -> Option<PathBuf> {
+    if raw_csv == Path::new("/dev/null") {
+        return None;
+    }
+    if let Ok(meta) = fs::metadata(raw_csv)
+        && !meta.is_file()
+    {
+        return None;
+    }
+    raw_csv
+        .file_name()
+        .map(|_| raw_csv.with_extension("metadata.json"))
+}
+
+fn safe_ratio(num: f64, den: f64) -> f64 {
+    if den > 0.0 && den.is_finite() {
+        num / den
+    } else {
+        0.0
+    }
+}
+
 fn write_benchmark_metadata(
     raw_csv: &std::path::Path,
     default_snapshot: &std::path::Path,
@@ -1829,6 +2068,9 @@ fn write_benchmark_metadata(
     pool_size: Option<usize>,
     guest_kernel: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(metadata_path) = metadata_path_for(raw_csv) else {
+        return Ok(());
+    };
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(default_snapshot.join("manifest.json"))?)?;
     let guest_ram_bytes = manifest["ram_size"].as_u64();
@@ -1857,7 +2099,6 @@ fn write_benchmark_metadata(
         },
         "raw_samples": raw_csv.file_name().map(|name| name.to_string_lossy()),
     });
-    let metadata_path = raw_csv.with_extension("metadata.json");
     fs::write(metadata_path, serde_json::to_vec_pretty(&metadata)?)?;
     Ok(())
 }
@@ -1867,6 +2108,9 @@ fn bench(
     include_pool: bool,
     raw_csv: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if iterations == 0 || iterations > 100_000 {
+        return Err(invalid_input("benchmark iterations must be between 1 and 100000").into());
+    }
     let store = Store::open()?;
     let _ = resolve_base_images(&store)?;
     ensure_snapshot("default", &store)?;
@@ -1937,7 +2181,7 @@ fn bench(
     print_benchmark("CoW thaw", &mut thaw_ms);
     println!(
         "Median speedup (CoW thaw vs cold): {:.1}x",
-        median(&cold_ms) / median(&thaw_ms)
+        safe_ratio(median(&cold_ms), median(&thaw_ms))
     );
 
     let mut benchmark_pool_size = None;
@@ -1949,11 +2193,20 @@ fn bench(
             active: false,
         };
         if !already_running {
-            let pool_size = std::env::var("COWSH_POOL_SIZE")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| (1..=pool::MAX_POOL_SIZE).contains(&n))
-                .unwrap_or(pool::DEFAULT_POOL_SIZE);
+            let pool_size = match std::env::var("COWSH_POOL_SIZE") {
+                Ok(v) if !v.trim().is_empty() => v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| (1..=pool::MAX_POOL_SIZE).contains(&n))
+                    .ok_or_else(|| {
+                        invalid_input(format!(
+                            "invalid COWSH_POOL_SIZE `{v}`; expected 1..={}",
+                            pool::MAX_POOL_SIZE
+                        ))
+                    })?,
+                _ => pool::DEFAULT_POOL_SIZE,
+            };
             pool::start_daemon(&store, "default", pool_size)?;
             _pool_guard.active = true;
         }
@@ -2036,8 +2289,8 @@ fn bench(
         print_benchmark("Pool (direct socket)", &mut pool_direct_ms);
         println!(
             "Direct pool hits: {direct_hits}/{iterations}; median speedup vs cold: CLI {:.1}x, direct {:.1}x",
-            median(&cold_ms) / median(&pool_cli_ms),
-            median(&cold_ms) / median(&pool_direct_ms),
+            safe_ratio(median(&cold_ms), median(&pool_cli_ms)),
+            safe_ratio(median(&cold_ms), median(&pool_direct_ms)),
         );
     }
     if let (Some(raw_csv), Some(writer)) = (raw_csv, raw_writer.as_mut()) {
@@ -2050,11 +2303,15 @@ fn bench(
             benchmark_pool_size,
             guest_kernel,
         )?;
-        println!(
-            "Raw samples: {}; run metadata: {}",
-            raw_csv.display(),
-            raw_csv.with_extension("metadata.json").display()
-        );
+        if let Some(meta_path) = metadata_path_for(raw_csv) {
+            println!(
+                "Raw samples: {}; run metadata: {}",
+                raw_csv.display(),
+                meta_path.display()
+            );
+        } else {
+            println!("Raw samples: {}", raw_csv.display());
+        }
     }
     Ok(())
 }
@@ -2107,6 +2364,9 @@ fn optional_percentile(values: &[f64], pct: usize) -> Option<f64> {
 }
 
 fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if iterations == 0 || iterations > 100_000 {
+        return Err(invalid_input("benchmark iterations must be between 1 and 100000").into());
+    }
     let store = Store::open()?;
     if pool::query_status(&store, "default")?.is_some() {
         return Err(invalid_input(
@@ -2114,28 +2374,7 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
         )
         .into());
     }
-    let (kernel, initrd) = resolve_base_images(&store)?;
-    let default_snapshot = store.snapshot("default")?;
-    if !default_snapshot.join("manifest.json").is_file() {
-        freeze(
-            "default",
-            Some(kernel),
-            Some(initrd),
-            None,
-            None,
-            None,
-            128,
-            1,
-            false,
-            false,
-            None,
-            None,
-            false,
-            Vec::new(),
-            Vec::new(),
-            None,
-        )?;
-    }
+    ensure_snapshot("default", &store)?;
     let executable = std::env::current_exe()?;
 
     println!("=== Pool Economics & Startup/Memory Footprint ===");
@@ -2277,8 +2516,8 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
                 fallbacks: fallback_count,
                 busy_rejects: after.busy_rejects.saturating_sub(before.busy_rejects),
                 worker_failures: after.worker_failures.saturating_sub(before.worker_failures),
-                combined_ops_sec: total_reqs as f64 / wall_secs,
-                pool_ops_sec: hit_count as f64 / wall_secs,
+                combined_ops_sec: safe_ratio(total_reqs as f64, wall_secs),
+                pool_ops_sec: safe_ratio(hit_count as f64, wall_secs),
                 combined_p50: median_sorted(&vals),
                 combined_p95: percentile(&vals, 95),
                 combined_p99: percentile(&vals, 99),
@@ -2311,7 +2550,7 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
         "MaxRepl(ms)"
     );
     for row in &matrix_rows {
-        let hit_pct = (row.hits as f64) * 100.0 / (row.total as f64);
+        let hit_pct = safe_ratio((row.hits as f64) * 100.0, row.total as f64);
         println!(
             "{:<5} {:<5} {:<5} {:>4}/{:<4}({:>3.0}%) {:>7.1} {:>8.1} {:>8.1} {:>8.1} {:>11.1} {:>11.1}",
             row.size,
@@ -2461,33 +2700,14 @@ fn snapshot_remove(name: &str) -> io::Result<()> {
     let store = Store::open()?;
     let _ = pool::cleanup_pool_artifacts(&store, name);
     let dir = store.snapshot(name)?;
-    let res = snapshot::remove_snapshot_dir(&dir);
-    // Also sweep any leftover atomic staging or trash directories for this snapshot.
-    if let Ok(entries) = fs::read_dir(store.snapshots()) {
-        let staging_prefix = format!(".{name}.staging-");
-        let trash_prefix = format!(".{name}.trash-");
-        let tmp_prefix = format!(".tmp-{name}-");
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            if let Some(s) = fname.to_str()
-                && (s.starts_with(&staging_prefix)
-                    || s.starts_with(&trash_prefix)
-                    || s.starts_with(&tmp_prefix))
-            {
-                let p = entry.path();
-                if p.is_dir() && !p.is_symlink() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
-    }
+    // `remove_snapshot_dir` acquires the exclusive snapshot lock and sweeps stale
+    // transaction dirs (staging/trash/tmp) while holding that lock.
+    snapshot::remove_snapshot_dir(&dir)?;
     if store.configured_default_snapshot().as_deref() == Some(name) {
         let _ = store.clear_default_snapshot();
         eprintln!("Reset default snapshot to `default`");
     }
-    res
+    Ok(())
 }
 
 fn distro_list() -> io::Result<()> {
@@ -2707,7 +2927,7 @@ fn matrix_command(
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(report.exit_code().clamp(0, 255) as u8);
+        return Ok(normalize_exit_code(report.exit_code()));
     }
 
     let target_w = report
@@ -2780,8 +3000,36 @@ fn matrix_command(
         }
     }
 
-    Ok(report.exit_code().clamp(0, 255) as u8)
+    Ok(normalize_exit_code(report.exit_code()))
 }
+
+fn validate_cowfile_bounds(cowfile: &cowsh_sdk::Cowfile) -> io::Result<()> {
+    if let Some(m) = cowfile.memory_mb {
+        if m == 0 || m > 16 * 1024 {
+            return Err(invalid_input(format!(
+                "Cowfile MEMORY `{m}` MiB must be between 1 and 16384"
+            )));
+        }
+        let _ = ram_bytes_from_mb(m)?;
+    }
+    if let Some(c) = cowfile.cpus
+        && (c == 0 || c > 8)
+    {
+        return Err(invalid_input(format!(
+            "Cowfile CPUS `{c}` must be between 1 and 8"
+        )));
+    }
+    if let Some(d) = cowfile.disk_size_mb
+        && (d == 0 || d > 64 * 1024)
+    {
+        return Err(invalid_input(format!(
+            "Cowfile DISK `{d}` MiB must be between 1 and 65536"
+        )));
+    }
+    Ok(())
+}
+
+static NEXT_BUILD_STAGE_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 #[allow(clippy::too_many_arguments)]
 fn build_command(
@@ -2818,9 +3066,11 @@ fn build_command(
         })?,
     };
     let cowfile = cowsh_sdk::Cowfile::from_file(&cowfile_path, &build_args)?;
+    validate_cowfile_bounds(&cowfile)?;
     let target_name = cowfile.resolve_target_name(tag.as_deref(), &context)?;
     let build_hash = cowfile.compute_build_hash(&context)?;
-    let short_hash = &build_hash[..12];
+    let short_hash = &build_hash[..build_hash.len().min(12)];
+    let expected_runtime = cowfile.runtime_config();
 
     let store = Store::open()?;
     store.ensure()?;
@@ -2831,6 +3081,8 @@ fn build_command(
         && snap_dir.join("manifest.json").is_file()
         && cowsh_sdk::cowfile::read_cached_build_hash(&snap_dir).as_deref()
             == Some(build_hash.as_str())
+        && cowsh_sdk::cowfile::read_runtime_config(&snap_dir).unwrap_or_default()
+            == expected_runtime
         && matches!(
             inspect_snapshot_compat(&snap_dir, None, false),
             SnapshotCompatStatus::Ready(_)
@@ -2852,7 +3104,15 @@ fn build_command(
         let stage_target = if is_final {
             target_name.clone()
         } else {
-            format!("cowsh-stage-{}-{stage_idx}", std::process::id())
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = NEXT_BUILD_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!(
+                "cowsh-stage-{}-{nanos}-{seq}-{stage_idx}",
+                std::process::id()
+            )
         };
         let stage_snap_dir = store.snapshot(&stage_target)?;
         if !is_final {
@@ -3013,7 +3273,8 @@ fn build_command(
     }
 
     cowsh_sdk::cowfile::write_cached_build_hash(&snap_dir, &build_hash)?;
-    cowsh_sdk::cowfile::write_runtime_config(&snap_dir, &cowfile.runtime_config())?;
+    cowsh_sdk::cowfile::write_runtime_config(&snap_dir, &expected_runtime)?;
+    let _ = pool::reload_if_running(&store, &target_name);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     println!("Built snapshot `{target_name}` in {elapsed_ms:.0} ms (hash {short_hash})");
     Ok(())
@@ -3175,12 +3436,66 @@ fn snapshot_commit(
     let (kernel, initrd) = resolve_base_images(&store)?;
     let sdk = Cowsh::with_home(store.root());
     let manifest = sdk.commit_disk(name, clone, keep_clone, Some(&kernel), Some(&initrd))?;
+    let _ = pool::reload_if_running(&store, name);
     println!(
         "Committed {} into snapshot `{name}` (base.ext4 SHA-256: {})",
         clone.display(),
         manifest.disk_sha256.as_deref().unwrap_or("-")
     );
     Ok(())
+}
+
+fn check_store_health(root: &Path) -> Result<(u64, String), Box<dyn std::error::Error>> {
+    let mut probe_dir = root;
+    while !probe_dir.exists() {
+        let Some(parent) = probe_dir.parent() else {
+            return Err(invalid_input(format!(
+                "cowsh home `{}` has no existing ancestor directory",
+                root.display()
+            ))
+            .into());
+        };
+        probe_dir = parent;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe = probe_dir.join(format!(
+        ".cowsh-doctor-write-{}-{nanos}",
+        std::process::id()
+    ));
+    let f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&probe)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cowsh home `{}` is not writable: {e}", probe_dir.display()),
+            )
+        })?;
+    drop(f);
+    let _ = fs::remove_file(&probe);
+
+    let c_path = CString::new(probe_dir.as_os_str().as_bytes())
+        .map_err(|_| invalid_input("cowsh home path contains NUL"))?;
+    let mut vfs: libc::statvfs = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
+    let free_bytes = if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } == 0 {
+        u64::from(vfs.f_bavail).saturating_mul(vfs.f_frsize)
+    } else {
+        return Err(io::Error::last_os_error().into());
+    };
+    let mut sfs: libc::statfs = unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
+    let fs_name = if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } == 0 {
+        unsafe { std::ffi::CStr::from_ptr(sfs.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    Ok((free_bytes, fs_name))
 }
 
 fn doctor() -> Result<(), Box<dyn std::error::Error>> {
@@ -3208,13 +3523,25 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
     }
     cowsh_hv::probe_hypervisor()?;
     let store = Store::open()?;
+    let mut fatal_errors: Vec<String> = Vec::new();
     println!("macOS {version} on Apple Silicon");
     println!("Hypervisor.framework entitlement: available");
+
+    let env_kernel = std::env::var_os("COWSH_KERNEL").filter(|v| !v.is_empty());
+    let env_initrd = std::env::var_os("COWSH_INITRD").filter(|v| !v.is_empty());
     let kernel = find_kernel(&store);
     let initrd = find_initrd(&store);
-    if kernel.is_file() && initrd.is_file() {
-        let using_store_default = std::env::var_os("COWSH_KERNEL").is_none()
-            && std::env::var_os("COWSH_INITRD").is_none()
+    if env_kernel.is_some() && !kernel.is_file() {
+        let msg = format!("custom COWSH_KERNEL missing at {}", kernel.display());
+        println!("base kernel/initramfs: ERROR ({msg})");
+        fatal_errors.push(msg);
+    } else if env_initrd.is_some() && !initrd.is_file() {
+        let msg = format!("custom COWSH_INITRD missing at {}", initrd.display());
+        println!("base kernel/initramfs: ERROR ({msg})");
+        fatal_errors.push(msg);
+    } else if kernel.is_file() && initrd.is_file() {
+        let using_store_default = env_kernel.is_none()
+            && env_initrd.is_none()
             && kernel == store.kernel_default()
             && initrd == store.initrd_default();
         if using_store_default && !fetch::is_cached_base_up_to_date(&store) {
@@ -3233,6 +3560,7 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("base kernel/initramfs: not cached yet (will auto-download on first run)");
     }
+
     let default_dir = store.snapshot("default")?;
     let expected_gic = cowsh_hv::Gic::parameters()
         .ok()
@@ -3259,42 +3587,106 @@ fn doctor() -> Result<(), Box<dyn std::error::Error>> {
             reason,
             can_auto_upgrade: false,
         } => {
-            println!(
-                "default snapshot: incompatible ({reason}; rebuild with `cowsh freeze default --force`)"
+            let msg = format!(
+                "default snapshot incompatible ({reason}; rebuild with `cowsh freeze default --force`)"
             );
+            println!("default snapshot: ERROR ({msg})");
+            fatal_errors.push(msg);
         }
     }
     if let Some(custom) = store.configured_default_snapshot() {
-        println!("active default snapshot: {custom}");
+        let custom_dir = store.snapshot(&custom)?;
+        match inspect_snapshot_compat(&custom_dir, expected_gic.as_ref(), false) {
+            SnapshotCompatStatus::Ready(manifest) => {
+                println!(
+                    "active default snapshot: {custom} (ready, format v{}, cowsh {})",
+                    manifest.format_version, manifest.vmm_version
+                );
+            }
+            SnapshotCompatStatus::Missing => {
+                let msg = format!("active default snapshot `{custom}` is missing");
+                println!("active default snapshot: ERROR ({msg})");
+                fatal_errors.push(msg);
+            }
+            SnapshotCompatStatus::Incompatible { reason, .. } => {
+                let msg = format!("active default snapshot `{custom}` is incompatible ({reason})");
+                println!("active default snapshot: ERROR ({msg})");
+                fatal_errors.push(msg);
+            }
+        }
     }
-    println!("cowsh home: {}", store.root().display());
+    match check_store_health(store.root()) {
+        Ok((free_bytes, fs_name)) => {
+            let free_mib = format_mib(free_bytes);
+            if !fs_name.eq_ignore_ascii_case("apfs") {
+                println!(
+                    "cowsh home: {} (writable, {free_mib:.0} MiB free, filesystem: {fs_name} — APFS recommended for CoW clonefile)",
+                    store.root().display()
+                );
+            } else {
+                println!(
+                    "cowsh home: {} (writable, {free_mib:.0} MiB free, {fs_name})",
+                    store.root().display()
+                );
+            }
+            if free_bytes < 256 * 1024 * 1024 {
+                let msg = format!(
+                    "low free disk space under {} ({free_mib:.0} MiB free; recommend >= 256 MiB)",
+                    store.root().display()
+                );
+                println!("disk space: WARNING ({msg})");
+                fatal_errors.push(msg);
+            }
+        }
+        Err(err) => {
+            println!("cowsh home: {} (ERROR: {err})", store.root().display());
+            fatal_errors.push(err.to_string());
+        }
+    }
+    if !fatal_errors.is_empty() {
+        return Err(io::Error::other(fatal_errors.join("; ")).into());
+    }
     Ok(())
 }
 
 fn find_kernel(store: &Store) -> PathBuf {
-    candidate_path(
-        "COWSH_KERNEL",
-        [
-            store.kernel_default(),
-            PathBuf::from("build/Image"),
-            repo_root().join("build/Image"),
-        ],
-    )
+    #[cfg(debug_assertions)]
+    {
+        candidate_path(
+            "COWSH_KERNEL",
+            [
+                store.kernel_default(),
+                PathBuf::from("build/Image"),
+                repo_root().join("build/Image"),
+            ],
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        candidate_path("COWSH_KERNEL", [store.kernel_default()])
+    }
 }
 
 fn find_initrd(store: &Store) -> PathBuf {
-    candidate_path(
-        "COWSH_INITRD",
-        [
-            store.initrd_default(),
-            PathBuf::from("build/initramfs.cpio.gz"),
-            repo_root().join("build/initramfs.cpio.gz"),
-        ],
-    )
+    #[cfg(debug_assertions)]
+    {
+        candidate_path(
+            "COWSH_INITRD",
+            [
+                store.initrd_default(),
+                PathBuf::from("build/initramfs.cpio.gz"),
+                repo_root().join("build/initramfs.cpio.gz"),
+            ],
+        )
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        candidate_path("COWSH_INITRD", [store.initrd_default()])
+    }
 }
 
 fn candidate_path<const N: usize>(env_key: &str, candidates: [PathBuf; N]) -> PathBuf {
-    if let Some(path) = std::env::var_os(env_key) {
+    if let Some(path) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
         return PathBuf::from(path);
     }
     candidates
@@ -3304,6 +3696,7 @@ fn candidate_path<const N: usize>(env_key: &str, candidates: [PathBuf; N]) -> Pa
         .unwrap_or_else(|| candidates[0].clone())
 }
 
+#[cfg(debug_assertions)]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -3447,6 +3840,51 @@ fn shims_dir_on_path(shims_dir: &Path) -> bool {
     std::env::split_paths(&path_var).any(|p| p == shims_dir)
 }
 
+struct ChildKillGuard {
+    child: Option<std::process::Child>,
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn probe_ssh_banner(addr: std::net::SocketAddr) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let mut buf = [0u8; 64];
+    matches!(stream.read(&mut buf), Ok(n) if n >= 4 && buf[..n].starts_with(b"SSH-"))
+}
+
+fn is_ide_session_pid(pid: u32, session_name: &str) -> bool {
+    if !cowsh_sdk::ide::is_session_running(pid) {
+        return false;
+    }
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let cmdline = String::from_utf8_lossy(&out.stdout);
+    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let has_name = tokens
+        .windows(2)
+        .any(|w| w[0] == "--name" && w[1] == session_name)
+        || tokens
+            .iter()
+            .any(|t| t.strip_prefix("--name=") == Some(session_name));
+    tokens.contains(&"ide") && tokens.contains(&"--foreground") && has_name
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ide_up(
     host_path: PathBuf,
@@ -3561,8 +3999,9 @@ fn ide_up(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
     let pid = child.id();
+    let mut guard = ChildKillGuard { child: Some(child) };
 
     let host_alias = cowsh_sdk::ide::ssh_host_alias(&session_name);
     let session = cowsh_sdk::IdeSession {
@@ -3578,14 +4017,19 @@ fn ide_up(
         key_path,
         log_path: log_path.clone(),
     };
-    cowsh_sdk::ide::save_session(&store, &session)?;
+    if let Err(err) = cowsh_sdk::ide::save_session(&store, &session) {
+        return Err(err.into());
+    }
 
-    // Wait up to 8s for sshd/dropbear to accept TCP connections on 127.0.0.1:host_port.
+    // Wait up to 8s for sshd/dropbear to accept connections and present an SSH banner.
     let deadline = Instant::now() + Duration::from_secs(8);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], host_port));
     let mut ready = false;
     while Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? {
+        if let Some(child_ref) = guard.child.as_mut()
+            && let Some(status) = child_ref.try_wait()?
+        {
+            guard.child.take();
             let _ = cowsh_sdk::ide::remove_session(&store, &session_name);
             let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
             return Err(io::Error::other(format!(
@@ -3594,15 +4038,14 @@ fn ide_up(
             ))
             .into());
         }
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+        if probe_ssh_banner(addr) {
             ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     if !ready {
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(guard);
         let _ = cowsh_sdk::ide::remove_session(&store, &session_name);
         let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
         return Err(io::Error::new(
@@ -3614,6 +4057,8 @@ fn ide_up(
         )
         .into());
     }
+    // Session is healthy and ready; disarm the kill-on-drop guard.
+    guard.child.take();
 
     let cfg_path = cowsh_sdk::ide::ssh_config_path(&store);
     println!("IDE session `{session_name}` is ready (PID {pid})");
@@ -3633,10 +4078,20 @@ fn ide_up(
     if let Some(editor) = open {
         let status = match editor.as_str() {
             "vscode" | "code" => Command::new("code")
-                .args(["--remote", &format!("ssh-remote+{host_alias}"), &guest_dir])
+                .args([
+                    "--remote",
+                    &format!("ssh-remote+{host_alias}"),
+                    "--",
+                    &guest_dir,
+                ])
                 .status(),
             "cursor" => Command::new("cursor")
-                .args(["--remote", &format!("ssh-remote+{host_alias}"), &guest_dir])
+                .args([
+                    "--remote",
+                    &format!("ssh-remote+{host_alias}"),
+                    "--",
+                    &guest_dir,
+                ])
                 .status(),
             "zed" => Command::new("zed")
                 .arg(format!("ssh://{host_alias}{guest_dir}"))
@@ -3691,7 +4146,7 @@ fn ide_down(name: Option<&str>, all: bool) -> io::Result<()> {
             return Ok(());
         }
         for s in sessions {
-            if cowsh_sdk::ide::is_session_running(s.pid) {
+            if is_ide_session_pid(s.pid, &s.name) {
                 cowsh_sdk::ide::terminate_pid(s.pid);
             }
             let _ = cowsh_sdk::ide::remove_session(&store, &s.name);
@@ -3706,7 +4161,7 @@ fn ide_down(name: Option<&str>, all: bool) -> io::Result<()> {
             format!("IDE session `{target}` not found"),
         ));
     };
-    if cowsh_sdk::ide::is_session_running(s.pid) {
+    if is_ide_session_pid(s.pid, &s.name) {
         cowsh_sdk::ide::terminate_pid(s.pid);
     }
     cowsh_sdk::ide::remove_session(&store, target)?;
@@ -3783,12 +4238,12 @@ fn ensure_disk_snapshot_compat(
                     let ram_mb = raw
                         .get("ram_size")
                         .and_then(|v| v.as_u64())
-                        .map(|bytes| (bytes / (1024 * 1024)).max(128))
+                        .map(|bytes| (bytes / (1024 * 1024)).clamp(128, 16 * 1024))
                         .unwrap_or(4096);
                     let cpus = raw
                         .get("vcpu_count")
                         .and_then(|v| v.as_u64())
-                        .map(|n| n.max(1))
+                        .map(|n| n.clamp(1, 8))
                         .unwrap_or(4);
                     (ram_mb, cpus)
                 })
@@ -3833,6 +4288,10 @@ fn app_sync(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open()?;
     let snap_name = snapshot.unwrap_or_else(|| store.active_default_snapshot());
+    if snap_name.chars().any(char::is_control) {
+        return Err(invalid_input("app snapshot name cannot contain control characters").into());
+    }
+    store::validate_name(&snap_name)?;
     ensure_snapshot(&snap_name, &store)?;
     ensure_disk_snapshot_compat(&store, &snap_name)?;
     let apps_dir = match dir {
@@ -3845,6 +4304,14 @@ fn app_sync(
         cowsh_sdk::app::build_desktop_scan_command(),
         &cowsh_sdk::ExecOptions::default(),
     )?;
+    if out.exit_code != 0 {
+        return Err(io::Error::other(format!(
+            "failed scanning desktop entries in snapshot `{snap_name}` (exit {}): {}",
+            out.exit_code,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+        .into());
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let entries = cowsh_sdk::app::parse_desktop_scan_output(&stdout);
     let only_lower: Vec<String> = only.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -3949,6 +4416,19 @@ fn app_add(
 ) -> io::Result<()> {
     let store = Store::open()?;
     let snap_name = snapshot.unwrap_or_else(|| store.active_default_snapshot());
+    if snap_name.chars().any(char::is_control) {
+        return Err(invalid_input(
+            "app snapshot name cannot contain control characters",
+        ));
+    }
+    store::validate_name(&snap_name)?;
+    if let Some(ref n) = name
+        && n.chars().any(char::is_control)
+    {
+        return Err(invalid_input(
+            "app `--name` cannot contain control characters",
+        ));
+    }
     let slug = match slug {
         Some(s) => {
             cowsh_sdk::app::validate_app_slug(&s)?;
@@ -4340,21 +4820,21 @@ fn build_pkg_install_command(manager: PkgManager, packages: &[String]) -> String
     let machine_id_init = "(if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true; mkdir -p /var/lib/dbus 2>/dev/null || true; ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi)";
     match manager {
         PkgManager::Apt => format!(
-            "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y {pkg_list} \
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y -- {pkg_list} \
             && {machine_id_init} \
             && (apt-get install -y --no-install-recommends xwayland dbus-x11 ca-certificates fonts-noto-core fonts-noto-color-emoji hicolor-icon-theme xdg-utils libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 librsvg2-bin >/dev/null 2>&1 || true) \
             && (if dpkg-query -W -f='${{Status}}\\n' 'libqt5gui5*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qtwayland5 >/dev/null 2>&1 || true; fi) \
             && (if dpkg-query -W -f='${{Status}}\\n' 'libqt6gui6*' 2>/dev/null | grep -q 'install ok installed'; then apt-get install -y --no-install-recommends qt6-wayland >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Apk => format!(
-            "apk update && apk add --no-cache {pkg_list} \
+            "apk update && apk add --no-cache -- {pkg_list} \
             && {machine_id_init} \
             && (apk add --no-cache xwayland dbus dbus-x11 ca-certificates bash font-noto font-noto-indic font-noto-arabic font-noto-emoji hicolor-icon-theme xdg-utils mesa-dri-gallium mesa-egl mesa-gles rsvg-convert >/dev/null 2>&1 || true) \
             && (if apk info -e qt5-qtbase-x11 >/dev/null 2>&1 || apk info -e qt5-qtbase >/dev/null 2>&1; then apk add --no-cache qt5-qtwayland >/dev/null 2>&1 || true; fi) \
             && (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland >/dev/null 2>&1 || true; fi)"
         ),
         PkgManager::Dnf => format!(
-            "dnf install -y {pkg_list} \
+            "dnf install -y -- {pkg_list} \
             && {machine_id_init} \
             && (dnf install -y xorg-x11-server-Xwayland dbus-x11 ca-certificates google-noto-sans-fonts google-noto-emoji-color-fonts hicolor-icon-theme xdg-utils mesa-dri-drivers mesa-libEGL mesa-libGLES librsvg2-tools >/dev/null 2>&1 || true) \
             && (if rpm -q qt5-qtbase-gui >/dev/null 2>&1; then dnf install -y qt5-qtwayland >/dev/null 2>&1 || true; fi) \
@@ -4366,7 +4846,7 @@ fn build_pkg_install_command(manager: PkgManager, packages: &[String]) -> String
               elif command -v dnf >/dev/null 2>&1; then dnf install -y flatpak ca-certificates; \
               elif command -v apk >/dev/null 2>&1; then apk update && apk add --no-cache flatpak ca-certificates; \
               fi; \
-            fi && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install -y --noninteractive flathub {pkg_list}"
+            fi && flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo && flatpak install -y --noninteractive flathub -- {pkg_list}"
         ),
     }
 }
@@ -4376,11 +4856,11 @@ fn build_pkg_remove_command(manager: PkgManager, packages: &[String]) -> String 
     let pkg_list = quoted.join(" ");
     match manager {
         PkgManager::Apt => {
-            format!("export DEBIAN_FRONTEND=noninteractive && apt-get remove -y {pkg_list}")
+            format!("export DEBIAN_FRONTEND=noninteractive && apt-get remove -y -- {pkg_list}")
         }
-        PkgManager::Apk => format!("apk del {pkg_list}"),
-        PkgManager::Dnf => format!("dnf remove -y {pkg_list}"),
-        PkgManager::Flatpak => format!("flatpak uninstall -y --noninteractive {pkg_list}"),
+        PkgManager::Apk => format!("apk del -- {pkg_list}"),
+        PkgManager::Dnf => format!("dnf remove -y -- {pkg_list}"),
+        PkgManager::Flatpak => format!("flatpak uninstall -y --noninteractive -- {pkg_list}"),
     }
 }
 
@@ -4388,10 +4868,10 @@ fn build_pkg_search_command(manager: PkgManager, query: &[String]) -> String {
     let quoted: Vec<String> = query.iter().map(|q| shell_single_quote(q)).collect();
     let q = quoted.join(" ");
     match manager {
-        PkgManager::Apt => format!("apt-cache search {q}"),
-        PkgManager::Apk => format!("apk search {q}"),
-        PkgManager::Dnf => format!("dnf search {q}"),
-        PkgManager::Flatpak => format!("flatpak search {q}"),
+        PkgManager::Apt => format!("apt-cache search -- {q}"),
+        PkgManager::Apk => format!("apk search -- {q}"),
+        PkgManager::Dnf => format!("dnf search -- {q}"),
+        PkgManager::Flatpak => format!("flatpak search -- {q}"),
     }
 }
 
@@ -4456,6 +4936,14 @@ fn pkg_install(
             cowsh_sdk::app::build_desktop_scan_command(),
             &cowsh_sdk::ExecOptions::default(),
         )?;
+        if out.exit_code != 0 {
+            return Err(io::Error::other(format!(
+                "failed scanning desktop entries in snapshot `{snap_name}` (exit {}): {}",
+                out.exit_code,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+            .into());
+        }
         cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout))
             .into_iter()
             .map(|e| e.slug)
@@ -4509,6 +4997,14 @@ fn pkg_install(
         cowsh_sdk::app::build_desktop_scan_command(),
         &cowsh_sdk::ExecOptions::default(),
     )?;
+    if out.exit_code != 0 {
+        return Err(io::Error::other(format!(
+            "failed scanning desktop entries after install in snapshot `{snap_name}` (exit {}): {}",
+            out.exit_code,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+        .into());
+    }
     let all_entries =
         cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout));
 
@@ -4623,6 +5119,14 @@ fn pkg_remove(
             cowsh_sdk::app::build_desktop_scan_command(),
             &cowsh_sdk::ExecOptions::default(),
         )?;
+        if out.exit_code != 0 {
+            return Err(io::Error::other(format!(
+                "failed scanning desktop entries in snapshot `{snap_name}` (exit {}): {}",
+                out.exit_code,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+            .into());
+        }
         cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout))
             .into_iter()
             .map(|e| e.slug)
@@ -4665,6 +5169,14 @@ fn pkg_remove(
             cowsh_sdk::app::build_desktop_scan_command(),
             &cowsh_sdk::ExecOptions::default(),
         )?;
+        if out.exit_code != 0 {
+            return Err(io::Error::other(format!(
+                "failed scanning desktop entries after remove in snapshot `{snap_name}` (exit {}): {}",
+                out.exit_code,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+            .into());
+        }
         cowsh_sdk::app::parse_desktop_scan_output(&String::from_utf8_lossy(&out.stdout))
             .into_iter()
             .map(|e| e.slug)

@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
 
 /// Embedded open Agent Skill (`SKILL.md`) following the Vercel `skills` / agentskills.io standard.
 pub const SKILL_MD: &str = include_str!("../assets/skill/SKILL.md");
@@ -316,12 +319,15 @@ fn target_skill_dirs(
 }
 
 fn home_dir() -> io::Result<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "HOME environment variable is not set",
-        )
-    })
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HOME environment variable is not set or is empty",
+            )
+        })
 }
 
 fn resolve_cwd(project_dir: Option<&Path>) -> io::Result<PathBuf> {
@@ -331,7 +337,29 @@ fn resolve_cwd(project_dir: Option<&Path>) -> io::Result<PathBuf> {
     }
 }
 
-/// Checks whether `content` has YAML frontmatter declaring `name: cowsh`.
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &raw[..=end + 1];
+        }
+        return raw;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return &raw[..=end + 1];
+        }
+        return raw;
+    }
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return raw[..i].trim_end();
+        }
+    }
+    raw
+}
+
+/// Checks whether `content` has top-level YAML frontmatter declaring `name: cowsh`.
 pub fn is_cowsh_skill_file(content: &str) -> bool {
     let trimmed = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines = trimmed.lines().map(|l| l.strip_suffix('\r').unwrap_or(l));
@@ -339,12 +367,15 @@ pub fn is_cowsh_skill_file(content: &str) -> bool {
         return false;
     }
     for line in lines {
-        let t = line.trim();
-        if t == "---" || t == "..." {
+        if line.trim() == "---" || line.trim() == "..." {
             break;
         }
-        if let Some(rest) = t.strip_prefix("name:") {
-            let val = rest.trim();
+        // Only match top-level non-indented `name:` keys.
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name:") {
+            let val = strip_yaml_inline_comment(rest.trim()).trim();
             let unquoted = val
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
@@ -358,10 +389,14 @@ pub fn is_cowsh_skill_file(content: &str) -> bool {
 
 /// Returns `true` when `dir` is the `cowsh` repository's own tracked `skills/cowsh` directory.
 pub fn is_repo_source_dir(dir: &Path, project_dir: &Path) -> bool {
-    dir == project_dir.join("skills/cowsh")
-        && project_dir
-            .join("crates/cowsh-cli/assets/skill/SKILL.md")
-            .is_file()
+    let candidate = project_dir.join("skills/cowsh");
+    let same = match (fs::canonicalize(dir), fs::canonicalize(&candidate)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => dir == candidate,
+    };
+    same && project_dir
+        .join("crates/cowsh-cli/assets/skill/SKILL.md")
+        .is_file()
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -370,10 +405,55 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Checks every ancestor component strictly between `base` and `target` (excluding `base`
+/// itself and excluding the leaf `target`) for symlinks.
+fn find_symlink_ancestor(base: &Path, target: &Path) -> Option<PathBuf> {
+    let rel = target.strip_prefix(base).ok()?;
+    let mut cur = base.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    if components.len() <= 1 {
+        return None;
+    }
+    for comp in &components[..components.len() - 1] {
+        cur.push(comp);
+        if is_symlink(&cur) {
+            return Some(cur);
+        }
+    }
+    None
+}
+
+fn read_to_string_capped(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 fn file_matches_exact(path: &Path, expected: &str) -> (bool, bool) {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let matches = fs::read_to_string(path)
+            let matches = read_to_string_capped(path, MAX_SKILL_FILE_BYTES)
                 .map(|c| c == expected)
                 .unwrap_or(false);
             (true, matches)
@@ -406,12 +486,14 @@ fn write_file_atomic(path: &Path, contents: &str) -> io::Result<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o644)
             .open(&tmp_path)
         {
             Ok(mut file) => {
                 let write_res = file
                     .write_all(contents.as_bytes())
-                    .and_then(|()| file.flush());
+                    .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o644)))
+                    .and_then(|()| file.sync_all());
                 drop(file);
                 if let Err(err) = write_res {
                     let _ = fs::remove_file(&tmp_path);
@@ -420,6 +502,9 @@ fn write_file_atomic(path: &Path, contents: &str) -> io::Result<()> {
                 if let Err(err) = fs::rename(&tmp_path, path) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err);
+                }
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
                 }
                 return Ok(());
             }
@@ -433,11 +518,25 @@ fn write_file_atomic(path: &Path, contents: &str) -> io::Result<()> {
     ))
 }
 
+fn shell_quote_if_needed(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return raw.to_owned();
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 fn build_reinstall_hint(global: bool, explicit_project_dir: Option<&Path>) -> String {
     if global {
         "cowsh skill update --global".to_owned()
     } else if let Some(dir) = explicit_project_dir {
-        format!("cowsh skill update --dir {}", dir.display())
+        format!(
+            "cowsh skill update --dir {}",
+            shell_quote_if_needed(&dir.to_string_lossy())
+        )
     } else {
         "cowsh skill update".to_owned()
     }
@@ -473,10 +572,25 @@ fn apply_install_to_dir(
     dir: &Path,
     labels: Vec<&'static str>,
     global: bool,
+    home: &Path,
     project_dir: &Path,
     dry_run: bool,
     force: bool,
 ) -> Result<InstallResultEntry, String> {
+    let base = if global { home } else { project_dir };
+    if let Some(sym_ancestor) = find_symlink_ancestor(base, dir)
+        && !force
+    {
+        return Ok(InstallResultEntry {
+            path: dir.to_path_buf(),
+            agents: labels,
+            action: InstallAction::Skipped,
+            reason: Some(format!(
+                "ancestor path `{}` is a symlink (pass --force to override)",
+                sym_ancestor.display()
+            )),
+        });
+    }
     let is_dir_symlink = is_symlink(dir);
     let repo_source = !global && is_repo_source_dir(dir, project_dir);
 
@@ -526,7 +640,8 @@ fn apply_install_to_dir(
             });
         }
         if !is_symlink(&skill_path) {
-            let content = fs::read_to_string(&skill_path).unwrap_or_default();
+            let content =
+                read_to_string_capped(&skill_path, MAX_SKILL_FILE_BYTES).unwrap_or_default();
             if !is_cowsh_skill_file(&content) && !force {
                 return Ok(InstallResultEntry {
                     path: dir.to_path_buf(),
@@ -739,6 +854,7 @@ pub fn install_into_detailed(
             &dir,
             labels,
             global,
+            home,
             project_dir,
             dry_run,
             force,
@@ -799,6 +915,7 @@ pub fn update(
                     &entry.path,
                     entry.agents,
                     is_global,
+                    &home,
                     &cwd,
                     dry_run,
                     force,
@@ -809,6 +926,7 @@ pub fn update(
                             &entry.path,
                             entry.agents,
                             is_global,
+                            &home,
                             &cwd,
                             dry_run,
                             true,
@@ -831,6 +949,7 @@ pub fn update(
                             &entry.path,
                             entry.agents,
                             is_global,
+                            &home,
                             &cwd,
                             dry_run,
                             true,
@@ -953,9 +1072,25 @@ pub fn discover_installed(
         }
     }
 
+    let base = if global { home } else { project_dir };
     grouped
         .into_iter()
         .map(|(path, agents)| {
+            if let Some(sym_ancestor) = find_symlink_ancestor(base, &path) {
+                return InstalledSkillEntry {
+                    path,
+                    agents,
+                    up_to_date: false,
+                    status: SkillStatus::Symlink,
+                    skill_md_matches: false,
+                    reference_md_matches: false,
+                    is_repo_source: false,
+                    reason: Some(format!(
+                        "ancestor path `{}` is a symlink",
+                        sym_ancestor.display()
+                    )),
+                };
+            }
             if is_symlink(&path) {
                 return InstalledSkillEntry {
                     path,
@@ -974,7 +1109,7 @@ pub fn discover_installed(
             let skill_content = if skill_is_symlink {
                 String::new()
             } else {
-                fs::read_to_string(&skill_path).unwrap_or_default()
+                read_to_string_capped(&skill_path, MAX_SKILL_FILE_BYTES).unwrap_or_default()
             };
             let is_cowsh = !skill_is_symlink && is_cowsh_skill_file(&skill_content);
             let skill_md_matches = !skill_is_symlink && skill_content == SKILL_MD;
@@ -1274,8 +1409,20 @@ pub fn remove_from_detailed(
     dirs.sort();
     dirs.dedup();
 
+    let base = if global { home } else { project_dir };
     let mut results = Vec::new();
     for dir in dirs {
+        if let Some(sym_ancestor) = find_symlink_ancestor(base, &dir) {
+            results.push(RemoveResultEntry {
+                path: dir,
+                action: RemoveAction::Skipped,
+                reason: Some(format!(
+                    "ancestor path `{}` is a symlink; refusing to remove through symlinked parent",
+                    sym_ancestor.display()
+                )),
+            });
+            continue;
+        }
         if is_symlink(&dir) {
             if !force {
                 results.push(RemoveResultEntry {
@@ -1318,7 +1465,8 @@ pub fn remove_from_detailed(
                 continue;
             }
         } else {
-            let content = fs::read_to_string(&skill_path).unwrap_or_default();
+            let content =
+                read_to_string_capped(&skill_path, MAX_SKILL_FILE_BYTES).unwrap_or_default();
             if !is_cowsh_skill_file(&content) && !force {
                 results.push(RemoveResultEntry {
                     path: dir,
@@ -1350,11 +1498,34 @@ pub fn remove_from_detailed(
             continue;
         }
 
-        fs::remove_dir_all(&dir).map_err(|e| format!("failed to remove {}: {e}", dir.display()))?;
+        let reason = if force {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| format!("failed to remove {}: {e}", dir.display()))?;
+            None
+        } else {
+            fs::remove_file(&skill_path)
+                .map_err(|e| format!("failed to remove {}: {e}", skill_path.display()))?;
+            let refs_dir = dir.join("references");
+            if !is_symlink(&refs_dir) {
+                let ref_path = refs_dir.join("cli-and-mcp.md");
+                if let Ok(meta) = fs::symlink_metadata(&ref_path)
+                    && meta.file_type().is_file()
+                {
+                    fs::remove_file(&ref_path)
+                        .map_err(|e| format!("failed to remove {}: {e}", ref_path.display()))?;
+                }
+                let _ = fs::remove_dir(&refs_dir);
+            }
+            if fs::remove_dir(&dir).is_err() && dir.exists() {
+                Some("removed managed files; preserved extra user files in directory".to_owned())
+            } else {
+                None
+            }
+        };
         results.push(RemoveResultEntry {
             path: dir,
             action: RemoveAction::Removed,
-            reason: None,
+            reason,
         });
     }
     Ok(results)
@@ -1568,8 +1739,71 @@ mod tests {
         assert!(lookup_agent("unknown-agent-xyz").is_none());
         assert!(is_cowsh_skill_file(SKILL_MD));
         assert!(is_cowsh_skill_file("---\r\nname: \"cowsh\"\r\n---\r\n"));
+        assert!(is_cowsh_skill_file(
+            "---\nname: cowsh # inline comment\n---\n"
+        ));
+        assert!(!is_cowsh_skill_file("---\n  name: cowsh\n---\n"));
         assert!(!is_cowsh_skill_file("---\nname: other\n---\n"));
         assert!(!is_cowsh_skill_file("name: cowsh\n"));
+        assert_eq!(
+            build_reinstall_hint(false, Some(Path::new("/tmp/my project"))),
+            "cowsh skill update --dir '/tmp/my project'"
+        );
+    }
+
+    #[test]
+    fn skill_blocks_symlinked_ancestors_and_preserves_extra_user_files() {
+        let root = temp_dir("sym-ancestor");
+        let home = root.join("home");
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(outside.join("skills/cowsh")).unwrap();
+        fs::write(outside.join("skills/cowsh/SKILL.md"), SKILL_MD).unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join(".claude")).unwrap();
+
+        let inst = install_into_detailed(
+            &["claude-code".to_owned()],
+            false,
+            &home,
+            &proj,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(inst[0].action, InstallAction::Skipped);
+
+        let rm = remove_from_detailed(
+            &["claude-code".to_owned()],
+            false,
+            &home,
+            &proj,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rm[0].action, RemoveAction::Skipped);
+        assert!(outside.join("skills/cowsh/SKILL.md").is_file());
+
+        // Removing without --force keeps extra user files inside the skill dir.
+        install_into(&["claude-code".to_owned()], true, &home, &proj).unwrap();
+        let extra = home.join(".claude/skills/cowsh/notes.txt");
+        fs::write(&extra, b"user notes").unwrap();
+        let rm_user = remove_from_detailed(
+            &["claude-code".to_owned()],
+            true,
+            &home,
+            &proj,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rm_user[0].action, RemoveAction::Removed);
+        assert!(extra.is_file());
+        assert!(!home.join(".claude/skills/cowsh/SKILL.md").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

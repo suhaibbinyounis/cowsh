@@ -7,21 +7,34 @@
 //! resize/close events back to the guest Wayland compositor over `virtio-vsock`, and syncing
 //! UTF-8 text with `NSPasteboard`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use cowsh_vmm::GuiVmmBridge;
 use cowsh_vmm::gui_proto::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, GuiC2h, GuiH2c};
 
+/// Maximum supported window dimension (width or height in pixels).
+pub(crate) const MAX_WINDOW_DIM: u32 = 8192;
+/// Maximum concurrent native windows hosted for a single VM.
+pub(crate) const MAX_WINDOWS: usize = 32;
+/// Maximum aggregate BGRA pixel buffer memory across all windows (1 GiB).
+pub(crate) const MAX_TOTAL_PIXEL_BYTES: usize = 1024 * 1024 * 1024;
+/// Minimum interval between guest-initiated host pasteboard writes.
+const GUEST_CLIPBOARD_MIN_INTERVAL: Duration = Duration::from_millis(200);
+/// Window after the last user input event during which a guest clipboard write is allowed
+/// even if macOS temporarily cleared key-window status.
+const GUEST_CLIPBOARD_INTERACTION_GRACE: Duration = Duration::from_secs(5);
+
 /// Host-side GUI session paired with a [`GuiVmmBridge`] passed to `cowsh-vmm`.
 pub struct GuiHost {
     c2h_rx: mpsc::Receiver<Vec<u8>>,
     h2c_tx: mpsc::Sender<Vec<u8>>,
-    _notify_rd: OwnedFd,
+    _notify_rd: Arc<OwnedFd>,
     notify_wr: OwnedFd,
 }
 
@@ -41,9 +54,8 @@ impl GuiHost {
                 }
             }
         }
-        let notify_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let notify_rd = Arc::new(unsafe { OwnedFd::from_raw_fd(fds[0]) });
         let notify_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let notify_rd_raw = notify_rd.as_raw_fd();
 
         let (c2h_tx, c2h_rx) = mpsc::channel();
         let (h2c_tx, h2c_rx) = mpsc::channel();
@@ -51,7 +63,7 @@ impl GuiHost {
         let bridge = GuiVmmBridge {
             c2h_tx,
             h2c_rx,
-            h2c_notify_fd: notify_rd_raw,
+            h2c_notify_fd: Arc::clone(&notify_rd),
         };
         let host = Self {
             c2h_rx,
@@ -166,6 +178,7 @@ pub fn macos_keycode_to_evdev(mac_kc: u16) -> Option<u32> {
         0x67 => 87, // F11
         0x6F => 88, // F12
         // Navigation
+        0x72 => 110, // Help/Insert -> KEY_INSERT
         0x73 => 102, // Home -> KEY_HOME
         0x74 => 104, // PageUp -> KEY_PAGEUP
         0x75 => 111, // Forward Delete -> KEY_DELETE
@@ -175,6 +188,32 @@ pub fn macos_keycode_to_evdev(mac_kc: u16) -> Option<u32> {
         0x7C => 106, // Right -> KEY_RIGHT
         0x7D => 108, // Down -> KEY_DOWN
         0x7E => 103, // Up -> KEY_UP
+        // ISO & JIS keys
+        0x0A => 86,  // ISO Section -> KEY_102ND
+        0x5D => 124, // JIS Yen -> KEY_YEN
+        0x5E => 89,  // JIS Underscore (Ro) -> KEY_RO
+        0x5F => 95,  // JIS Keypad Comma -> KEY_KPJPCOMMA
+        0x66 => 123, // JIS Eisu -> KEY_MUHENKAN
+        0x68 => 122, // JIS Kana -> KEY_HENKAN
+        // Numpad
+        0x41 => 83,  // Keypad . -> KEY_KPDOT
+        0x43 => 55,  // Keypad * -> KEY_KPASTERISK
+        0x45 => 78,  // Keypad + -> KEY_KPPLUS
+        0x47 => 69,  // Keypad Clear/NumLock -> KEY_NUMLOCK
+        0x4B => 98,  // Keypad / -> KEY_KPSLASH
+        0x4C => 96,  // Keypad Enter -> KEY_KPENTER
+        0x4E => 74,  // Keypad - -> KEY_KPMINUS
+        0x51 => 117, // Keypad = -> KEY_KPEQUAL
+        0x52 => 82,  // Keypad 0 -> KEY_KP0
+        0x53 => 79,  // Keypad 1 -> KEY_KP1
+        0x54 => 80,  // Keypad 2 -> KEY_KP2
+        0x55 => 81,  // Keypad 3 -> KEY_KP3
+        0x56 => 75,  // Keypad 4 -> KEY_KP4
+        0x57 => 76,  // Keypad 5 -> KEY_KP5
+        0x58 => 77,  // Keypad 6 -> KEY_KP6
+        0x59 => 71,  // Keypad 7 -> KEY_KP7
+        0x5B => 72,  // Keypad 8 -> KEY_KP8
+        0x5C => 73,  // Keypad 9 -> KEY_KP9
         _ => return None,
     };
     Some(ev)
@@ -234,6 +273,53 @@ pub(crate) fn scale_pointer_to_frame(
     (x, y, inside)
 }
 
+/// Validates BGRA8888 frame dimensions against `MAX_WINDOW_DIM` and checks for overflow.
+/// Returns `Some((row_bytes, expected_total_bytes))`.
+pub(crate) fn validate_frame_dims(width: u32, height: u32) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 || width > MAX_WINDOW_DIM || height > MAX_WINDOW_DIM {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let expected = row_bytes.checked_mul(height as usize)?;
+    Some((row_bytes, expected))
+}
+
+/// Validates a `FrameStrip` update against bounds, arithmetic overflow, and row alignment.
+/// Returns `Some((expected_frame_bytes, dst_start, copy_len))`.
+pub(crate) fn validate_frame_strip(
+    width: u32,
+    height: u32,
+    y: u32,
+    strip_h: u32,
+    bgra_len: usize,
+) -> Option<(usize, usize, usize)> {
+    let (row_bytes, expected) = validate_frame_dims(width, height)?;
+    if strip_h == 0 || y.checked_add(strip_h)? > height {
+        return None;
+    }
+    let dst_start = (y as usize).checked_mul(row_bytes)?;
+    let copy_len = (strip_h as usize).checked_mul(row_bytes)?;
+    if bgra_len < copy_len || !bgra_len.is_multiple_of(row_bytes) {
+        return None;
+    }
+    if dst_start.checked_add(copy_len)? > expected {
+        return None;
+    }
+    Some((expected, dst_start, copy_len))
+}
+
+/// Checks whether replacing `old_len` bytes with `new_len` bytes stays within `budget`.
+pub(crate) fn check_pixel_budget(
+    current_total: usize,
+    old_len: usize,
+    new_len: usize,
+    budget: usize,
+) -> Option<usize> {
+    let base = current_total.checked_sub(old_len)?;
+    let updated = base.checked_add(new_len)?;
+    (updated <= budget).then_some(updated)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -264,6 +350,10 @@ mod macos {
     struct NSRect {
         origin: NSPoint,
         size: NSSize,
+    }
+
+    unsafe extern "C" {
+        fn pthread_main_np() -> libc::c_int;
     }
 
     #[link(name = "objc")]
@@ -339,6 +429,9 @@ mod macos {
     // NSWindowCollectionBehavior constants
     const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_PRIMARY: NSUInteger = 1 << 7;
 
+    // NSWindowOrderingMode constants
+    const NS_WINDOW_ABOVE: NSInteger = 1;
+
     const NS_BACKING_STORE_BUFFERED: NSUInteger = 2;
     const NS_EVENT_MASK_ANY: u64 = u64::MAX;
 
@@ -408,6 +501,12 @@ mod macos {
         let f: unsafe extern "C" fn(Id, Sel, Id) =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, a1) };
+    }
+
+    unsafe fn msg2_void_id_isize(obj: Id, s: Sel, a1: Id, a2: NSInteger) {
+        let f: unsafe extern "C" fn(Id, Sel, Id, NSInteger) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1, a2) };
     }
 
     unsafe fn msg1_void_bool(obj: Id, s: Sel, a1: bool) {
@@ -508,19 +607,130 @@ mod macos {
         ns_window: Id,
         content_view: Id,
         is_popup: bool,
+        parent_id: Option<u32>,
         width: u32,
         height: u32,
         frame_width: u32,
         frame_height: u32,
+        strip_width: u32,
+        strip_height: u32,
         frame_scale: u8,
         pixels: Vec<u8>,
         pending_present: Option<(u32, u32, u8)>,
         focused: bool,
         fullscreen: bool,
         pressed_buttons: u8,
+        pressed_keys: HashSet<u32>,
+    }
+
+    unsafe fn active_cowsh_key_window(app: Id, ptr_to_wid: &HashMap<usize, u32>) -> Option<u32> {
+        if !unsafe { msg0_bool(app, sel(c"isActive")) } {
+            return None;
+        }
+        let key_win = unsafe { msg0_id(app, sel(c"keyWindow")) };
+        if key_win.is_null() {
+            return None;
+        }
+        ptr_to_wid.get(&(key_win as usize)).copied()
+    }
+
+    fn release_window_inputs(host: &GuiHost, id: u32, win: &mut NativeWindow, time_ms: u32) {
+        for &(bit, btn) in &[
+            (1u8 << 0, BTN_LEFT),
+            (1u8 << 1, BTN_RIGHT),
+            (1u8 << 2, BTN_MIDDLE),
+        ] {
+            if (win.pressed_buttons & bit) != 0 {
+                win.pressed_buttons &= !bit;
+                host.send_h2c(&GuiH2c::PointerButton {
+                    id,
+                    button: btn,
+                    pressed: false,
+                    time_ms,
+                });
+            }
+        }
+        let keys: Vec<u32> = win.pressed_keys.drain().collect();
+        for keycode in keys {
+            host.send_h2c(&GuiH2c::Key {
+                id,
+                keycode,
+                pressed: false,
+                time_ms,
+            });
+        }
+        host.send_h2c(&GuiH2c::Modifiers {
+            id,
+            depressed: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn destroy_window_tree(
+        id: u32,
+        windows: &mut HashMap<u32, NativeWindow>,
+        ptr_to_wid: &mut HashMap<usize, u32>,
+        total_pixel_bytes: &mut usize,
+        entered_wid: &mut Option<u32>,
+        drag_wid: &mut Option<u32>,
+        call_close: bool,
+        notify_guest: bool,
+        host: &GuiHost,
+        time_ms: u32,
+    ) {
+        let mut to_remove = vec![id];
+        let mut idx = 0usize;
+        while idx < to_remove.len() {
+            let parent = to_remove[idx];
+            idx += 1;
+            for (&cid, cwin) in windows.iter() {
+                if cwin.parent_id == Some(parent) && !to_remove.contains(&cid) {
+                    to_remove.push(cid);
+                }
+            }
+        }
+        // Destroy child popups before their parents.
+        for wid in to_remove.into_iter().rev() {
+            if *entered_wid == Some(wid) {
+                *entered_wid = None;
+            }
+            if *drag_wid == Some(wid) {
+                *drag_wid = None;
+            }
+            if let Some(mut win) = windows.remove(&wid) {
+                release_window_inputs(host, wid, &mut win, time_ms);
+                *total_pixel_bytes = total_pixel_bytes.saturating_sub(win.pixels.len());
+                ptr_to_wid.remove(&(win.ns_window as usize));
+                if let Some(parent_id) = win.parent_id
+                    && let Some(parent) = windows.get(&parent_id)
+                {
+                    unsafe {
+                        msg1_void_id(parent.ns_window, sel(c"removeChildWindow:"), win.ns_window);
+                    }
+                }
+                unsafe {
+                    if call_close {
+                        msg0_void(win.ns_window, sel(c"close"));
+                    }
+                    msg0_void(win.ns_window, sel(c"release"));
+                }
+                if notify_guest {
+                    host.send_h2c(&GuiH2c::CloseWindow { id: wid });
+                }
+            }
+        }
     }
 
     pub fn run_loop(host: GuiHost, vmm_done: mpsc::Receiver<()>) -> io::Result<()> {
+        if unsafe { pthread_main_np() } != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GuiHost::run_event_loop must run on the macOS main thread",
+            ));
+        }
         let started_at = Instant::now();
         unsafe {
             let init_pool = objc_autoreleasePoolPush();
@@ -558,11 +768,16 @@ mod macos {
                 0
             };
             let mut last_pb_poll = Instant::now();
+            let mut last_guest_pb_write: Option<Instant> = None;
+            let mut last_user_interaction: Option<Instant> = None;
             let mut idle_ticks: u32 = 0;
 
             let mut windows: HashMap<u32, NativeWindow> = HashMap::new();
             let mut ptr_to_wid: HashMap<usize, u32> = HashMap::new();
+            let mut total_pixel_bytes: usize = 0;
             let mut entered_wid: Option<u32> = None;
+            let mut drag_wid: Option<u32> = None;
+            let mut suppressed_key_ups: HashSet<u16> = HashSet::new();
             let mut next_cascade_offset = 0.0f64;
 
             let sel_next_event = sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:");
@@ -570,7 +785,7 @@ mod macos {
                 std::mem::transmute(objc_msgSend as *const ());
 
             loop {
-                if vmm_done.try_recv().is_ok() {
+                if !matches!(vmm_done.try_recv(), Err(TryRecvError::Empty)) {
                     break;
                 }
 
@@ -599,8 +814,42 @@ mod macos {
                             title,
                             ..
                         } => {
-                            let w = width.clamp(1, 8192);
-                            let h = height.clamp(1, 8192);
+                            let Some((_, initial_bytes)) = validate_frame_dims(width, height)
+                            else {
+                                continue;
+                            };
+                            let replacing = windows.contains_key(&id);
+                            if !replacing && windows.len() >= MAX_WINDOWS {
+                                continue;
+                            }
+                            let old_bytes = windows.get(&id).map_or(0, |w| w.pixels.len());
+                            if check_pixel_budget(
+                                total_pixel_bytes,
+                                old_bytes,
+                                initial_bytes,
+                                MAX_TOTAL_PIXEL_BYTES,
+                            )
+                            .is_none()
+                            {
+                                continue;
+                            }
+                            if replacing {
+                                let time_ms = started_at.elapsed().as_millis() as u32;
+                                destroy_window_tree(
+                                    id,
+                                    &mut windows,
+                                    &mut ptr_to_wid,
+                                    &mut total_pixel_bytes,
+                                    &mut entered_wid,
+                                    &mut drag_wid,
+                                    true,
+                                    false,
+                                    &host,
+                                    time_ms,
+                                );
+                            }
+                            let w = width;
+                            let h = height;
                             let style = if is_popup {
                                 NS_WINDOW_STYLE_BORDERLESS
                             } else {
@@ -609,8 +858,13 @@ mod macos {
                                     | NS_WINDOW_STYLE_MINIATURIZABLE
                                     | NS_WINDOW_STYLE_RESIZABLE
                             };
-                            let (origin_x, origin_y) = if is_popup
-                                && let Some(parent) = windows.get(&parent_id)
+                            let attached_parent = if is_popup && windows.contains_key(&parent_id) {
+                                Some(parent_id)
+                            } else {
+                                None
+                            };
+                            let (origin_x, origin_y) = if let Some(pid) = attached_parent
+                                && let Some(parent) = windows.get(&pid)
                             {
                                 let pf = msg0_rect(parent.ns_window, sel(c"frame"));
                                 let pcr = msg1_rect_rect(
@@ -656,6 +910,17 @@ mod macos {
                                 0,
                             );
                             if !ns_win.is_null() {
+                                // Re-check total pixel budget after potential popup cascade removal.
+                                let Some(updated_total) = check_pixel_budget(
+                                    total_pixel_bytes,
+                                    0,
+                                    initial_bytes,
+                                    MAX_TOTAL_PIXEL_BYTES,
+                                ) else {
+                                    msg0_void(ns_win, sel(c"close"));
+                                    msg0_void(ns_win, sel(c"release"));
+                                    continue;
+                                };
                                 msg1_void_bool(ns_win, sel(c"setReleasedWhenClosed:"), false);
                                 msg1_void_bool(ns_win, sel(c"setAcceptsMouseMovedEvents:"), true);
                                 if !is_popup {
@@ -672,7 +937,16 @@ mod macos {
                                 if !content_view.is_null() {
                                     msg1_void_bool(content_view, sel(c"setWantsLayer:"), true);
                                 }
-                                if is_popup {
+                                if let Some(pid) = attached_parent
+                                    && let Some(parent) = windows.get(&pid)
+                                {
+                                    msg2_void_id_isize(
+                                        parent.ns_window,
+                                        sel(c"addChildWindow:ordered:"),
+                                        ns_win,
+                                        NS_WINDOW_ABOVE,
+                                    );
+                                } else if is_popup {
                                     msg1_void_id(ns_win, sel(c"orderFront:"), std::ptr::null_mut());
                                 } else {
                                     msg1_void_id(
@@ -692,6 +966,7 @@ mod macos {
                                     (w, h)
                                 };
 
+                                total_pixel_bytes = updated_total;
                                 ptr_to_wid.insert(ns_win as usize, id);
                                 windows.insert(
                                     id,
@@ -699,16 +974,20 @@ mod macos {
                                         ns_window: ns_win,
                                         content_view,
                                         is_popup,
+                                        parent_id: attached_parent,
                                         width: init_w,
                                         height: init_h,
                                         frame_width: w,
                                         frame_height: h,
+                                        strip_width: w,
+                                        strip_height: h,
                                         frame_scale: 1,
-                                        pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+                                        pixels: vec![0u8; initial_bytes],
                                         pending_present: None,
                                         focused: !is_popup,
                                         fullscreen: false,
                                         pressed_buttons: 0,
+                                        pressed_keys: HashSet::new(),
                                     },
                                 );
                                 if !is_popup {
@@ -739,18 +1018,30 @@ mod macos {
                             strip_h,
                             bgra,
                         } => {
-                            if let Some(win) = windows.get_mut(&id) {
-                                let expected = (width as usize) * (height as usize) * 4;
+                            if let Some(win) = windows.get_mut(&id)
+                                && let Some((expected, dst_start, copy_len)) =
+                                    validate_frame_strip(width, height, y, strip_h, bgra.len())
+                            {
                                 if win.pixels.len() != expected {
+                                    let Some(next_total) = check_pixel_budget(
+                                        total_pixel_bytes,
+                                        win.pixels.len(),
+                                        expected,
+                                        MAX_TOTAL_PIXEL_BYTES,
+                                    ) else {
+                                        continue;
+                                    };
                                     win.pixels.resize(expected, 0);
+                                    total_pixel_bytes = next_total;
+                                    win.pending_present = None;
+                                } else if win.strip_width != width || win.strip_height != height {
+                                    win.pixels.fill(0);
+                                    win.pending_present = None;
                                 }
-                                let row_bytes = (width as usize) * 4;
-                                let dst_start = (y as usize) * row_bytes;
-                                let copy_len = ((strip_h as usize) * row_bytes).min(bgra.len());
-                                if dst_start + copy_len <= win.pixels.len() {
-                                    win.pixels[dst_start..dst_start + copy_len]
-                                        .copy_from_slice(&bgra[..copy_len]);
-                                }
+                                win.strip_width = width;
+                                win.strip_height = height;
+                                win.pixels[dst_start..dst_start + copy_len]
+                                    .copy_from_slice(&bgra[..copy_len]);
                             }
                         }
                         GuiC2h::FrameCommit {
@@ -760,24 +1051,40 @@ mod macos {
                             scale,
                         } => {
                             if let Some(win) = windows.get_mut(&id)
-                                && width > 0
-                                && height > 0
+                                && let Some((_, expected)) = validate_frame_dims(width, height)
+                                && win.strip_width == width
+                                && win.strip_height == height
+                                && win.pixels.len() == expected
                             {
                                 win.pending_present = Some((width, height, scale.max(1)));
                             }
                         }
                         GuiC2h::DestroyWindow { id } => {
-                            if entered_wid == Some(id) {
-                                entered_wid = None;
-                            }
-                            if let Some(win) = windows.remove(&id) {
-                                ptr_to_wid.remove(&(win.ns_window as usize));
-                                msg0_void(win.ns_window, sel(c"close"));
-                                msg0_void(win.ns_window, sel(c"release"));
-                            }
+                            let time_ms = started_at.elapsed().as_millis() as u32;
+                            destroy_window_tree(
+                                id,
+                                &mut windows,
+                                &mut ptr_to_wid,
+                                &mut total_pixel_bytes,
+                                &mut entered_wid,
+                                &mut drag_wid,
+                                true,
+                                false,
+                                &host,
+                                time_ms,
+                            );
                         }
                         GuiC2h::ClipboardSet { text } => {
-                            if !pasteboard.is_null() {
+                            let has_key_focus = active_cowsh_key_window(app, &ptr_to_wid).is_some();
+                            let recently_interacted = last_user_interaction
+                                .is_some_and(|t| t.elapsed() <= GUEST_CLIPBOARD_INTERACTION_GRACE);
+                            let rate_ok = last_guest_pb_write
+                                .is_none_or(|t| t.elapsed() >= GUEST_CLIPBOARD_MIN_INTERVAL);
+                            if !pasteboard.is_null()
+                                && (has_key_focus || recently_interacted)
+                                && rate_ok
+                            {
+                                last_guest_pb_write = Some(Instant::now());
                                 msg0_isize(pasteboard, sel(c"clearContents"));
                                 let ns_text = ns_string(&text);
                                 let _ = msg2_bool_id_id(
@@ -883,18 +1190,19 @@ mod macos {
                     }
                 }
 
-                // 2. Poll macOS pasteboard every ~250ms for host -> guest clipboard sync.
-                if !pasteboard.is_null() && last_pb_poll.elapsed() >= Duration::from_millis(250) {
+                // 2. Poll macOS pasteboard every ~250ms for host -> guest clipboard sync,
+                // only while a cowsh GUI window is actively focused (key window).
+                if !pasteboard.is_null()
+                    && last_pb_poll.elapsed() >= Duration::from_millis(250)
+                    && active_cowsh_key_window(app, &ptr_to_wid).is_some()
+                {
                     last_pb_poll = Instant::now();
                     let count = msg0_isize(pasteboard, sel(c"changeCount"));
                     if count != last_pb_count {
                         last_pb_count = count;
                         let ns_str = msg1_id_id(pasteboard, sel(c"stringForType:"), pb_type_string);
-                        if let Some(text) = ns_string_to_rust(ns_str)
-                            && !text.is_empty()
-                        {
-                            host.send_h2c(&GuiH2c::ClipboardSet { text });
-                        }
+                        let text = ns_string_to_rust(ns_str).unwrap_or_default();
+                        host.send_h2c(&GuiH2c::ClipboardSet { text });
                     }
                 }
 
@@ -961,17 +1269,34 @@ mod macos {
                             | NS_EVENT_OTHER_MOUSE_UP
                             | NS_EVENT_SCROLL_WHEEL
                     );
-                    let mut wid_opt = ptr_to_wid.get(&(ev_win as usize)).copied();
+                    let is_drag_event = matches!(
+                        ev_type,
+                        NS_EVENT_LEFT_MOUSE_DRAGGED
+                            | NS_EVENT_RIGHT_MOUSE_DRAGGED
+                            | NS_EVENT_OTHER_MOUSE_DRAGGED
+                    );
+                    let is_button_up_event = matches!(
+                        ev_type,
+                        NS_EVENT_LEFT_MOUSE_UP | NS_EVENT_RIGHT_MOUSE_UP | NS_EVENT_OTHER_MOUSE_UP
+                    );
+                    let mut wid_opt = if (is_drag_event || is_button_up_event)
+                        && let Some(dw) = drag_wid
+                        && windows.contains_key(&dw)
+                    {
+                        Some(dw)
+                    } else {
+                        ptr_to_wid.get(&(ev_win as usize)).copied()
+                    };
                     let mut used_screen_hit_test = false;
                     if is_key_event && wid_opt.is_none() {
-                        let key_win = msg0_id(app, sel(c"keyWindow"));
-                        wid_opt = ptr_to_wid.get(&(key_win as usize)).copied().or_else(|| {
+                        wid_opt = active_cowsh_key_window(app, &ptr_to_wid).or_else(|| {
                             windows
                                 .iter()
                                 .find(|(_, w)| !w.is_popup && w.focused)
                                 .map(|(&id, _)| id)
                         });
                     } else if is_pointer_event
+                        && !(is_drag_event || is_button_up_event)
                         && (wid_opt.is_none()
                             || matches!(ev_type, NS_EVENT_MOUSE_MOVED | NS_EVENT_SCROLL_WHEEL))
                     {
@@ -982,14 +1307,21 @@ mod macos {
                             screen_pt,
                             0,
                         );
-                        if win_num > 0
-                            && let Some((&hit_wid, _)) = windows.iter().find(|(_, w)| {
+                        if win_num > 0 {
+                            if let Some((&hit_wid, _)) = windows.iter().find(|(_, w)| {
                                 msg0_isize(w.ns_window, sel(c"windowNumber")) == win_num
-                            })
-                            && wid_opt != Some(hit_wid)
-                        {
-                            wid_opt = Some(hit_wid);
-                            used_screen_hit_test = true;
+                            }) {
+                                if wid_opt != Some(hit_wid) {
+                                    wid_opt = Some(hit_wid);
+                                    used_screen_hit_test = true;
+                                }
+                            } else if matches!(
+                                ev_type,
+                                NS_EVENT_MOUSE_MOVED | NS_EVENT_SCROLL_WHEEL
+                            ) {
+                                // Occluded by a non-cowsh window on top; do not deliver hover/scroll.
+                                wid_opt = None;
+                            }
                         }
                     }
 
@@ -998,6 +1330,9 @@ mod macos {
                         && let Some(win) = windows.get_mut(&wid)
                     {
                         let pointer_coords = |event: Id, win: &NativeWindow, from_screen: bool| {
+                            if win.content_view.is_null() {
+                                return (0, 0, false);
+                            }
                             let win_pt = if from_screen || ev_win != win.ns_window {
                                 let screen_pt = msg0_point(cls(c"NSEvent"), sel(c"mouseLocation"));
                                 msg1_point_point(
@@ -1033,9 +1368,13 @@ mod macos {
                             | NS_EVENT_LEFT_MOUSE_DRAGGED
                             | NS_EVENT_RIGHT_MOUSE_DRAGGED
                             | NS_EVENT_OTHER_MOUSE_DRAGGED => {
+                                let is_dragging = is_drag_event && drag_wid == Some(wid);
+                                if is_dragging {
+                                    last_user_interaction = Some(Instant::now());
+                                }
                                 let (x, y, inside) =
-                                    pointer_coords(event, win, used_screen_hit_test);
-                                if inside && entered_wid != Some(wid) {
+                                    pointer_coords(event, win, used_screen_hit_test || is_dragging);
+                                if (inside || is_dragging) && entered_wid != Some(wid) {
                                     if let Some((mid, mx, my, mt)) = pending_motion.take() {
                                         host.send_h2c(&GuiH2c::PointerMotion {
                                             id: mid,
@@ -1049,12 +1388,12 @@ mod macos {
                                     }
                                     entered_wid = Some(wid);
                                     host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
-                                } else if !inside && entered_wid == Some(wid) {
+                                } else if !inside && !is_dragging && entered_wid == Some(wid) {
                                     pending_motion = None;
                                     entered_wid = None;
                                     host.send_h2c(&GuiH2c::PointerLeave { id: wid });
                                 }
-                                if inside {
+                                if inside || is_dragging {
                                     if let Some((mid, mx, my, mt)) = pending_motion
                                         && mid != wid
                                     {
@@ -1075,8 +1414,11 @@ mod macos {
                             | NS_EVENT_OTHER_MOUSE_DOWN
                             | NS_EVENT_OTHER_MOUSE_UP => {
                                 pending_motion = None;
-                                let (x, y, inside) =
-                                    pointer_coords(event, win, used_screen_hit_test);
+                                let (x, y, inside) = pointer_coords(
+                                    event,
+                                    win,
+                                    used_screen_hit_test || drag_wid == Some(wid),
+                                );
                                 let (button, pressed, btn_bit) = match ev_type {
                                     NS_EVENT_LEFT_MOUSE_DOWN => (BTN_LEFT, true, 1u8 << 0),
                                     NS_EVENT_LEFT_MOUSE_UP => (BTN_LEFT, false, 1u8 << 0),
@@ -1088,19 +1430,24 @@ mod macos {
                                 let should_send = if pressed {
                                     if inside {
                                         win.pressed_buttons |= btn_bit;
+                                        drag_wid = Some(wid);
+                                        last_user_interaction = Some(Instant::now());
                                         true
                                     } else {
                                         false
                                     }
                                 } else if (win.pressed_buttons & btn_bit) != 0 {
                                     win.pressed_buttons &= !btn_bit;
+                                    if win.pressed_buttons == 0 && drag_wid == Some(wid) {
+                                        drag_wid = None;
+                                    }
                                     true
                                 } else {
                                     false
                                 };
                                 if should_send {
-                                    if inside {
-                                        if entered_wid != Some(wid) {
+                                    if inside || !pressed {
+                                        if inside && entered_wid != Some(wid) {
                                             if let Some(old_wid) = entered_wid {
                                                 host.send_h2c(&GuiH2c::PointerLeave {
                                                     id: old_wid,
@@ -1109,12 +1456,14 @@ mod macos {
                                             entered_wid = Some(wid);
                                             host.send_h2c(&GuiH2c::PointerEnter { id: wid, x, y });
                                         }
-                                        host.send_h2c(&GuiH2c::PointerMotion {
-                                            id: wid,
-                                            x,
-                                            y,
-                                            time_ms,
-                                        });
+                                        if inside {
+                                            host.send_h2c(&GuiH2c::PointerMotion {
+                                                id: wid,
+                                                x,
+                                                y,
+                                                time_ms,
+                                            });
+                                        }
                                     }
                                     host.send_h2c(&GuiH2c::PointerButton {
                                         id: wid,
@@ -1136,8 +1485,10 @@ mod macos {
                                 }
                                 let dx = msg0_f64(event, sel(c"scrollingDeltaX"));
                                 let dy = msg0_f64(event, sel(c"scrollingDeltaY"));
-                                let dx_tenths = (-dx * 10.0).round() as i32;
-                                let dy_tenths = (-dy * 10.0).round() as i32;
+                                let precise = msg0_bool(event, sel(c"hasPreciseScrollingDeltas"));
+                                let scale = if precise { 10.0 } else { 150.0 };
+                                let dx_tenths = (-dx * scale).round() as i32;
+                                let dy_tenths = (-dy * scale).round() as i32;
                                 if dx_tenths != 0 || dy_tenths != 0 {
                                     host.send_h2c(&GuiH2c::PointerScroll {
                                         id: wid,
@@ -1148,18 +1499,30 @@ mod macos {
                                 }
                             }
                             NS_EVENT_KEY_DOWN | NS_EVENT_KEY_UP => {
+                                const NS_SHIFT: u64 = 1 << 17;
+                                const NS_CTRL: u64 = 1 << 18;
+                                const NS_OPT: u64 = 1 << 19;
+                                const NS_CMD: u64 = 1 << 20;
+                                const RELEVANT_MODS: u64 = NS_SHIFT | NS_CTRL | NS_OPT | NS_CMD;
+
                                 let pressed = ev_type == NS_EVENT_KEY_DOWN;
                                 let mac_kc = msg0_u16(event, sel(c"keyCode"));
                                 let flags = msg0_usize(event, sel(c"modifierFlags")) as u64;
-                                let has_cmd = (flags & (1 << 20)) != 0;
-                                let has_ctrl = (flags & (1 << 18)) != 0;
-                                // Cmd+Q asks all guest windows to close cleanly.
-                                if pressed && has_cmd && mac_kc == 0x0C {
+                                let mods = flags & RELEVANT_MODS;
+                                if pressed {
+                                    last_user_interaction = Some(Instant::now());
+                                }
+                                if !pressed && suppressed_key_ups.remove(&mac_kc) {
+                                    // Swallow matching keyUp for Cmd+Q / Ctrl+Cmd+F.
+                                } else if pressed && mods == NS_CMD && mac_kc == 0x0C {
+                                    // Cmd+Q asks all guest windows to close cleanly.
+                                    suppressed_key_ups.insert(mac_kc);
                                     for &all_wid in windows.keys() {
                                         host.send_h2c(&GuiH2c::CloseWindow { id: all_wid });
                                     }
-                                } else if pressed && has_cmd && has_ctrl && mac_kc == 0x03 {
+                                } else if pressed && mods == (NS_CMD | NS_CTRL) && mac_kc == 0x03 {
                                     // Ctrl+Cmd+F toggles native macOS Full Screen.
+                                    suppressed_key_ups.insert(mac_kc);
                                     if !win.is_popup {
                                         msg1_void_id(
                                             win.ns_window,
@@ -1168,6 +1531,11 @@ mod macos {
                                         );
                                     }
                                 } else if let Some(evdev_kc) = macos_keycode_to_evdev(mac_kc) {
+                                    if pressed {
+                                        win.pressed_keys.insert(evdev_kc);
+                                    } else {
+                                        win.pressed_keys.remove(&evdev_kc);
+                                    }
                                     let (depressed, locked) = macos_modifiers_to_xkb(flags);
                                     host.send_h2c(&GuiH2c::Modifiers {
                                         id: wid,
@@ -1219,17 +1587,26 @@ mod macos {
                 }
 
                 // 4. Sync window close, resize, and focus state back to guest.
+                let app_hidden = msg0_bool(app, sel(c"isHidden"));
+                let tick_time_ms = started_at.elapsed().as_millis() as u32;
                 let mut closed_wids = Vec::new();
                 for (&wid, win) in &mut windows {
                     let visible = msg0_bool(win.ns_window, sel(c"isVisible"));
-                    if !visible {
+                    let miniaturized = msg0_bool(win.ns_window, sel(c"isMiniaturized"));
+                    if !visible && !app_hidden && !miniaturized {
                         closed_wids.push(wid);
                         continue;
                     }
                     if !win.is_popup {
-                        let is_key = msg0_bool(win.ns_window, sel(c"isKeyWindow"));
+                        let is_key = !app_hidden && msg0_bool(win.ns_window, sel(c"isKeyWindow"));
                         if is_key != win.focused {
                             win.focused = is_key;
+                            if !is_key {
+                                if drag_wid == Some(wid) {
+                                    drag_wid = None;
+                                }
+                                release_window_inputs(&host, wid, win, tick_time_ms);
+                            }
                             host.send_h2c(&GuiH2c::Focus {
                                 id: wid,
                                 focused: is_key,
@@ -1259,14 +1636,18 @@ mod macos {
                     }
                 }
                 for wid in closed_wids {
-                    if entered_wid == Some(wid) {
-                        entered_wid = None;
-                    }
-                    if let Some(win) = windows.remove(&wid) {
-                        ptr_to_wid.remove(&(win.ns_window as usize));
-                        msg0_void(win.ns_window, sel(c"release"));
-                    }
-                    host.send_h2c(&GuiH2c::CloseWindow { id: wid });
+                    destroy_window_tree(
+                        wid,
+                        &mut windows,
+                        &mut ptr_to_wid,
+                        &mut total_pixel_bytes,
+                        &mut entered_wid,
+                        &mut drag_wid,
+                        false,
+                        true,
+                        &host,
+                        tick_time_ms,
+                    );
                 }
 
                 objc_autoreleasePoolPop(pool);
@@ -1274,9 +1655,21 @@ mod macos {
 
             // Clean up any remaining windows on VMM exit.
             let cleanup_pool = objc_autoreleasePoolPush();
-            for (_, win) in windows.drain() {
-                msg0_void(win.ns_window, sel(c"close"));
-                msg0_void(win.ns_window, sel(c"release"));
+            let remaining: Vec<u32> = windows.keys().copied().collect();
+            let time_ms = started_at.elapsed().as_millis() as u32;
+            for wid in remaining {
+                destroy_window_tree(
+                    wid,
+                    &mut windows,
+                    &mut ptr_to_wid,
+                    &mut total_pixel_bytes,
+                    &mut entered_wid,
+                    &mut drag_wid,
+                    true,
+                    false,
+                    &host,
+                    time_ms,
+                );
             }
             if !color_space.is_null() {
                 CGColorSpaceRelease(color_space);
@@ -1319,7 +1712,13 @@ mod tests {
         assert_eq!(GuiH2c::decode(&raw).unwrap(), msg);
 
         let mut byte = [0u8; 1];
-        let rc = unsafe { libc::read(bridge.h2c_notify_fd, byte.as_mut_ptr().cast(), 1) };
+        let rc = unsafe {
+            libc::read(
+                bridge.h2c_notify_fd.as_raw_fd(),
+                byte.as_mut_ptr().cast(),
+                1,
+            )
+        };
         assert_eq!(rc, 1);
     }
 
@@ -1337,5 +1736,40 @@ mod tests {
         );
         // Out of bounds stays outside
         assert!(!scale_pointer_to_frame(-5.0, 10.0, 1200.0, 800.0, 1280, 1000).2);
+    }
+
+    #[test]
+    fn frame_strip_validation_rejects_overflow_oob_and_unaligned_buffers() {
+        assert_eq!(validate_frame_dims(0, 100), None);
+        assert_eq!(validate_frame_dims(100, 0), None);
+        assert_eq!(validate_frame_dims(MAX_WINDOW_DIM + 1, 100), None);
+        assert_eq!(validate_frame_dims(100, MAX_WINDOW_DIM + 1), None);
+        assert_eq!(validate_frame_dims(10, 20), Some((40, 800)));
+
+        // Valid strip covering rows 2..5 of a 10x20 image (3 * 40 = 120 bytes)
+        assert_eq!(
+            validate_frame_strip(10, 20, 2, 3, 120),
+            Some((800, 80, 120))
+        );
+        // Overflow in y + strip_h
+        assert_eq!(validate_frame_strip(10, 20, u32::MAX, 2, 80), None);
+        // Out of bounds y + strip_h > height
+        assert_eq!(validate_frame_strip(10, 20, 18, 3, 120), None);
+        // Zero strip height
+        assert_eq!(validate_frame_strip(10, 20, 0, 0, 0), None);
+        // Truncated buffer (< copy_len)
+        assert_eq!(validate_frame_strip(10, 20, 0, 2, 79), None);
+        // Misaligned buffer (not a multiple of row_bytes)
+        assert_eq!(validate_frame_strip(10, 20, 0, 2, 81), None);
+
+        // Total pixel buffer budget check
+        assert_eq!(check_pixel_budget(100, 40, 60, 120), Some(120));
+        assert_eq!(check_pixel_budget(100, 40, 61, 120), None);
+        assert_eq!(check_pixel_budget(10, 40, 10, 120), None);
+
+        // ISO/JIS/numpad mappings
+        assert_eq!(macos_keycode_to_evdev(0x0A), Some(86));
+        assert_eq!(macos_keycode_to_evdev(0x4C), Some(96));
+        assert_eq!(macos_keycode_to_evdev(0x5D), Some(124));
     }
 }

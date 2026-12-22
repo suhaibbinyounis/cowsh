@@ -187,6 +187,16 @@ impl<'a> Reader<'a> {
         let bytes = self.take(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
+
+    fn finish(self) -> io::Result<()> {
+        if self.pos != self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected trailing gui message bytes",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl GuiC2h {
@@ -286,6 +296,7 @@ impl GuiC2h {
                 let y = r.read_i32()?;
                 let title = r.read_str(4096)?;
                 let app_id = r.read_str(1024)?;
+                r.finish()?;
                 Ok(Self::CreateWindow {
                     id,
                     width,
@@ -298,10 +309,12 @@ impl GuiC2h {
                     y,
                 })
             }
-            2 => Ok(Self::SetTitle {
-                id: r.read_u32()?,
-                title: r.read_str(4096)?,
-            }),
+            2 => {
+                let id = r.read_u32()?;
+                let title = r.read_str(4096)?;
+                r.finish()?;
+                Ok(Self::SetTitle { id, title })
+            }
             3 => {
                 let id = r.read_u32()?;
                 let width = r.read_u32()?;
@@ -309,16 +322,30 @@ impl GuiC2h {
                 let y = r.read_u32()?;
                 let strip_h = r.read_u32()?;
                 let byte_len = r.read_u32()? as usize;
-                if width > GUI_MAX_DIMENSION
+                if width == 0
+                    || height == 0
+                    || strip_h == 0
+                    || width > GUI_MAX_DIMENSION
                     || height > GUI_MAX_DIMENSION
-                    || byte_len > GUI_MAX_STRIP_BYTES * 2
+                    || y.checked_add(strip_h).is_none_or(|end| end > height)
+                    || byte_len > GUI_MAX_STRIP_BYTES
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "gui frame strip exceeds limit",
                     ));
                 }
+                let expected_bytes = (width as usize)
+                    .checked_mul(strip_h as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if expected_bytes != Some(byte_len) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "gui frame strip byte length does not match dimensions",
+                    ));
+                }
                 let bgra = r.take(byte_len)?.to_vec();
+                r.finish()?;
                 Ok(Self::FrameStrip {
                     id,
                     width,
@@ -339,10 +366,18 @@ impl GuiC2h {
                     ));
                 }
                 let scale = if r.pos < r.buf.len() {
-                    r.read_u8()?.max(1)
+                    let s = r.read_u8()?;
+                    if !(1..=8).contains(&s) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "gui commit scale out of range",
+                        ));
+                    }
+                    s
                 } else {
                     1
                 };
+                r.finish()?;
                 Ok(Self::FrameCommit {
                     id,
                     width,
@@ -350,14 +385,22 @@ impl GuiC2h {
                     scale,
                 })
             }
-            5 => Ok(Self::DestroyWindow { id: r.read_u32()? }),
-            6 => Ok(Self::ClipboardSet {
-                text: r.read_str(GUI_MAX_CLIPBOARD_BYTES)?,
-            }),
-            7 => Ok(Self::SetFullscreen {
-                id: r.read_u32()?,
-                fullscreen: r.read_u8()? != 0,
-            }),
+            5 => {
+                let id = r.read_u32()?;
+                r.finish()?;
+                Ok(Self::DestroyWindow { id })
+            }
+            6 => {
+                let text = r.read_str(GUI_MAX_CLIPBOARD_BYTES)?;
+                r.finish()?;
+                Ok(Self::ClipboardSet { text })
+            }
+            7 => {
+                let id = r.read_u32()?;
+                let fullscreen = r.read_u8()? != 0;
+                r.finish()?;
+                Ok(Self::SetFullscreen { id, fullscreen })
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown GuiC2h opcode {other}"),
@@ -485,12 +528,19 @@ impl GuiH2c {
                 let id = r.read_u32()?;
                 let width = r.read_u32()?;
                 let height = r.read_u32()?;
+                if width > GUI_MAX_DIMENSION || height > GUI_MAX_DIMENSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "gui configure dimensions exceed limit",
+                    ));
+                }
                 let focused = r.read_u8()? != 0;
                 let fullscreen = if r.pos < r.buf.len() {
                     r.read_u8()? != 0
                 } else {
                     false
                 };
+                r.finish()?;
                 Ok(Self::Configure {
                     id,
                     width,
@@ -499,56 +549,106 @@ impl GuiH2c {
                     fullscreen,
                 })
             }
-            2 => Ok(Self::CloseWindow { id: r.read_u32()? }),
-            3 => Ok(Self::PointerMotion {
-                id: r.read_u32()?,
-                x: r.read_i32()?,
-                y: r.read_i32()?,
-                time_ms: r.read_u32()?,
-            }),
-            4 => Ok(Self::PointerButton {
-                id: r.read_u32()?,
-                button: r.read_u32()?,
-                pressed: r.read_u8()? != 0,
-                time_ms: r.read_u32()?,
-            }),
-            5 => Ok(Self::PointerScroll {
-                id: r.read_u32()?,
-                dx_tenths: r.read_i32()?,
-                dy_tenths: r.read_i32()?,
-                time_ms: r.read_u32()?,
-            }),
-            6 => Ok(Self::PointerEnter {
-                id: r.read_u32()?,
-                x: r.read_i32()?,
-                y: r.read_i32()?,
-            }),
-            7 => Ok(Self::PointerLeave { id: r.read_u32()? }),
-            8 => Ok(Self::Key {
-                id: r.read_u32()?,
-                keycode: r.read_u32()?,
-                pressed: r.read_u8()? != 0,
-                time_ms: r.read_u32()?,
-            }),
-            9 => Ok(Self::Modifiers {
-                id: r.read_u32()?,
-                depressed: r.read_u32()?,
-                latched: r.read_u32()?,
-                locked: r.read_u32()?,
-                group: r.read_u32()?,
-            }),
-            10 => Ok(Self::Focus {
-                id: r.read_u32()?,
-                focused: r.read_u8()? != 0,
-            }),
-            11 => Ok(Self::ClipboardSet {
-                text: r.read_str(GUI_MAX_CLIPBOARD_BYTES)?,
-            }),
-            12 => Ok(Self::DisplayInfo {
-                width: r.read_u32()?,
-                height: r.read_u32()?,
-                scale: r.read_u32()?,
-            }),
+            2 => {
+                let id = r.read_u32()?;
+                r.finish()?;
+                Ok(Self::CloseWindow { id })
+            }
+            3 => {
+                let msg = Self::PointerMotion {
+                    id: r.read_u32()?,
+                    x: r.read_i32()?,
+                    y: r.read_i32()?,
+                    time_ms: r.read_u32()?,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            4 => {
+                let msg = Self::PointerButton {
+                    id: r.read_u32()?,
+                    button: r.read_u32()?,
+                    pressed: r.read_u8()? != 0,
+                    time_ms: r.read_u32()?,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            5 => {
+                let msg = Self::PointerScroll {
+                    id: r.read_u32()?,
+                    dx_tenths: r.read_i32()?,
+                    dy_tenths: r.read_i32()?,
+                    time_ms: r.read_u32()?,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            6 => {
+                let msg = Self::PointerEnter {
+                    id: r.read_u32()?,
+                    x: r.read_i32()?,
+                    y: r.read_i32()?,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            7 => {
+                let id = r.read_u32()?;
+                r.finish()?;
+                Ok(Self::PointerLeave { id })
+            }
+            8 => {
+                let msg = Self::Key {
+                    id: r.read_u32()?,
+                    keycode: r.read_u32()?,
+                    pressed: r.read_u8()? != 0,
+                    time_ms: r.read_u32()?,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            9 => {
+                let msg = Self::Modifiers {
+                    id: r.read_u32()?,
+                    depressed: r.read_u32()?,
+                    latched: r.read_u32()?,
+                    locked: r.read_u32()?,
+                    group: r.read_u32()?,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            10 => {
+                let msg = Self::Focus {
+                    id: r.read_u32()?,
+                    focused: r.read_u8()? != 0,
+                };
+                r.finish()?;
+                Ok(msg)
+            }
+            11 => {
+                let text = r.read_str(GUI_MAX_CLIPBOARD_BYTES)?;
+                r.finish()?;
+                Ok(Self::ClipboardSet { text })
+            }
+            12 => {
+                let width = r.read_u32()?;
+                let height = r.read_u32()?;
+                let scale = r.read_u32()?;
+                if width > GUI_MAX_DIMENSION || height > GUI_MAX_DIMENSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "gui display dimensions exceed limit",
+                    ));
+                }
+                r.finish()?;
+                Ok(Self::DisplayInfo {
+                    width,
+                    height,
+                    scale,
+                })
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown GuiH2c opcode {other}"),
@@ -675,5 +775,54 @@ mod tests {
             let decoded = GuiH2c::decode(&encoded).unwrap();
             assert_eq!(msg, decoded);
         }
+    }
+
+    #[test]
+    fn rejects_invalid_gui_dimensions_scales_and_trailing_bytes() {
+        let bad_strip = GuiC2h::FrameStrip {
+            id: 1,
+            width: 4,
+            height: 2,
+            y: 1,
+            strip_h: 2,
+            bgra: vec![0; 32],
+        }
+        .encode();
+        assert!(GuiC2h::decode(&bad_strip).is_err());
+
+        let mismatch_strip = GuiC2h::FrameStrip {
+            id: 1,
+            width: 4,
+            height: 2,
+            y: 0,
+            strip_h: 2,
+            bgra: vec![0; 28],
+        }
+        .encode();
+        assert!(GuiC2h::decode(&mismatch_strip).is_err());
+
+        let mut bad_scale = GuiC2h::FrameCommit {
+            id: 1,
+            width: 10,
+            height: 10,
+            scale: 2,
+        }
+        .encode();
+        *bad_scale.last_mut().unwrap() = 9;
+        assert!(GuiC2h::decode(&bad_scale).is_err());
+
+        let mut trailing = GuiC2h::DestroyWindow { id: 1 }.encode();
+        trailing.push(0);
+        assert!(GuiC2h::decode(&trailing).is_err());
+
+        let bad_cfg = GuiH2c::Configure {
+            id: 1,
+            width: GUI_MAX_DIMENSION + 1,
+            height: 10,
+            focused: true,
+            fullscreen: false,
+        }
+        .encode();
+        assert!(GuiH2c::decode(&bad_cfg).is_err());
     }
 }

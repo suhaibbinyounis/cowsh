@@ -5,17 +5,19 @@
 //! GUI apps launch with `cowsh --gui`, which uses cowsh's built-in Wayland-to-macOS window host.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::shim::rewrite_host_arg;
-use crate::store::Store;
+use crate::store::{Store, validate_name};
 use crate::{HostMount, shell_single_quote};
 
 /// Default guest mount point for `$HOME` when launching a desktop app.
@@ -25,6 +27,14 @@ pub const DEFAULT_APP_GUEST_HOME: &str = "/host-home";
 pub const DEFAULT_APP_STATE_GUEST_HOME: &str = "/app-home";
 /// Marker line embedded in generated `.app/Contents/MacOS/launcher` scripts for safe removal.
 pub const APP_LAUNCHER_MARKER: &str = "# cowsh-app v1";
+const APP_LAUNCHER_HEADER: &str = "#!/bin/sh\n# cowsh-app v1\n";
+const APP_REGISTRY_LOCK: &str = ".apps.lock";
+const APP_HEADER_READ_LIMIT: u64 = 256;
+const APP_LOG_TAIL_BYTES: u64 = 256 * 1024;
+const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ICON_DIM: u32 = 4096;
+const MAX_BUNDLE_NAME_BYTES: usize = 200;
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Sentinel emitted between `.desktop` files during guest scan.
 const DESKTOP_SCAN_BEGIN: &str = "___COWSH_DESKTOP_BEGIN___";
 const DESKTOP_SCAN_END: &str = "___COWSH_DESKTOP_END___";
@@ -166,18 +176,147 @@ pub fn app_log_path(store: &Store, slug: &str) -> io::Result<PathBuf> {
     Ok(store.apps_dir().join(slug).join("launch.log"))
 }
 
-/// Reads up to the last `max_lines` lines from an app's `launch.log`.
+struct AppsLock {
+    file: File,
+}
+
+impl AppsLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lock_path = dir.join(APP_REGISTRY_LOCK);
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for AppsLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_file_atomic_exclusive(
+    dir: &Path,
+    prefix: &str,
+    bytes: &[u8],
+    dest: &Path,
+    mode: u32,
+) -> io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut attempt = 0u32;
+    let (mut file, tmp_path) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(
+            ".{prefix}.{}.{nanos}.{seq}.tmp",
+            std::process::id()
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp_path, dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn ensure_not_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_real_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected real directory at {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(path),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads up to the last `max_lines` lines from an app's `launch.log` (bounded to the last 256 KiB).
 /// Returns `Ok(None)` if no log file exists yet.
 pub fn read_app_log(store: &Store, slug: &str, max_lines: usize) -> io::Result<Option<String>> {
     let path = app_log_path(store, slug)?;
-    if !path.is_file() {
-        return Ok(None);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut file = File::open(&path)?;
+    let file_len = meta.len();
+    let truncated = file_len > APP_LOG_TAIL_BYTES;
+    if truncated {
+        file.seek(SeekFrom::End(-(APP_LOG_TAIL_BYTES as i64)))?;
     }
-    let content = fs::read_to_string(&path)?;
+    let mut buf = Vec::with_capacity(file_len.min(APP_LOG_TAIL_BYTES) as usize);
+    file.take(APP_LOG_TAIL_BYTES).read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated && let Some(pos) = text.find('\n') {
+        text.drain(..=pos);
+    }
     if max_lines == 0 {
-        return Ok(Some(content));
+        return Ok(Some(text));
     }
-    let lines: Vec<&str> = content.lines().collect();
+    let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     Ok(Some(lines[start..].join("\n")))
 }
@@ -192,16 +331,22 @@ pub fn clear_app_log(store: &Store, slug: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Clears a registered app's persistent state directory (`$COWSH_HOME/apps/<slug>`).
-/// Returns `true` if saved state existed and was removed.
+/// Clears a registered app's persistent `home/` directory (`$COWSH_HOME/apps/<slug>/home`),
+/// preserving `launch.log`. Returns `true` if saved state existed and was removed.
 pub fn reset_app_state(store: &Store, slug: &str) -> io::Result<bool> {
-    validate_app_slug(slug)?;
-    let dir = store.apps_dir().join(slug);
-    if !dir.exists() {
-        return Ok(false);
+    let home_dir = app_state_home(store, slug)?;
+    match fs::symlink_metadata(&home_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fs::remove_file(&home_dir)?;
+            Ok(true)
+        }
+        Ok(_) => {
+            fs::remove_dir_all(&home_dir)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
-    fs::remove_dir_all(&dir)?;
-    Ok(true)
 }
 
 /// Validates and normalizes an app slug (`a-z`, `0-9`, `-`, `_`).
@@ -262,19 +407,58 @@ pub fn sanitize_bundle_name(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
+    let mut capped = if trimmed.is_empty() {
         "Linux App".to_owned()
     } else {
         trimmed.to_owned()
+    };
+    if capped.len() > MAX_BUNDLE_NAME_BYTES {
+        let mut end = MAX_BUNDLE_NAME_BYTES;
+        while !capped.is_char_boundary(end) {
+            end -= 1;
+        }
+        capped.truncate(end);
+        capped = capped.trim().trim_end_matches('.').to_owned();
+        if capped.is_empty() {
+            return "Linux App".to_owned();
+        }
     }
+    capped
 }
 
 /// Strips FreeDesktop `Exec=` field codes (`%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k`, etc.)
-/// and unescapes `%%` -> `%`.
+/// and unescapes `%%` -> `%`, preserving whitespace inside quoted arguments.
 pub fn clean_desktop_exec(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     while let Some(ch) = chars.next() {
+        if ch == '\0' || ch == '\r' || ch == '\n' {
+            continue;
+        }
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
         if ch == '%' {
             match chars.peek().copied() {
                 Some('%') => {
@@ -292,10 +476,38 @@ pub fn clean_desktop_exec(raw: &str) -> String {
             out.push(ch);
         }
     }
-    // Collapse redundant whitespace while keeping arguments intact.
+    // Collapse redundant whitespace only outside quotes.
     let mut collapsed = String::with_capacity(out.len());
     let mut in_space = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in out.trim().chars() {
+        if escaped {
+            collapsed.push(ch);
+            escaped = false;
+            in_space = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            collapsed.push(ch);
+            escaped = true;
+            in_space = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            collapsed.push(ch);
+            in_space = false;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            collapsed.push(ch);
+            in_space = false;
+            continue;
+        }
         if ch.is_ascii_whitespace() {
             if !in_space {
                 collapsed.push(' ');
@@ -307,6 +519,130 @@ pub fn clean_desktop_exec(raw: &str) -> String {
         }
     }
     collapsed
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((key, _val)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Tokenizes a FreeDesktop `Exec=` line into `(env_assignments, argv)`, handling quotes and
+/// escapes and rejecting unquoted shell metacharacters.
+fn tokenize_desktop_exec(exec: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = exec.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch.is_control() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Exec line contains control characters",
+            ));
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                let Some(next) = chars.next() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Exec line has trailing backslash inside double quotes",
+                    ));
+                };
+                if next.is_control() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Exec line contains control characters",
+                    ));
+                }
+                match next {
+                    '"' | '`' | '$' | '\\' => cur.push(next),
+                    other => {
+                        cur.push('\\');
+                        cur.push(other);
+                    }
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                in_tok = true;
+            }
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Exec line has trailing backslash",
+                    ));
+                };
+                if next.is_control() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Exec line contains control characters",
+                    ));
+                }
+                cur.push(next);
+                in_tok = true;
+            }
+            ';' | '|' | '&' | '`' | '$' | '(' | ')' | '<' | '>' => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Exec line contains unquoted shell metacharacter `{ch}`"),
+                ));
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_tok {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_tok = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                in_tok = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Exec line has unterminated quote",
+        ));
+    }
+    if in_tok {
+        tokens.push(cur);
+    }
+
+    let mut envs = Vec::new();
+    let mut idx = 0usize;
+    if tokens.first().map(String::as_str) == Some("env") {
+        idx = 1;
+    }
+    while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+        envs.push(tokens[idx].clone());
+        idx += 1;
+    }
+    let argv: Vec<String> = tokens.into_iter().skip(idx).collect();
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Exec line has no executable command",
+        ));
+    }
+    Ok((envs, argv))
 }
 
 /// Parses a single FreeDesktop `.desktop` file into a `DesktopEntry`.
@@ -392,9 +728,9 @@ pub fn parse_desktop_entry(filename: &str, content: &str) -> Option<DesktopEntry
     })
 }
 
-/// POSIX shell command run inside a snapshot to dump all `.desktop` files in one pass.
+/// POSIX shell command run inside a snapshot to dump all `.desktop` files in XDG precedence order.
 pub fn build_desktop_scan_command() -> &'static str {
-    "for d in /usr/share/applications /usr/local/share/applications /root/.local/share/applications /var/lib/flatpak/exports/share/applications /root/.local/share/flatpak/exports/share/applications; do \
+    "for d in /root/.local/share/applications /root/.local/share/flatpak/exports/share/applications /var/lib/flatpak/exports/share/applications /usr/local/share/applications /usr/share/applications; do \
        [ -d \"$d\" ] || continue; \
        for f in \"$d\"/*.desktop; do \
          [ -f \"$f\" ] || continue; \
@@ -406,16 +742,26 @@ pub fn build_desktop_scan_command() -> &'static str {
 }
 
 /// Parses the output of `build_desktop_scan_command()` into deduplicated `DesktopEntry` items.
+/// Earlier directories in the scan (for example `/root/.local/share/applications`) take precedence.
 pub fn parse_desktop_scan_output(stdout: &str) -> Vec<DesktopEntry> {
     let mut by_slug: BTreeMap<String, DesktopEntry> = BTreeMap::new();
     let mut current_name: Option<String> = None;
     let mut buf = String::new();
 
     for line in stdout.lines() {
-        if let Some(name) = line.strip_prefix(DESKTOP_SCAN_BEGIN) {
-            current_name = Some(name.trim().to_owned());
-            buf.clear();
-        } else if line.trim() == DESKTOP_SCAN_END {
+        if current_name.is_none()
+            && let Some(name) = line.strip_prefix(DESKTOP_SCAN_BEGIN)
+        {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains('/')
+                && !trimmed.contains("..")
+                && !trimmed.chars().any(|c| c.is_control())
+            {
+                current_name = Some(trimmed.to_owned());
+                buf.clear();
+            }
+        } else if current_name.is_some() && line.trim() == DESKTOP_SCAN_END {
             if let Some(fname) = current_name.take()
                 && let Some(entry) = parse_desktop_entry(&fname, &buf)
             {
@@ -430,14 +776,34 @@ pub fn parse_desktop_scan_output(stdout: &str) -> Vec<DesktopEntry> {
     by_slug.into_values().collect()
 }
 
+fn is_safe_icon_spec(icon: &str) -> bool {
+    !icon.is_empty()
+        && !icon.starts_with('-')
+        && !icon
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '[' | ']'))
+        && !icon.split('/').any(|seg| seg == "..")
+}
+
 /// Builds a guest shell command that locates the highest-resolution PNG or SVG icon
 /// for `icon` (either an absolute path or a FreeDesktop icon theme name), rasterizes
 /// SVG/XPM icons to 512x512 PNG when a guest converter is available, and prints the
 /// PNG payload as base64 between `ICON_B64_BEGIN` and `ICON_B64_END` (capped at 2 MiB).
 pub fn build_icon_extract_command(icon: &str) -> String {
-    let icon_q = shell_single_quote(icon.trim());
+    let trimmed = icon.trim();
+    if !is_safe_icon_spec(trimmed) {
+        return ":".to_owned();
+    }
+    let icon_q = shell_single_quote(trimmed);
+    let icon_esc = trimmed.replace('\\', "\\\\");
+    let stem_esc = match trimmed.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s.replace('\\', "\\\\"),
+        _ => icon_esc.clone(),
+    };
+    let icon_esc_q = shell_single_quote(&icon_esc);
+    let stem_esc_q = shell_single_quote(&stem_esc);
     format!(
-        "ICON={icon_q}; STEM=\"${{ICON%.*}}\"; FOUND=''; KIND=''; \
+        "ICON={icon_q}; STEM=\"${{ICON%.*}}\"; ICON_PAT={icon_esc_q}; STEM_PAT={stem_esc_q}; FOUND=''; KIND=''; \
          if [ -f \"$ICON\" ]; then \
            case \"$ICON\" in \
              *.png|*.PNG) FOUND=\"$ICON\"; KIND=png ;; \
@@ -447,11 +813,11 @@ pub fn build_icon_extract_command(icon: &str) -> String {
          fi; \
          if [ -z \"$FOUND\" ]; then \
            for root in \
-             /usr/share/icons/hicolor \
-             /usr/local/share/icons/hicolor \
              /root/.local/share/icons/hicolor \
+             /root/.local/share/flatpak/exports/share/icons/hicolor \
              /var/lib/flatpak/exports/share/icons/hicolor \
-             /root/.local/share/flatpak/exports/share/icons/hicolor; do \
+             /usr/local/share/icons/hicolor \
+             /usr/share/icons/hicolor; do \
              for sz in 512x512 256x256 192x192 128x128 96x96 64x64 48x48 32x32; do \
                for cand in \"$root/$sz/apps/$ICON.png\" \"$root/$sz/apps/$STEM.png\" \"$root/$sz/apps/$ICON\"; do \
                  if [ -f \"$cand\" ]; then \
@@ -462,7 +828,7 @@ pub fn build_icon_extract_command(icon: &str) -> String {
            done; \
          fi; \
          if [ -z \"$FOUND\" ]; then \
-           for dir in /usr/share/pixmaps /usr/local/share/pixmaps /usr/share/icons; do \
+           for dir in /usr/local/share/pixmaps /usr/share/pixmaps /usr/share/icons; do \
              for cand in \"$dir/$ICON.png\" \"$dir/$STEM.png\" \"$dir/$ICON\"; do \
                if [ -f \"$cand\" ]; then \
                  case \"$cand\" in *.png|*.PNG) FOUND=\"$cand\"; KIND=png; break 2 ;; esac; \
@@ -472,11 +838,11 @@ pub fn build_icon_extract_command(icon: &str) -> String {
          fi; \
          if [ -z \"$FOUND\" ]; then \
            for root in \
-             /usr/share/icons/hicolor \
-             /usr/local/share/icons/hicolor \
              /root/.local/share/icons/hicolor \
+             /root/.local/share/flatpak/exports/share/icons/hicolor \
              /var/lib/flatpak/exports/share/icons/hicolor \
-             /root/.local/share/flatpak/exports/share/icons/hicolor; do \
+             /usr/local/share/icons/hicolor \
+             /usr/share/icons/hicolor; do \
              for cand in \"$root/scalable/apps/$ICON.svg\" \"$root/scalable/apps/$STEM.svg\" \"$root/scalable/apps/$ICON\"; do \
                if [ -f \"$cand\" ]; then \
                  case \"$cand\" in *.svg|*.SVG) FOUND=\"$cand\"; KIND=svg; break 2 ;; esac; \
@@ -485,7 +851,7 @@ pub fn build_icon_extract_command(icon: &str) -> String {
            done; \
          fi; \
          if [ -z \"$FOUND\" ]; then \
-           for dir in /usr/share/pixmaps /usr/local/share/pixmaps; do \
+           for dir in /usr/local/share/pixmaps /usr/share/pixmaps; do \
              for cand in \"$dir/$ICON.svg\" \"$dir/$STEM.svg\" \"$dir/$ICON.xpm\" \"$dir/$STEM.xpm\"; do \
                if [ -f \"$cand\" ]; then \
                  case \"$cand\" in \
@@ -497,48 +863,55 @@ pub fn build_icon_extract_command(icon: &str) -> String {
            done; \
          fi; \
          if [ -z \"$FOUND\" ] && command -v find >/dev/null 2>&1; then \
-           FOUND=$(find /usr/share/icons /usr/local/share/icons /usr/share/pixmaps /var/lib/flatpak/exports/share/icons /root/.local/share/icons \\( -type f -o -type l \\) \\( -iname \"$STEM.png\" -o -iname \"$ICON.png\" \\) 2>/dev/null | head -n 1); \
+           FOUND=$(find /usr/share/icons /usr/local/share/icons /usr/share/pixmaps /var/lib/flatpak/exports/share/icons /root/.local/share/icons \\( -type f -o -type l \\) \\( -iname \"$STEM_PAT.png\" -o -iname \"$ICON_PAT.png\" \\) 2>/dev/null | head -n 1); \
            if [ -n \"$FOUND\" ]; then KIND=png; else \
-             FOUND=$(find /usr/share/icons /usr/local/share/icons /usr/share/pixmaps /var/lib/flatpak/exports/share/icons /root/.local/share/icons \\( -type f -o -type l \\) \\( -iname \"$STEM.svg\" -o -iname \"$ICON.svg\" \\) 2>/dev/null | head -n 1); \
+             FOUND=$(find /usr/share/icons /usr/local/share/icons /usr/share/pixmaps /var/lib/flatpak/exports/share/icons /root/.local/share/icons \\( -type f -o -type l \\) \\( -iname \"$STEM_PAT.svg\" -o -iname \"$ICON_PAT.svg\" \\) 2>/dev/null | head -n 1); \
              if [ -n \"$FOUND\" ]; then KIND=svg; fi; \
            fi; \
          fi; \
-         OUT_PNG=''; TMP_PNG=''; \
+         OUT_PNG=''; TMP_DIR=''; \
          if [ \"$KIND\" = png ] && [ -f \"$FOUND\" ]; then \
            OUT_PNG=\"$FOUND\"; \
          elif [ \"$KIND\" = svg ] && [ -f \"$FOUND\" ]; then \
-           TMP_PNG=\"/tmp/.cowsh-icon-$$.png\"; \
-           if command -v rsvg-convert >/dev/null 2>&1; then \
-             rsvg-convert -w 512 -h 512 \"$FOUND\" -o \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
-           elif command -v magick >/dev/null 2>&1; then \
-             magick -background none \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
-           elif command -v convert >/dev/null 2>&1; then \
-             convert -background none \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
-           elif command -v python3 >/dev/null 2>&1; then \
-             python3 -c 'import sys; import gi; gi.require_version(\"GdkPixbuf\",\"2.0\"); from gi.repository import GdkPixbuf; pb=GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1],512,512,True); pb.savev(sys.argv[2],\"png\",[],[])' \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           TMP_DIR=$(mktemp -d /tmp/.cowsh-icon.XXXXXX 2>/dev/null || true); \
+           if [ -n \"$TMP_DIR\" ]; then \
+             TMP_PNG=\"$TMP_DIR/icon.png\"; \
+             if command -v rsvg-convert >/dev/null 2>&1; then \
+               rsvg-convert -w 512 -h 512 -o \"$TMP_PNG\" -- \"$FOUND\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+             elif command -v magick >/dev/null 2>&1; then \
+               magick -limit memory 128MiB -limit map 256MiB -limit time 10 -background none -size 512x512 -- \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+             elif command -v convert >/dev/null 2>&1; then \
+               convert -limit memory 128MiB -limit map 256MiB -limit time 10 -background none -size 512x512 -- \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+             elif command -v python3 >/dev/null 2>&1; then \
+               python3 -c 'import sys; import gi; gi.require_version(\"GdkPixbuf\",\"2.0\"); from gi.repository import GdkPixbuf; pb=GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1],512,512,True); pb.savev(sys.argv[2],\"png\",[],[])' \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+             fi; \
            fi; \
          elif [ \"$KIND\" = xpm ] && [ -f \"$FOUND\" ]; then \
-           TMP_PNG=\"/tmp/.cowsh-icon-$$.png\"; \
-           if command -v magick >/dev/null 2>&1; then \
-             magick \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
-           elif command -v convert >/dev/null 2>&1; then \
-             convert \"$FOUND\" -resize 512x512 \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+           TMP_DIR=$(mktemp -d /tmp/.cowsh-icon.XXXXXX 2>/dev/null || true); \
+           if [ -n \"$TMP_DIR\" ]; then \
+             TMP_PNG=\"$TMP_DIR/icon.png\"; \
+             if command -v magick >/dev/null 2>&1; then \
+               magick -limit memory 128MiB -limit map 256MiB -limit time 10 -- \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+             elif command -v convert >/dev/null 2>&1; then \
+               convert -limit memory 128MiB -limit map 256MiB -limit time 10 -- \"$FOUND\" \"$TMP_PNG\" 2>/dev/null && OUT_PNG=\"$TMP_PNG\"; \
+             fi; \
            fi; \
          fi; \
          if [ -n \"$OUT_PNG\" ] && [ -f \"$OUT_PNG\" ]; then \
            SZ=$(wc -c < \"$OUT_PNG\" 2>/dev/null || echo 9999999); \
-           if [ \"$SZ\" -le 2097152 ] && command -v base64 >/dev/null 2>&1; then \
+           if [ \"$SZ\" -le {MAX_ICON_BYTES} ] && command -v base64 >/dev/null 2>&1; then \
              printf '{ICON_B64_BEGIN}\\n'; \
              base64 \"$OUT_PNG\"; \
              printf '\\n{ICON_B64_END}\\n'; \
            fi; \
          fi; \
-         if [ -n \"$TMP_PNG\" ]; then rm -f \"$TMP_PNG\"; fi"
+         if [ -n \"$TMP_DIR\" ]; then rm -rf \"$TMP_DIR\"; fi"
     )
 }
 
-/// Decodes a PNG payload emitted by `build_icon_extract_command`.
+/// Decodes a PNG payload emitted by `build_icon_extract_command` (strict RFC 4648, capped at 2 MiB).
 pub fn parse_icon_extract_output(stdout: &str) -> Option<Vec<u8>> {
+    let max_b64_len = MAX_ICON_BYTES.div_ceil(3) * 4;
     let mut collecting = false;
     let mut b64 = String::new();
     for line in stdout.lines() {
@@ -549,14 +922,22 @@ pub fn parse_icon_extract_output(stdout: &str) -> Option<Vec<u8>> {
         } else if trimmed == ICON_B64_END {
             if collecting && !b64.is_empty() {
                 let bytes = decode_base64(&b64)?;
-                // Verify PNG magic header.
-                if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+                if bytes.len() <= MAX_ICON_BYTES
+                    && bytes.len() >= 8
+                    && &bytes[..8] == b"\x89PNG\r\n\x1a\n"
+                {
                     return Some(bytes);
                 }
             }
             return None;
         } else if collecting {
-            b64.push_str(trimmed);
+            let clean_len = trimmed.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+            if b64.len().checked_add(clean_len)? > max_b64_len {
+                return None;
+            }
+            for ch in trimmed.chars().filter(|c| !c.is_ascii_whitespace()) {
+                b64.push(ch);
+            }
         }
     }
     None
@@ -577,36 +958,89 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.as_chunks::<4>().0 {
+    let chunks = clean.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity((chunks.len() * 3).min(MAX_ICON_BYTES));
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
+        if chunk[2] == b'=' {
+            // Two padding characters allowed only on final quartet, with zeroed trailing bits.
+            if !is_last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return None;
+            }
+        } else {
             let c = val(chunk[2])?;
             out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
+            if chunk[3] == b'=' {
+                if !is_last || (c & 0x03) != 0 {
+                    return None;
+                }
+            } else {
                 let d = val(chunk[3])?;
                 out.push((c << 6) | d);
             }
+        }
+        if out.len() > MAX_ICON_BYTES {
+            return None;
         }
     }
     Some(out)
 }
 
-/// Converts a PNG image into `Contents/Resources/AppIcon.icns` inside `bundle_path`
-/// using macOS's built-in `sips` and `iconutil` tools. Returns `Ok(true)` if created.
-pub fn install_app_icon_png(bundle_path: &Path, png_bytes: &[u8]) -> io::Result<bool> {
-    if png_bytes.len() < 8 || &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return Ok(false);
+fn validate_png_ihdr(png_bytes: &[u8]) -> bool {
+    if png_bytes.len() < 33 || png_bytes.len() > MAX_ICON_BYTES {
+        return false;
     }
+    if &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let ihdr_len = u32::from_be_bytes([png_bytes[8], png_bytes[9], png_bytes[10], png_bytes[11]]);
+    if ihdr_len != 13 || &png_bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+    let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+    w > 0 && h > 0 && w <= MAX_ICON_DIM && h <= MAX_ICON_DIM
+}
+
+fn create_exclusive_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("cowsh-icon-{}-{nanos}", std::process::id()));
+    let base = std::env::temp_dir();
+    let mut attempt = 0u32;
+    loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Converts a PNG image into `Contents/Resources/AppIcon.icns` inside `bundle_path`
+/// using macOS's built-in `sips` and `iconutil` tools. Returns `Ok(true)` if created.
+pub fn install_app_icon_png(bundle_path: &Path, png_bytes: &[u8]) -> io::Result<bool> {
+    if !validate_png_ihdr(png_bytes) {
+        return Ok(false);
+    }
+    let work_dir = create_exclusive_temp_dir("cowsh-icon")?;
+    let _cleanup = TempDirGuard(work_dir.clone());
     let iconset_dir = work_dir.join("AppIcon.iconset");
-    fs::create_dir_all(&iconset_dir)?;
+    fs::create_dir(&iconset_dir)?;
     let src_png = work_dir.join("source.png");
     fs::write(&src_png, png_bytes)?;
 
@@ -620,6 +1054,7 @@ pub fn install_app_icon_png(bundle_path: &Path, png_bytes: &[u8]) -> io::Result<
         ("256", "icon_256x256.png"),
         ("512", "icon_256x256@2x.png"),
         ("512", "icon_512x512.png"),
+        ("1024", "icon_512x512@2x.png"),
     ];
     let mut sips_ok = true;
     for &(px, fname) in sizes {
@@ -640,9 +1075,12 @@ pub fn install_app_icon_png(bundle_path: &Path, png_bytes: &[u8]) -> io::Result<
 
     let mut created = false;
     if sips_ok {
-        let resources_dir = bundle_path.join("Contents").join("Resources");
-        fs::create_dir_all(&resources_dir)?;
+        let contents_dir = bundle_path.join("Contents");
+        ensure_real_dir(&contents_dir)?;
+        let resources_dir = contents_dir.join("Resources");
+        ensure_real_dir(&resources_dir)?;
         let icns_path = resources_dir.join("AppIcon.icns");
+        ensure_not_symlink(&icns_path)?;
         let status = Command::new("/usr/bin/iconutil")
             .args(["-c", "icns", "-o"])
             .arg(&icns_path)
@@ -655,7 +1093,6 @@ pub fn install_app_icon_png(bundle_path: &Path, png_bytes: &[u8]) -> io::Result<
         }
     }
 
-    let _ = fs::remove_dir_all(&work_dir);
     Ok(created)
 }
 
@@ -666,6 +1103,9 @@ pub fn host_iana_timezone() -> Option<String> {
     let (_, tz) = target_str.split_once("zoneinfo/")?;
     let tz = tz.trim().trim_start_matches('/');
     if tz.is_empty()
+        || tz
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || !tz
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
@@ -695,21 +1135,27 @@ pub fn load_registry(store: &Store) -> io::Result<BTreeMap<String, AppSpec>> {
     })
 }
 
-fn save_registry(store: &Store, map: &BTreeMap<String, AppSpec>) -> io::Result<()> {
+fn save_registry_locked(store: &Store, map: &BTreeMap<String, AppSpec>) -> io::Result<()> {
     let dir = store.apps_dir();
-    fs::create_dir_all(&dir)?;
     let path = registry_path(store);
-    let tmp = dir.join(format!(".apps.json.tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(map)
         .map_err(|e| io::Error::other(format!("serialize apps registry: {e}")))?;
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    write_file_atomic_exclusive(&dir, "apps.json", &bytes, &path, 0o600)
 }
 
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        let code = ch as u32;
+        if !(ch == '\t'
+            || ch == '\n'
+            || ch == '\r'
+            || (0x20..=0xD7FF).contains(&code)
+            || (0xE000..=0xFFFD).contains(&code)
+            || (0x10000..=0x10FFFF).contains(&code))
+        {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -765,13 +1211,19 @@ fn render_info_plist(spec: &AppSpec, has_icon: bool) -> String {
     )
 }
 
+fn strip_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
     let bin_quoted = shell_single_quote(&cowsh_bin.display().to_string());
     let slug_quoted = shell_single_quote(&spec.slug);
+    let safe_name = strip_control_chars(&spec.name);
+    let safe_snap = strip_control_chars(&spec.snapshot);
     let header = format!(
         "#!/bin/sh\n\
          {APP_LAUNCHER_MARKER}\n\
-         # App: {} (snapshot: {})\n\
+         # App: {safe_name} (snapshot: {safe_snap})\n\
          export PATH=\"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${{PATH:-}}\"\n\
          if [ -z \"${{COWSH_BIN:-}}\" ]; then\n\
            COWSH_BIN={bin_quoted}\n\
@@ -783,8 +1235,7 @@ fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
            case \"$1\" in\n\
              -psn_*) shift ;;\n\
            esac\n\
-         fi\n",
-        spec.name, spec.snapshot
+         fi\n"
     );
     if spec.terminal {
         format!(
@@ -792,23 +1243,40 @@ fn render_launcher_script(spec: &AppSpec, cowsh_bin: &Path) -> String {
              if [ -t 0 ] && [ -t 1 ]; then\n\
                exec \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\"\n\
              fi\n\
+             _sq() {{\n\
+               _s=$(printf '%sX' \"$1\" | sed \"s/'/'\\\\\\\\''/g\")\n\
+               printf \"'%s'\" \"${{_s%X}}\"\n\
+             }}\n\
+             _CMD=\"$(_sq \"$COWSH_BIN\") app launch {slug_quoted}\"\n\
+             if [ $# -gt 0 ]; then\n\
+               _CMD=\"$_CMD --\"\n\
+               for _arg in \"$@\"; do\n\
+                 _CMD=\"$_CMD $(_sq \"$_arg\")\"\n\
+               done\n\
+             fi\n\
              exec /usr/bin/osascript -e 'on run argv' \\\n\
                -e 'set cmd to item 1 of argv' \\\n\
                -e 'tell application \"Terminal\"' \\\n\
                -e '  activate' \\\n\
                -e '  do script cmd' \\\n\
                -e 'end tell' \\\n\
-               -e 'end run' \"'$COWSH_BIN' app launch {slug_quoted}\"\n"
+               -e 'end run' \"$_CMD\"\n"
         )
+    } else if !spec.gui {
+        format!("{header}exec \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\"\n")
     } else {
-        let name_quoted = shell_single_quote(&spec.name);
-        let snap_quoted = shell_single_quote(&spec.snapshot);
+        let name_quoted = shell_single_quote(&safe_name);
+        let snap_quoted = shell_single_quote(&safe_snap);
         format!(
             "{header}\
              if [ ! -t 2 ]; then\n\
                LOG_DIR=\"${{COWSH_HOME:-$HOME/.cowsh}}/apps/{slug}\"\n\
                LOG_FILE=\"$LOG_DIR/launch.log\"\n\
                mkdir -p \"$LOG_DIR\" 2>/dev/null || true\n\
+               if [ -f \"$LOG_FILE\" ]; then\n\
+                 _SZ=$(wc -c < \"$LOG_FILE\" 2>/dev/null || echo 0)\n\
+                 if [ \"$_SZ\" -gt 1048576 ]; then mv -f \"$LOG_FILE\" \"$LOG_FILE.1\" 2>/dev/null || true; fi\n\
+               fi\n\
                printf '\\n=== [%s] launch %s (snapshot: %s) ===\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\" {name_quoted} {snap_quoted} >>\"$LOG_FILE\" 2>/dev/null || true\n\
                START_TS=\"$(date +%s 2>/dev/null || echo 0)\"\n\
                \"$COWSH_BIN\" app launch {slug_quoted} -- \"$@\" >>\"$LOG_FILE\" 2>&1\n\
@@ -849,35 +1317,105 @@ pub fn install_app_with_icon(
     icon_png: Option<&[u8]>,
 ) -> io::Result<AppSpec> {
     validate_app_slug(&spec.slug)?;
-    if !spec.guest_home.starts_with('/') || spec.guest_home.contains('\0') {
+    validate_name(&spec.snapshot)?;
+    if !spec.guest_home.starts_with('/') || spec.guest_home.chars().any(|c| c.is_control()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("guest home path `{}` must be absolute", spec.guest_home),
         ));
     }
+    let has_app_ext = spec
+        .bundle_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    if !has_app_ext {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "bundle path `{}` must end with .app",
+                spec.bundle_path.display()
+            ),
+        ));
+    }
+
+    let _lock = AppsLock::acquire(&store.apps_dir())?;
+    let mut reg = load_registry(store)?;
+    if let Some(conflict) = reg
+        .keys()
+        .find(|k| k.as_str() != spec.slug && k.eq_ignore_ascii_case(&spec.slug))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "app slug `{}` collides with existing `{conflict}` on case-insensitive filesystems",
+                spec.slug
+            ),
+        ));
+    }
+
+    // Refuse to overwrite any existing bundle that is not a verified cowsh .app bundle.
+    match fs::symlink_metadata(&spec.bundle_path) {
+        Ok(_) => {
+            if !is_cowsh_app_bundle(&spec.bundle_path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to overwrite non-cowsh app bundle at {}",
+                        spec.bundle_path.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = spec.bundle_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::create_dir(&spec.bundle_path)?;
+        }
+        Err(e) => return Err(e),
+    }
 
     let contents_dir = spec.bundle_path.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
-    fs::create_dir_all(&macos_dir)?;
+    let resources_dir = contents_dir.join("Resources");
+    let plist_path = contents_dir.join("Info.plist");
+    let launcher_path = macos_dir.join("launcher");
+    let icns_path = resources_dir.join("AppIcon.icns");
 
-    let mut has_icon = contents_dir
-        .join("Resources")
-        .join("AppIcon.icns")
-        .is_file();
+    ensure_real_dir(&contents_dir)?;
+    ensure_real_dir(&macos_dir)?;
+    ensure_not_symlink(&resources_dir)?;
+    if resources_dir.symlink_metadata().is_ok() {
+        ensure_real_dir(&resources_dir)?;
+    }
+    ensure_not_symlink(&plist_path)?;
+    ensure_not_symlink(&launcher_path)?;
+    ensure_not_symlink(&icns_path)?;
+
+    let mut has_icon = fs::symlink_metadata(&icns_path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
     if let Some(png) = icon_png
         && let Ok(true) = install_app_icon_png(&spec.bundle_path, png)
     {
         has_icon = true;
     }
 
-    let plist_path = contents_dir.join("Info.plist");
-    fs::write(&plist_path, render_info_plist(&spec, has_icon))?;
-
-    let launcher_path = macos_dir.join("launcher");
-    let tmp = macos_dir.join(format!(".launcher.tmp.{}", std::process::id()));
-    fs::write(&tmp, render_launcher_script(&spec, cowsh_bin))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    fs::rename(&tmp, &launcher_path)?;
+    write_file_atomic_exclusive(
+        &contents_dir,
+        "Info.plist",
+        render_info_plist(&spec, has_icon).as_bytes(),
+        &plist_path,
+        0o644,
+    )?;
+    write_file_atomic_exclusive(
+        &macos_dir,
+        "launcher",
+        render_launcher_script(&spec, cowsh_bin).as_bytes(),
+        &launcher_path,
+        0o755,
+    )?;
 
     if has_icon {
         let _ = Command::new("/usr/bin/touch")
@@ -887,9 +1425,8 @@ pub fn install_app_with_icon(
             .status();
     }
 
-    let mut reg = load_registry(store)?;
     reg.insert(spec.slug.clone(), spec.clone());
-    save_registry(store, &reg)?;
+    save_registry_locked(store, &reg)?;
     Ok(spec)
 }
 
@@ -901,10 +1438,39 @@ pub fn is_cowsh_app_bundle(bundle_path: &Path) -> bool {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return false;
     }
-    let launcher_path = bundle_path.join("Contents").join("MacOS").join("launcher");
-    fs::read_to_string(&launcher_path)
-        .map(|content| content.contains(APP_LAUNCHER_MARKER))
-        .unwrap_or(false)
+    let contents = bundle_path.join("Contents");
+    let Ok(cmeta) = fs::symlink_metadata(&contents) else {
+        return false;
+    };
+    if cmeta.file_type().is_symlink() || !cmeta.is_dir() {
+        return false;
+    }
+    let macos = contents.join("MacOS");
+    let Ok(mmeta) = fs::symlink_metadata(&macos) else {
+        return false;
+    };
+    if mmeta.file_type().is_symlink() || !mmeta.is_dir() {
+        return false;
+    }
+    let launcher_path = macos.join("launcher");
+    let Ok(lmeta) = fs::symlink_metadata(&launcher_path) else {
+        return false;
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return false;
+    }
+    let Ok(file) = File::open(&launcher_path) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    if file
+        .take(APP_HEADER_READ_LIMIT)
+        .read_to_end(&mut header)
+        .is_err()
+    {
+        return false;
+    }
+    header.starts_with(APP_LAUNCHER_HEADER.as_bytes())
 }
 
 /// Discovers all `cowsh`-managed `.app` bundles belonging to `store` (and, when
@@ -1025,6 +1591,10 @@ pub fn remove_all_apps(store: &Store, include_default_dir: bool) -> io::Result<V
         {
             parent_dirs.push(parent.to_path_buf());
         }
+        // Re-verify immediately before removal to minimize TOCTOU window.
+        if !is_cowsh_app_bundle(&bundle) {
+            continue;
+        }
         match remove_bundle_dir_force(&bundle) {
             Ok(()) => removed.push(bundle),
             Err(err) => {
@@ -1052,9 +1622,12 @@ pub fn remove_all_apps(store: &Store, include_default_dir: bool) -> io::Result<V
         remove_empty_cowsh_apps_dir(&dir);
     }
 
-    let reg_file = registry_path(store);
-    if reg_file.exists() {
-        let _ = fs::remove_file(reg_file);
+    if store.apps_dir().is_dir() {
+        let _lock = AppsLock::acquire(&store.apps_dir())?;
+        let reg_file = registry_path(store);
+        if reg_file.exists() {
+            let _ = fs::remove_file(reg_file);
+        }
     }
 
     Ok(removed)
@@ -1063,17 +1636,27 @@ pub fn remove_all_apps(store: &Store, include_default_dir: bool) -> io::Result<V
 /// Removes a registered app and safely deletes its `.app` bundle if it carries `APP_LAUNCHER_MARKER`.
 pub fn remove_app(store: &Store, slug: &str) -> io::Result<bool> {
     validate_app_slug(slug)?;
+    if !store.apps_dir().is_dir() {
+        return Ok(false);
+    }
+    let _lock = AppsLock::acquire(&store.apps_dir())?;
     let mut reg = load_registry(store)?;
-    let Some(spec) = reg.remove(slug) else {
+    let Some(spec) = reg.get(slug).cloned() else {
         return Ok(false);
     };
     if is_cowsh_app_bundle(&spec.bundle_path) {
-        let _ = fs::remove_dir_all(&spec.bundle_path);
+        remove_bundle_dir_force(&spec.bundle_path)?;
         if let Some(parent) = spec.bundle_path.parent() {
             remove_empty_cowsh_apps_dir(parent);
         }
+    } else if fs::symlink_metadata(&spec.bundle_path).is_ok() {
+        eprintln!(
+            "Warning: refusing to remove non-cowsh app bundle at {}",
+            spec.bundle_path.display()
+        );
     }
-    save_registry(store, &reg)?;
+    reg.remove(slug);
+    save_registry_locked(store, &reg)?;
     Ok(true)
 }
 
@@ -1146,43 +1729,68 @@ pub fn resolve_app(store: &Store, query: &str) -> io::Result<Option<AppSpec>> {
     pick_unique(by_short)
 }
 
-/// Builds the guest shell command to execute `spec` with optional host file arguments rewritten
-/// into `spec.guest_home`.
-pub fn build_app_guest_command(
+fn format_quoted_command(envs: &[String], argv: &[String]) -> String {
+    let mut parts = Vec::with_capacity(envs.len() + argv.len() + 1);
+    if !envs.is_empty() {
+        parts.push("env".to_owned());
+        for kv in envs {
+            parts.push(shell_single_quote(kv));
+        }
+    }
+    for tok in argv {
+        parts.push(shell_single_quote(tok));
+    }
+    parts.join(" ")
+}
+
+fn prepare_app_argv(
     spec: &AppSpec,
     host_home: Option<&Path>,
     raw_args: &[String],
-) -> String {
-    let mut cmd = spec.exec.clone();
+    inject_no_sandbox: bool,
+) -> io::Result<(Vec<String>, Vec<String>)> {
+    let (envs, mut argv) = tokenize_desktop_exec(&spec.exec)?;
+    if inject_no_sandbox {
+        let mut insert_at = 1usize;
+        for flag in ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] {
+            if !argv[1..].iter().any(|t| t == flag) {
+                argv.insert(insert_at, flag.to_owned());
+                insert_at += 1;
+            }
+        }
+    }
     for arg in raw_args {
         let rewritten = if let Some(home) = host_home {
             rewrite_host_arg(arg, home, &spec.guest_home)
         } else {
             arg.clone()
         };
-        cmd.push(' ');
-        cmd.push_str(&shell_single_quote(&rewritten));
+        argv.push(rewritten);
     }
-    cmd
+    Ok((envs, argv))
+}
+
+/// Builds the guest shell command to execute `spec` with optional host file arguments rewritten
+/// into `spec.guest_home`. Every token is safely tokenized and single-quoted.
+pub fn build_app_guest_command(
+    spec: &AppSpec,
+    host_home: Option<&Path>,
+    raw_args: &[String],
+) -> String {
+    match prepare_app_argv(spec, host_home, raw_args, false) {
+        Ok((envs, argv)) => format_quoted_command(&envs, &argv),
+        Err(_) => "echo 'cowsh-app: rejected unsafe Exec line' >&2; exit 1".to_owned(),
+    }
 }
 
 fn exec_basename(exec: &str) -> Option<String> {
-    for tok in exec.split_whitespace() {
-        let trimmed = tok.trim_matches(|c| c == '"' || c == '\'');
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Skip leading `env` or `KEY=VAL` assignments in .desktop Exec lines.
-        if trimmed == "env" || (trimmed.contains('=') && !trimmed.starts_with('/')) {
-            continue;
-        }
-        let base = Path::new(trimmed)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(trimmed);
-        return Some(base.to_ascii_lowercase());
-    }
-    None
+    let (_, argv) = tokenize_desktop_exec(exec).ok()?;
+    let bin = argv.first()?;
+    let base = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin);
+    Some(base.to_ascii_lowercase())
 }
 
 fn is_chromium_or_electron(bin: &str) -> bool {
@@ -1252,11 +1860,19 @@ pub fn build_app_launch_plan_with_options(
 ) -> io::Result<AppLaunchPlan> {
     let mut mount: Option<HostMount> = None;
     let mut guest_app_home: Option<String> = None;
+    let mut host_home_mounted = false;
 
     if spec.persist {
         let state_home = app_state_home(store, &spec.slug)?;
         fs::create_dir_all(&state_home)?;
         let mapped_inside_host_home = if spec.mount_home
+            && let Some(hh) = host_home
+            && let Ok(canon_state) = fs::canonicalize(&state_home)
+            && let Ok(canon_hh) = fs::canonicalize(hh)
+            && let Ok(rel) = canon_state.strip_prefix(&canon_hh)
+        {
+            Some((hh.to_path_buf(), rel.to_path_buf()))
+        } else if spec.mount_home
             && let Some(hh) = host_home
             && let Ok(rel) = state_home.strip_prefix(hh)
         {
@@ -1268,6 +1884,7 @@ pub fn build_app_launch_plan_with_options(
             let base = spec.guest_home.trim_end_matches('/');
             guest_app_home = Some(format!("{base}/{}", rel.to_string_lossy()));
             mount = Some(HostMount::new(hh, spec.guest_home.clone()));
+            host_home_mounted = true;
         } else {
             guest_app_home = Some(DEFAULT_APP_STATE_GUEST_HOME.to_owned());
             mount = Some(HostMount::new(state_home, DEFAULT_APP_STATE_GUEST_HOME));
@@ -1276,6 +1893,7 @@ pub fn build_app_launch_plan_with_options(
         && let Some(hh) = host_home
     {
         mount = Some(HostMount::new(hh.to_path_buf(), spec.guest_home.clone()));
+        host_home_mounted = true;
     }
 
     let mut setup_parts = vec!["export PATH=\"$PATH:/usr/local/games:/usr/games\"".to_owned()];
@@ -1304,9 +1922,9 @@ pub fn build_app_launch_plan_with_options(
         );
     }
     if spec.gui {
-        // Ensure /etc/machine-id exists for D-Bus, GTK, Chromium, and Qt apps.
+        // Ensure /etc/machine-id exists atomically (world-readable) for D-Bus, GTK, Chromium, and Qt apps.
         setup_parts.push(
-            "if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true; if [ -d /var/lib/dbus ] && [ ! -e /var/lib/dbus/machine-id ]; then ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi; fi".to_owned(),
+            "if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then _mid=$(mktemp /etc/.machine-id.XXXXXX 2>/dev/null || true); if [ -n \"$_mid\" ]; then tr -d '-' < /proc/sys/kernel/random/uuid > \"$_mid\" 2>/dev/null && chmod 644 \"$_mid\" 2>/dev/null && mv -f \"$_mid\" /etc/machine-id 2>/dev/null || rm -f \"$_mid\"; fi; if [ -d /var/lib/dbus ] && [ ! -e /var/lib/dbus/machine-id ]; then ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi; fi".to_owned(),
         );
         // Wait briefly for Xwayland socket if DISPLAY is advertised so X11 apps don't race startup.
         setup_parts.push(
@@ -1332,21 +1950,15 @@ pub fn build_app_launch_plan_with_options(
         }
     }
 
-    let mut exec_cmd = build_app_guest_command(
-        spec,
-        if spec.mount_home { host_home } else { None },
-        raw_args,
-    );
     let bin = exec_basename(&spec.exec);
     let needs_no_sandbox = opts.no_sandbox || bin.as_deref().is_some_and(is_chromium_or_electron);
-    if needs_no_sandbox {
-        for flag in ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"] {
-            if !exec_cmd.contains(flag) {
-                exec_cmd.push(' ');
-                exec_cmd.push_str(flag);
-            }
-        }
-    }
+    let (envs, argv) = prepare_app_argv(
+        spec,
+        if host_home_mounted { host_home } else { None },
+        raw_args,
+        needs_no_sandbox,
+    )?;
+    let exec_cmd = format_quoted_command(&envs, &argv);
 
     let is_vlc = bin.as_deref().is_some_and(is_vlc_binary);
     if opts.verbose {
@@ -1358,13 +1970,27 @@ pub fn build_app_launch_plan_with_options(
     }
 
     let final_exec = if is_vlc {
+        // NOTE: Do NOT chmod 755 /run/cowsh or chmod 666 /run/cowsh/wayland-0 — the guest
+        // compositor keeps its socket restricted (0o700/0o600). Drop to `nobody` when possible
+        // and let VLC surface a clear permission diagnostic if the socket is restricted.
         let inner = shell_single_quote(&exec_cmd);
         format!(
-            "if [ \"$(id -u 2>/dev/null || echo 1)\" = 0 ] && command -v su >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then chmod 755 /run/cowsh 2>/dev/null || true; chmod 666 /run/cowsh/wayland-0 2>/dev/null || true; exec su -s /bin/sh nobody -c {inner}; else exec {exec_cmd}; fi"
+            "if [ \"$(id -u 2>/dev/null || echo 1)\" = 0 ] && command -v su >/dev/null 2>&1 && id nobody >/dev/null 2>&1; then if [ -S /run/cowsh/wayland-0 ] && ! su -s /bin/sh nobody -c 'test -w /run/cowsh/wayland-0' 2>/dev/null; then echo '[cowsh-app] warning: /run/cowsh/wayland-0 is restricted (0600); VLC dropped to nobody may require --x11' >&2; fi; exec su -s /bin/sh nobody -c {inner}; else exec {exec_cmd}; fi"
         )
     } else if spec.gui {
+        let env_prefix = if envs.is_empty() {
+            String::new()
+        } else {
+            let mut ep = String::from("env ");
+            for kv in &envs {
+                ep.push_str(&shell_single_quote(kv));
+                ep.push(' ');
+            }
+            ep
+        };
+        let bin_and_args = format_quoted_command(&[], &argv);
         format!(
-            "if [ -z \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && command -v dbus-run-session >/dev/null 2>&1; then exec dbus-run-session -- {exec_cmd}; else exec {exec_cmd}; fi"
+            "if [ -z \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && command -v dbus-run-session >/dev/null 2>&1; then exec {env_prefix}dbus-run-session -- {bin_and_args}; else exec {exec_cmd}; fi"
         )
     } else {
         format!("exec {exec_cmd}")
@@ -1381,17 +2007,16 @@ pub fn build_app_launch_plan_with_options(
 
 /// Builds a read-only diagnostic shell command to inspect why a registered app may fail to launch.
 pub fn build_app_doctor_command(spec: &AppSpec) -> String {
-    let bin = exec_basename(&spec.exec).unwrap_or_default();
-    let raw_first = spec
-        .exec
-        .split_whitespace()
-        .find(|t| {
-            let s = t.trim_matches(|c| c == '"' || c == '\'');
-            !s.is_empty() && s != "env" && (!s.contains('=') || s.starts_with('/'))
-        })
-        .unwrap_or("")
-        .trim_matches(|c| c == '"' || c == '\'');
-    let raw_first_q = shell_single_quote(raw_first);
+    let raw_first = tokenize_desktop_exec(&spec.exec)
+        .ok()
+        .and_then(|(_, argv)| argv.into_iter().next())
+        .unwrap_or_default();
+    let bin = Path::new(&raw_first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&raw_first)
+        .to_ascii_lowercase();
+    let raw_first_q = shell_single_quote(&raw_first);
     let bin_q = shell_single_quote(&bin);
     let exec_q = shell_single_quote(&spec.exec);
     format!(
@@ -1434,7 +2059,10 @@ pub fn build_app_doctor_command(spec: &AppSpec) -> String {
 /// using whichever package manager (`apt-get`, `apk`, or `dnf`) is present in the snapshot.
 pub fn build_gui_runtime_repair_command() -> &'static str {
     "if [ ! -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/uuid ]; then \
-       tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id 2>/dev/null || true; \
+       _mid=$(mktemp /etc/.machine-id.XXXXXX 2>/dev/null || true); \
+       if [ -n \"$_mid\" ]; then \
+         tr -d '-' < /proc/sys/kernel/random/uuid > \"$_mid\" 2>/dev/null && chmod 644 \"$_mid\" 2>/dev/null && mv -f \"$_mid\" /etc/machine-id 2>/dev/null || rm -f \"$_mid\"; \
+       fi; \
        mkdir -p /var/lib/dbus 2>/dev/null || true; \
        ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; \
      fi && \
@@ -1449,7 +2077,8 @@ pub fn build_gui_runtime_repair_command() -> &'static str {
        (if apk info -e qt5-qtbase-x11 >/dev/null 2>&1 || apk info -e qt5-qtbase >/dev/null 2>&1; then apk add --no-cache qt5-qtwayland || true; fi) && \
        (if apk info -e qt6-qtbase-gui >/dev/null 2>&1 || apk info -e qt6-qtbase >/dev/null 2>&1; then apk add --no-cache qt6-qtwayland || true; fi); \
      elif command -v dnf >/dev/null 2>&1; then \
-       dnf install -y xorg-x11-server-Xwayland dbus-x11 ca-certificates google-noto-sans-fonts google-noto-emoji-color-fonts hicolor-icon-theme xdg-utils mesa-dri-drivers mesa-libEGL mesa-libGLES librsvg2-tools && \
+       dnf install -y xorg-x11-server-Xwayland dbus-x11 ca-certificates hicolor-icon-theme xdg-utils mesa-dri-drivers mesa-libEGL mesa-libGLES librsvg2-tools && \
+       (dnf install -y google-noto-sans-fonts google-noto-emoji-color-fonts || true) && \
        (if rpm -q qt5-qtbase-gui >/dev/null 2>&1; then dnf install -y qt5-qtwayland || true; fi) && \
        (if rpm -q qt6-qtbase-gui >/dev/null 2>&1; then dnf install -y qt6-qtwayland || true; fi); \
      else \
@@ -1721,7 +2350,7 @@ mod tests {
             plan.command
                 .contains("HOME='/host-home/.cowsh/apps/firefox/home'")
         );
-        assert!(plan.command.contains("exec firefox --no-remote"));
+        assert!(plan.command.contains("exec 'firefox' '--no-remote'"));
         let mount = plan.mount.expect("host home mount");
         assert_eq!(mount.host_path, fake_home);
         assert_eq!(mount.guest_path, DEFAULT_APP_GUEST_HOME);
@@ -1896,6 +2525,133 @@ mod tests {
                 .any(|h| h.contains("cowsh app repair chromium"))
         );
         assert!(hints.iter().any(|h| h.contains("--no-sandbox")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardening_exec_quoting_launcher_injection_bundle_bypasses_and_icons() {
+        let root = temp_dir("security");
+        let store = Store::with_root(root.join("store"));
+        store.ensure().unwrap();
+
+        // 1. Exec= tokenization rejects unquoted metacharacters, handles quotes & env vars,
+        //    and injects Chromium flags right after the binary token.
+        let (envs, argv) =
+            tokenize_desktop_exec("env FOO='bar baz' \"/opt/My App/app\" \"a\\\"b\" --flag")
+                .unwrap();
+        assert_eq!(envs, vec!["FOO=bar baz"]);
+        assert_eq!(argv, vec!["/opt/My App/app", "a\"b", "--flag"]);
+        assert!(tokenize_desktop_exec("app; id").is_err());
+        assert!(tokenize_desktop_exec("app $(id)").is_err());
+        assert!(tokenize_desktop_exec("app | cat").is_err());
+        assert!(tokenize_desktop_exec("app 'unterminated").is_err());
+
+        let chrom = AppSpec {
+            slug: "chrom-env".to_owned(),
+            name: "Chrome\n# injected\r\0".to_owned(),
+            comment: None,
+            snapshot: "ubuntu".to_owned(),
+            exec: "FOO=1 /usr/bin/chromium -- '--url=https://example.com'".to_owned(),
+            workdir: None,
+            terminal: false,
+            gui: true,
+            net: true,
+            mount_home: false,
+            guest_home: DEFAULT_APP_GUEST_HOME.to_owned(),
+            persist: false,
+            bundle_path: root.join("Chrome.app"),
+            desktop_id: None,
+            categories: Vec::new(),
+        };
+        let plan = build_app_launch_plan(&store, &chrom, None, &[]).unwrap();
+        assert!(plan.command.contains("env 'FOO=1' dbus-run-session -- '/usr/bin/chromium' '--no-sandbox' '--disable-gpu' '--disable-dev-shm-usage' '--' '--url=https://example.com'"));
+        assert!(!plan.command.contains("chmod 666"));
+
+        // 2. render_launcher_script strips newlines/control chars in header and quotes $COWSH_BIN / $@ for terminal apps.
+        let script = render_launcher_script(&chrom, Path::new("/opt/cow's/cowsh"));
+        let header_lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(header_lines[0], "#!/bin/sh");
+        assert_eq!(header_lines[1], APP_LAUNCHER_MARKER);
+        assert!(header_lines[2].starts_with("# App: Chrome# injected (snapshot: ubuntu)"));
+        assert!(!header_lines[2].contains('\r'));
+
+        let mut term_spec = chrom.clone();
+        term_spec.terminal = true;
+        let term_script = render_launcher_script(&term_spec, Path::new("/opt/cow's/cowsh"));
+        assert!(term_script.contains("sed \"s/'/'\\\\\\\\''/g\""));
+        assert!(term_script.contains("for _arg in \"$@\""));
+
+        // 3. Bundle ownership checks reject symlinks on inner components, substring spoofing,
+        //    and overwriting non-cowsh bundles.
+        let foreign_bundle = root.join("Safari.app");
+        let foreign_macos = foreign_bundle.join("Contents/MacOS");
+        fs::create_dir_all(&foreign_macos).unwrap();
+        fs::write(
+            foreign_macos.join("launcher"),
+            format!("#!/bin/sh\necho '{APP_LAUNCHER_MARKER}'\n"),
+        )
+        .unwrap();
+        assert!(!is_cowsh_app_bundle(&foreign_bundle));
+
+        let mut hijack = chrom.clone();
+        hijack.slug = "safari".to_owned();
+        hijack.bundle_path = foreign_bundle.clone();
+        assert!(install_app(&store, hijack, Path::new("/usr/local/bin/cowsh")).is_err());
+
+        // Symlinked Contents directory must fail is_cowsh_app_bundle.
+        let real_contents = root.join("real-contents");
+        fs::create_dir_all(real_contents.join("MacOS")).unwrap();
+        fs::write(
+            real_contents.join("MacOS/launcher"),
+            format!("{APP_LAUNCHER_HEADER}echo ok\n"),
+        )
+        .unwrap();
+        let sym_inner = root.join("SymInner.app");
+        fs::create_dir_all(&sym_inner).unwrap();
+        std::os::unix::fs::symlink(&real_contents, sym_inner.join("Contents")).unwrap();
+        assert!(!is_cowsh_app_bundle(&sym_inner));
+
+        // 4. Icon extraction guards, strict base64, and PNG IHDR validation.
+        assert_eq!(build_icon_extract_command("../secret"), ":");
+        assert_eq!(build_icon_extract_command("-rf"), ":");
+        assert_eq!(build_icon_extract_command("foo*bar"), ":");
+        let icon_cmd = build_icon_extract_command("org.test.App");
+        assert!(icon_cmd.contains("mktemp -d /tmp/.cowsh-icon.XXXXXX"));
+        assert!(icon_cmd.contains("-limit memory 128MiB -limit map 256MiB -limit time 10"));
+        assert!(icon_cmd.contains("-- \"$FOUND\""));
+        assert!(decode_base64("AA==AAAA").is_none()); // mid-stream padding rejected
+        assert!(decode_base64("AB==").is_none()); // non-zero trailing pad bits rejected
+
+        let mut bad_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        bad_png.extend_from_slice(&5000u32.to_be_bytes());
+        bad_png.extend_from_slice(&16u32.to_be_bytes());
+        bad_png.resize(33, 0);
+        assert!(!validate_png_ihdr(&bad_png));
+
+        // 5. XML 1.0 illegal control chars stripped; bundle name capped; reset_app_state keeps launch.log.
+        assert_eq!(xml_escape("a\x00\x08b&c"), "ab&amp;c");
+        assert!(sanitize_bundle_name(&"x".repeat(300)).len() <= MAX_BUNDLE_NAME_BYTES);
+
+        let log_path = app_log_path(&store, "chrom-env").unwrap();
+        let home_dir = app_state_home(&store, "chrom-env").unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::write(&log_path, "keep-me\n").unwrap();
+        assert!(reset_app_state(&store, "chrom-env").unwrap());
+        assert!(!home_dir.exists());
+        assert!(log_path.is_file());
+
+        // 6. XDG precedence: earlier entry in scan output wins; spoofed begin inside body ignored.
+        let scan = format!(
+            "{DESKTOP_SCAN_BEGIN}demo.desktop\n[Desktop Entry]\nType=Application\nName=UserDemo\nExec=user-demo\n{DESKTOP_SCAN_BEGIN}evil.desktop\n{DESKTOP_SCAN_END}\n\
+             {DESKTOP_SCAN_BEGIN}demo.desktop\n[Desktop Entry]\nType=Application\nName=SysDemo\nExec=sys-demo\n{DESKTOP_SCAN_END}\n"
+        );
+        let parsed = parse_desktop_scan_output(&scan);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "UserDemo");
+        assert!(
+            build_desktop_scan_command().starts_with("for d in /root/.local/share/applications")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

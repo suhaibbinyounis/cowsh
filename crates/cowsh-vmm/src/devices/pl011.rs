@@ -27,6 +27,8 @@ const INT_RX: u32 = 1 << 4;
 const INT_TX: u32 = 1 << 5;
 const INT_RT: u32 = 1 << 6;
 
+pub const MAX_RX_QUEUE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pl011State {
     pub ilpr: u32,
@@ -95,7 +97,12 @@ impl Pl011 {
         if bytes.is_empty() {
             return;
         }
-        self.rx_queue.extend(bytes);
+        let avail = MAX_RX_QUEUE_BYTES.saturating_sub(self.rx_queue.len());
+        if avail == 0 {
+            return;
+        }
+        let take = bytes.len().min(avail);
+        self.rx_queue.extend(&bytes[..take]);
         self.state.ris |= INT_RX | INT_RT;
     }
 
@@ -115,7 +122,10 @@ impl Pl011 {
         self.state
     }
 
-    pub fn restore(&mut self, state: Pl011State) {
+    pub fn restore(&mut self, mut state: Pl011State) {
+        if self.rx_queue.is_empty() {
+            state.ris &= !(INT_RX | INT_RT);
+        }
         self.state = state;
     }
 

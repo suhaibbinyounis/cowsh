@@ -20,7 +20,7 @@ description: Run isolated ARM64 Linux commands, multi-distro test matrices, repr
 
 If the **`cowsh` MCP server** is connected, prefer its structured tools:
 1. **`cowsh_exec`** — One-shot ephemeral command in any snapshot (`command`, optional `snapshot`, `mount`, `workdir`, `env`, `stdin`, `net`, `net_allow`, `timeout_secs`).
-2. **`cowsh_session_start` → `cowsh_session_exec` → `cowsh_session_diff` → `cowsh_session_close`** — Multi-step stateful work on a disk-backed snapshot (e.g. `ubuntu`, `alpine`, `debian`). `cowsh_session_start` accepts optional `mount`, `net`, and `net_allow` defaults inherited by `cowsh_session_exec`; call `cowsh_session_diff` with `patch: true` for unified diffs; pass `commit: false` on close to discard or `commit: true` to save back into the snapshot.
+2. **`cowsh_session_start` → `cowsh_session_exec` → `cowsh_session_diff` → `cowsh_session_close`** — Multi-step stateful work on a disk-backed snapshot (e.g. `ubuntu`, `alpine`, `debian`). `cowsh_session_start` accepts optional `mount`, `net`, and `net_allow` defaults inherited by `cowsh_session_exec`; call `cowsh_session_diff` with `patch: true` for unified diffs; pass `commit: false` on close to discard or `commit: true` to atomically mutate and save changes back into the base snapshot (unless disabled via `COWSH_MCP_ALLOW_COMMIT=0`).
 3. **`cowsh_matrix`** — Run one command in parallel across multiple distros/snapshots (`targets`, `command`, optional `copy` as `HOST:GUEST`, `excludes`, `jobs`, `fail_fast`, `net`, `timeout_secs`, `workdir`, `env`).
 4. **`cowsh_list_snapshots` / `cowsh_pool_status`** — Discover available snapshots and warm worker pool status.
 
@@ -67,8 +67,10 @@ cowsh app launch <slug> --x11 -v   # Force Xwayland fallback with verbose diagno
 
 - Always pass non-interactive commands via `-c "<cmd>"` (without `-c`, `cowsh` opens an interactive shell).
 - Keep `--net` off unless network access is required; prefer `--net-allow <domains>` over unrestricted `--net` on single commands and sessions (`cowsh matrix` supports `--net` only).
-- Prefer `:ro` on `--mount` when inspecting or testing host repositories without modifying host files (`mount` format is `HOST_DIR:GUEST_PATH[:ro|rw]`).
-- On `cowsh matrix`, pass targets via `-d`/`--distro` or `-s`/`--snapshot` and use `--copy HOST_PATH:GUEST_PATH` (not bare `--copy .`).
+- Prefer `:ro` on `--mount` when inspecting or testing host repositories without modifying host files (`mount` format is `HOST_DIR:GUEST_PATH[:ro|rw]`; paths must not contain `:`). Note that macOS GUI app launchers mount `$HOME` read-write by default unless `--no-home` is passed (customize the guest path with `--guest-home PATH`).
+- On `cowsh matrix`, pass targets via `-d`/`--distro` or `-s`/`--snapshot` and use `--copy HOST_PATH:GUEST_PATH` (not bare `--copy .`; paths must not contain `:`). Pass `--auto-create` on `cowsh` or `cowsh matrix` to pull and freeze missing built-in distro presets on first run.
+- When using `cowsh_session_*` over MCP, `net_allow: null` only clears the allowlist when the session started without a non-empty `net_allow`; session `net_allow` rules and `:ro` host mounts cannot be widened or cleared by `cowsh_session_exec`.
+- Passing `commit: true` to `cowsh_session_close` mutates the base snapshot atomically in place (unless disabled with `COWSH_MCP_ALLOW_COMMIT=0`); MCP mounts and `copy` can be restricted via `COWSH_MCP_ALLOW_MOUNTS=0` and `COWSH_MCP_ALLOWED_ROOTS`.
 - The built-in `default` snapshot is minimal BusyBox (`sh`, `wget` without HTTPS TLS cert validation; no `bash`/`curl`/`python3`, and no `base.ext4` disk). For HTTPS, Python/Bash, package managers, or stateful `cowsh_session_*` sessions (`disk_mib != null` in `cowsh_list_snapshots`), use a distro snapshot (`cowsh -d alpine --auto-create` or `cowsh distro create alpine` / `ubuntu` / `debian`).
 - Never pass secrets directly in `--persist` snapshots unless intended to be saved to disk.
 

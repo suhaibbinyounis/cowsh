@@ -67,20 +67,32 @@ pub const DEFAULT_INITRD_OFFSET: usize = 0x0600_0000; // 96 MB
 pub const FDT_MAX_SIZE: usize = 0x0020_0000; // 2 MB
 
 pub fn fdt_offset_for_ram(ram_size: usize) -> usize {
-    ram_size - FDT_MAX_SIZE
+    ram_size
+        .checked_sub(FDT_MAX_SIZE)
+        .expect("ram_size must be at least FDT_MAX_SIZE")
 }
 
 pub fn initrd_offset_for_ram(ram_size: usize, initrd_len: usize) -> usize {
     let fdt_off = fdt_offset_for_ram(ram_size);
-    if ram_size >= DEFAULT_RAM_SIZE && DEFAULT_INITRD_OFFSET + initrd_len <= fdt_off {
+    if ram_size >= DEFAULT_RAM_SIZE
+        && DEFAULT_INITRD_OFFSET
+            .checked_add(initrd_len)
+            .is_some_and(|end| end <= fdt_off)
+    {
         DEFAULT_INITRD_OFFSET
     } else {
         // Place immediately before the 2 MB FDT window, aligned down to 16 KB.
-        (fdt_off - initrd_len) & !(HOST_PAGE_SIZE - 1)
+        fdt_off
+            .checked_sub(initrd_len)
+            .expect("initrd exceeds available RAM before FDT window")
+            & !(HOST_PAGE_SIZE - 1)
     }
 }
 
 pub fn align_up(value: usize, align: usize) -> usize {
-    debug_assert!(align.is_power_of_two());
-    (value + align - 1) & !(align - 1)
+    assert!(align.is_power_of_two(), "alignment must be a power of two");
+    value
+        .checked_add(align - 1)
+        .expect("align_up arithmetic overflow")
+        & !(align - 1)
 }

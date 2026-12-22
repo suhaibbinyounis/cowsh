@@ -193,20 +193,33 @@ impl DeviceBus {
     }
 
     pub fn force_sync_irqs(&mut self, gic: &Gic) -> Result<(), cowsh_hv::HvError> {
-        self.uart0_irq_level = self.uart0.irq_pending();
-        gic.set_spi(UART0_INTID, self.uart0_irq_level)?;
-        self.uart1_irq_level = self.uart1.uart.irq_pending();
-        gic.set_spi(UART1_INTID, self.uart1_irq_level)?;
-        self.vsock_irq_level = self.vsock.irq_pending();
-        gic.set_spi(VIRTIO_VSOCK_INTID, self.vsock_irq_level)?;
-        self.blk_irq_level = self.blk.irq_pending();
-        gic.set_spi(VIRTIO_BLK_INTID, self.blk_irq_level)?;
-        self.net_irq_level = self.net.irq_pending();
-        gic.set_spi(VIRTIO_NET_INTID, self.net_irq_level)?;
-        self.fs_irq_level = self.fs.irq_pending();
-        gic.set_spi(VIRTIO_FS_INTID, self.fs_irq_level)?;
-        self.snd_irq_level = self.snd.irq_pending();
-        gic.set_spi(VIRTIO_SND_INTID, self.snd_irq_level)?;
+        let lvl0 = self.uart0.irq_pending();
+        gic.set_spi(UART0_INTID, lvl0)?;
+        self.uart0_irq_level = lvl0;
+
+        let lvl1 = self.uart1.uart.irq_pending();
+        gic.set_spi(UART1_INTID, lvl1)?;
+        self.uart1_irq_level = lvl1;
+
+        let lvl_vs = self.vsock.irq_pending();
+        gic.set_spi(VIRTIO_VSOCK_INTID, lvl_vs)?;
+        self.vsock_irq_level = lvl_vs;
+
+        let lvl_blk = self.blk.irq_pending();
+        gic.set_spi(VIRTIO_BLK_INTID, lvl_blk)?;
+        self.blk_irq_level = lvl_blk;
+
+        let lvl_net = self.net.irq_pending();
+        gic.set_spi(VIRTIO_NET_INTID, lvl_net)?;
+        self.net_irq_level = lvl_net;
+
+        let lvl_fs = self.fs.irq_pending();
+        gic.set_spi(VIRTIO_FS_INTID, lvl_fs)?;
+        self.fs_irq_level = lvl_fs;
+
+        let lvl_snd = self.snd.irq_pending();
+        gic.set_spi(VIRTIO_SND_INTID, lvl_snd)?;
+        self.snd_irq_level = lvl_snd;
         Ok(())
     }
 
@@ -258,5 +271,12 @@ impl DeviceBus {
         } else {
             self.snd.disable();
         }
+        self.uart0_irq_level = false;
+        self.uart1_irq_level = false;
+        self.vsock_irq_level = false;
+        self.blk_irq_level = false;
+        self.net_irq_level = false;
+        self.fs_irq_level = false;
+        self.snd_irq_level = false;
     }
 }

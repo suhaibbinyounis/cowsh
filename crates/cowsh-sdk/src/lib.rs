@@ -49,6 +49,16 @@ use pool::{
 };
 use store::Store;
 
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_KERNEL_INITRD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 /// Compatibility status of an on-disk snapshot directory relative to the current VMM.
 pub enum SnapshotCompatStatus {
     Missing,
@@ -91,7 +101,7 @@ pub fn inspect_snapshot_compat(
             can_auto_upgrade: false,
         };
     }
-    let bytes = match fs::read(&manifest_path) {
+    let bytes = match store::read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES) {
         Ok(bytes) => bytes,
         Err(err) => {
             return SnapshotCompatStatus::Incompatible {
@@ -100,6 +110,7 @@ pub fn inspect_snapshot_compat(
             };
         }
     };
+    let _ = meta;
 
     match serde_json::from_slice::<SnapshotManifest>(&bytes) {
         Ok(manifest) => {
@@ -110,12 +121,12 @@ pub fn inspect_snapshot_compat(
                         && is_plain_default_snapshot_dir(dir, &bytes),
                 };
             }
-            let has_core_files = dir.join(&manifest.memory_file).is_file()
-                && dir.join(&manifest.state_file).is_file()
+            let has_core_files = is_regular_non_symlink(&dir.join(&manifest.memory_file))
+                && is_regular_non_symlink(&dir.join(&manifest.state_file))
                 && manifest
                     .disk_file
                     .as_ref()
-                    .is_none_or(|disk| dir.join(disk).is_file());
+                    .is_none_or(|disk| is_regular_non_symlink(&dir.join(disk)));
             if !has_core_files {
                 return SnapshotCompatStatus::Incompatible {
                     reason: "snapshot is missing base.mem, base.state, or base.ext4".into(),
@@ -144,10 +155,26 @@ pub fn inspect_snapshot_compat(
     }
 }
 
-/// Returns `true` when `dir` holds a plain diskless 128 MiB snapshot built from standard images.
+/// Returns `true` when `dir` holds a plain legacy diskless 128 MiB snapshot built from standard images.
 pub fn is_plain_default_snapshot_dir(dir: &Path, manifest_bytes: &[u8]) -> bool {
     if fs::symlink_metadata(dir.join("base.ext4")).is_ok() {
         return false;
+    }
+    if fs::symlink_metadata(dir.join("cowfile.sha256")).is_ok()
+        || fs::symlink_metadata(dir.join("cowfile.runtime.json")).is_ok()
+    {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("cowfile."))
+            {
+                return false;
+            }
+        }
     }
     let Ok(raw) = serde_json::from_slice::<serde_json::Value>(manifest_bytes) else {
         return false;
@@ -155,15 +182,39 @@ pub fn is_plain_default_snapshot_dir(dir: &Path, manifest_bytes: &[u8]) -> bool 
     let Some(obj) = raw.as_object() else {
         return false;
     };
-    if obj.get("disk_file").is_some_and(|v| !v.is_null())
-        || obj.get("disk_size").is_some_and(|v| !v.is_null())
+    let Some(version) = obj.get("format_version").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    if version == 0 || version >= u64::from(SNAPSHOT_FORMAT_VERSION) {
+        return false;
+    }
+    if obj.get("architecture").and_then(|v| v.as_str()) != Some("aarch64-apple-darwin") {
+        return false;
+    }
+    if obj.get("memory_file").and_then(|v| v.as_str()) != Some("base.mem")
+        || obj.get("state_file").and_then(|v| v.as_str()) != Some("base.state")
     {
         return false;
     }
     if obj
-        .get("ram_size")
+        .get("created_at_unix")
         .and_then(|v| v.as_u64())
-        .is_some_and(|ram| ram != DEFAULT_RAM_SIZE as u64)
+        .is_none()
+    {
+        return false;
+    }
+    if obj.get("disk_file").is_some_and(|v| !v.is_null())
+        || obj.get("disk_size").is_some_and(|v| !v.is_null())
+        || obj.get("disk_sha256").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    if obj.get("ram_size").and_then(|v| v.as_u64()) != Some(DEFAULT_RAM_SIZE as u64) {
+        return false;
+    }
+    if let Some(vcpus) = obj.get("vcpu_count")
+        && !vcpus.is_null()
+        && vcpus.as_u64() != Some(1)
     {
         return false;
     }
@@ -222,13 +273,39 @@ pub(crate) fn shell_single_quote(s: &str) -> String {
     out
 }
 
+fn is_dangerous_guest_mount_target(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let norm = if trimmed.is_empty() { "/" } else { trimmed };
+    matches!(norm, "/" | "/proc" | "/sys" | "/dev")
+        || norm.starts_with("/proc/")
+        || norm.starts_with("/sys/")
+        || norm.starts_with("/dev/")
+}
+
 /// Validates a `HostMount` and converts it into a `SharedDir` backed by tag `"host"`.
 pub fn validate_host_mount(mount: &HostMount) -> io::Result<SharedDir> {
-    if !mount.guest_path.starts_with('/') || mount.guest_path.contains('\0') {
+    if mount.guest_path.is_empty()
+        || !mount.guest_path.starts_with('/')
+        || mount.guest_path.contains('\0')
+        || mount.guest_path.contains('\n')
+        || mount.guest_path.contains('\r')
+        || Path::new(&mount.guest_path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "guest mount path `{}` must be an absolute Linux path",
+                "guest mount path `{}` must be an absolute Linux path without traversal",
+                mount.guest_path
+            ),
+        ));
+    }
+    if is_dangerous_guest_mount_target(&mount.guest_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to mount host directory over critical guest path `{}`",
                 mount.guest_path
             ),
         ));
@@ -261,7 +338,7 @@ pub fn wrap_virtiofs_mount_command(guest_path: &str, read_only: bool, command: &
     let quoted = shell_single_quote(guest_path);
     let ro_opt = if read_only { "-o ro " } else { "" };
     format!(
-        "mkdir -p {quoted} && mount -t virtiofs {ro_opt}host {quoted} || exit $?; ( {command} ); __cowsh_rc=$?; umount {quoted} 2>/dev/null || true; exit $__cowsh_rc"
+        "mkdir -p {quoted} && mount -t virtiofs {ro_opt}host {quoted} || exit $?; (\n{command}\n); __cowsh_rc=$?; umount {quoted} 2>/dev/null || true; exit $__cowsh_rc"
     )
 }
 
@@ -394,6 +471,11 @@ impl Write for SharedBufferWriter {
             .0
             .lock()
             .map_err(|_| io::Error::other("output buffer lock poisoned"))?;
+        if guard.len().saturating_add(buf.len()) > MAX_CAPTURED_OUTPUT_BYTES {
+            return Err(io::Error::other(format!(
+                "captured output exceeded {MAX_CAPTURED_OUTPUT_BYTES} bytes"
+            )));
+        }
         guard.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -401,6 +483,30 @@ impl Write for SharedBufferWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn validate_env_entries(env: &[String]) -> io::Result<()> {
+    for entry in env {
+        if entry.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment entry must not contain NUL bytes",
+            ));
+        }
+        let Some((key, _)) = entry.split_once('=') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("environment entry `{entry}` must use KEY=VALUE format"),
+            ));
+        };
+        if key.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment variable key cannot be empty",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// High-level embedding client for `cowsh` microVMs, snapshots, and worker pools.
@@ -437,6 +543,7 @@ impl Cowsh {
         let dir = self.store.snapshot(snapshot)?;
         let runtime = cowfile::read_runtime_config(&dir);
         let env = if let Some(ref caller_env) = opts.env {
+            validate_env_entries(caller_env)?;
             let mut merged = Vec::new();
             if let Some(ref rt) = runtime {
                 rt.merge_env(&mut merged);
@@ -549,8 +656,8 @@ impl Cowsh {
         };
         let kernel_path = opts.kernel.as_ref().unwrap_or(&default_k);
         let initrd_path = opts.initrd.as_ref().unwrap_or(&default_i);
-        let kernel_bytes = fs::read(kernel_path)?;
-        let initrd_bytes = fs::read(initrd_path)?;
+        let kernel_bytes = store::read_regular_file_bounded(kernel_path, MAX_KERNEL_INITRD_BYTES)?;
+        let initrd_bytes = store::read_regular_file_bounded(initrd_path, MAX_KERNEL_INITRD_BYTES)?;
 
         let rows = if opts.rows == 0 { 24 } else { opts.rows };
         let cols = if opts.cols == 0 { 80 } else { opts.cols };
@@ -565,7 +672,12 @@ impl Cowsh {
         let net_active = opts.net || !opts.publish.is_empty() || !opts.net_allow.is_empty();
         let mut wake =
             make_wake_packet_with_net(WakeMode::Exec, net_active, effective_cmd, rows, cols)?;
-        wake.env = opts.env.clone().unwrap_or_else(collect_safe_env);
+        if let Some(ref caller_env) = opts.env {
+            validate_env_entries(caller_env)?;
+            wake.env = caller_env.clone();
+        } else {
+            wake.env = collect_safe_env();
+        }
 
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
@@ -698,8 +810,10 @@ impl Cowsh {
             };
             let kernel_path = opts.kernel.clone().unwrap_or(default_k);
             let initrd_path = opts.initrd.clone().unwrap_or(default_i);
-            let kernel_bytes = fs::read(&kernel_path)?;
-            let initrd_bytes = fs::read(&initrd_path)?;
+            let kernel_bytes =
+                store::read_regular_file_bounded(&kernel_path, MAX_KERNEL_INITRD_BYTES)?;
+            let initrd_bytes =
+                store::read_regular_file_bounded(&initrd_path, MAX_KERNEL_INITRD_BYTES)?;
             with_optional_stdin_fd(opts.setup_stdin.as_deref(), |stdin_fd| {
                 let warm_setup = if opts.from_running {
                     let cmd = opts.setup_command.as_deref().unwrap_or("");
@@ -752,7 +866,7 @@ impl Cowsh {
             })?
         };
         if opts.force {
-            let _ = pool::reload_if_running(&self.store, name);
+            pool::reload_if_running(&self.store, name)?;
         }
         let stdout = stdout_buf
             .lock()
@@ -787,9 +901,13 @@ impl Cowsh {
     }
 
     pub fn remove_snapshot(&self, name: &str) -> io::Result<()> {
-        let _ = stop_if_running(&self.store, name);
         let dir = self.store.snapshot(name)?;
-        snapshot::remove_snapshot_dir(&dir)
+        pool::cleanup_pool_artifacts(&self.store, name)?;
+        snapshot::remove_snapshot_dir(&dir)?;
+        if self.store.configured_default_snapshot().as_deref() == Some(name) {
+            self.store.clear_default_snapshot()?;
+        }
+        Ok(())
     }
 
     pub fn start_pool(&self, snapshot: &str, size: usize) -> io::Result<PoolStatus> {
@@ -826,10 +944,18 @@ impl Cowsh {
             && let Ok(dir) = self.store.snapshot(base)
         {
             let snap_disk = dir.join("base.ext4");
-            if snap_disk.is_file() {
-                return Ok(snap_disk);
+            match fs::symlink_metadata(&snap_disk) {
+                Ok(meta) if meta.file_type().is_file() => return Ok(snap_disk),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("snapshot `{base}` base.ext4 is not a regular file"),
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
-            if dir.join("manifest.json").is_file() {
+            if is_regular_non_symlink(&dir.join("manifest.json")) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("snapshot `{base}` does not have a base.ext4 disk"),
@@ -837,13 +963,17 @@ impl Cowsh {
             }
         }
         let path = PathBuf::from(base);
-        if path.exists() || fs::symlink_metadata(&path).is_ok() {
-            Ok(path)
-        } else {
-            Err(io::Error::new(
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => Ok(path),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("base disk `{base}` must be a regular non-symlink file"),
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("base snapshot or disk `{base}` not found"),
-            ))
+            )),
+            Err(err) => Err(err),
         }
     }
 
@@ -866,6 +996,9 @@ impl Cowsh {
                 format!("snapshot `{snapshot_name}` has no base.ext4 disk to commit into"),
             ));
         }
+        let snap_dir = self.store.snapshot(snapshot_name)?;
+        let saved_build_hash = cowfile::read_cached_build_hash(&snap_dir);
+        let saved_runtime = cowfile::read_runtime_config(&snap_dir);
         let cfg = FreezeConfig {
             kernel: kernel_override.map(Path::to_path_buf),
             initrd: initrd_override.map(Path::to_path_buf),
@@ -876,16 +1009,34 @@ impl Cowsh {
             ..FreezeConfig::default()
         };
         let manifest = self.freeze(snapshot_name, &cfg)?;
+        if let Some(ref hash) = saved_build_hash {
+            cowfile::write_cached_build_hash(&snap_dir, hash)?;
+        }
+        if let Some(ref rt) = saved_runtime {
+            cowfile::write_runtime_config(&snap_dir, rt)?;
+        }
         if !keep_clone && is_inside_dir(clone_path, &self.store.tmp_dir()) {
-            let _ = fs::remove_file(clone_path);
+            let _ = remove_tmp_ext4_nofollow(clone_path, &self.store.tmp_dir());
         }
         Ok(manifest)
     }
 
-    /// Safely deletes an unmounted ext4 clone image (rejecting symlinks and non-ext4 files).
+    /// Safely deletes an unmounted ext4 clone image inside `$COWSH_HOME/tmp`
+    /// (rejecting symlinks, paths outside `$COWSH_HOME/tmp`, and non-ext4 files).
     pub fn discard_disk(&self, clone_path: &Path) -> io::Result<()> {
+        let tmp_dir = self.store.tmp_dir();
+        if !is_inside_dir(clone_path, &tmp_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to discard `{}` outside {}",
+                    clone_path.display(),
+                    tmp_dir.display()
+                ),
+            ));
+        }
         let _ = validate_ext4_image(clone_path)?;
-        fs::remove_file(clone_path)
+        remove_tmp_ext4_nofollow(clone_path, &tmp_dir)
     }
 
     /// Runs a command in parallel across multiple frozen snapshots or distros.
@@ -914,14 +1065,88 @@ fn is_inside_dir(candidate: &Path, parent_dir: &Path) -> bool {
     cand_parent.is_some_and(|p| p == root)
 }
 
+fn remove_tmp_ext4_nofollow(clone_path: &Path, tmp_dir: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp_meta = fs::symlink_metadata(tmp_dir)?;
+    if !tmp_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "COWSH_HOME/tmp is not a real directory",
+        ));
+    }
+    let file_name = clone_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "disk clone path has no file name",
+        )
+    })?;
+    let name_c = CString::new(file_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+    let parent = clone_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "disk clone path has no parent")
+    })?;
+    let parent_c = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid parent path"))?;
+
+    let dir_fd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _dir_guard = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd, &raw mut dir_stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let canon_tmp = fs::canonicalize(tmp_dir)?;
+    let canon_tmp_meta = fs::metadata(&canon_tmp)?;
+    if dir_stat.st_dev as u64 != canon_tmp_meta.dev()
+        || dir_stat.st_ino as u64 != canon_tmp_meta.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "disk clone parent directory does not match COWSH_HOME/tmp",
+        ));
+    }
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            name_c.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "disk clone path must be a regular non-symlink file",
+        ));
+    }
+    if unsafe { libc::unlinkat(dir_fd, name_c.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn with_optional_stdin_fd<T>(
     stdin_bytes: Option<&[u8]>,
     f: impl FnOnce(Option<RawFd>) -> io::Result<T>,
 ) -> io::Result<T> {
     if let Some(bytes) = stdin_bytes {
         let (stdin_rd, stdin_wr) = cloexec_pipe()?;
-        let mut wr_file = unsafe { File::from_raw_fd(stdin_wr.as_raw_fd()) };
-        std::mem::forget(stdin_wr);
+        let mut wr_file = File::from(stdin_wr);
         let owned = bytes.to_vec();
         thread::scope(|s| -> io::Result<T> {
             let writer = s.spawn(move || {
@@ -998,27 +1223,53 @@ fn try_exec_captured(
         let in_handle = in_wr.map(|wr| {
             let data = stdin.unwrap_or(&[]).to_vec();
             s.spawn(move || {
-                let mut f = unsafe { File::from_raw_fd(wr.as_raw_fd()) };
-                std::mem::forget(wr);
+                let mut f = File::from(wr);
                 let _ = f.write_all(&data);
                 drop(f);
             })
         });
         let out_handle = s.spawn(move || -> io::Result<Vec<u8>> {
-            let mut f = unsafe { File::from_raw_fd(out_rd.as_raw_fd()) };
-            std::mem::forget(out_rd);
+            let f = File::from(out_rd);
             let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
+            f.take(MAX_CAPTURED_OUTPUT_BYTES as u64 + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() > MAX_CAPTURED_OUTPUT_BYTES {
+                return Err(io::Error::other(format!(
+                    "captured stdout exceeded {MAX_CAPTURED_OUTPUT_BYTES} bytes"
+                )));
+            }
             Ok(buf)
         });
         let err_handle = s.spawn(move || -> io::Result<Vec<u8>> {
-            let mut f = unsafe { File::from_raw_fd(err_rd.as_raw_fd()) };
-            std::mem::forget(err_rd);
+            let f = File::from(err_rd);
             let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
+            f.take(MAX_CAPTURED_OUTPUT_BYTES as u64 + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() > MAX_CAPTURED_OUTPUT_BYTES {
+                return Err(io::Error::other(format!(
+                    "captured stderr exceeded {MAX_CAPTURED_OUTPUT_BYTES} bytes"
+                )));
+            }
             Ok(buf)
         });
 
+        struct PipeEndGuard {
+            out_wr: Option<OwnedFd>,
+            err_wr: Option<OwnedFd>,
+            in_rd: Option<OwnedFd>,
+        }
+        impl Drop for PipeEndGuard {
+            fn drop(&mut self) {
+                self.out_wr.take();
+                self.err_wr.take();
+                self.in_rd.take();
+            }
+        }
+        let guard = PipeEndGuard {
+            out_wr: Some(out_wr),
+            err_wr: Some(err_wr),
+            in_rd,
+        };
         let res = try_exec_with_net(
             store,
             snapshot,
@@ -1027,19 +1278,21 @@ fn try_exec_captured(
             rows,
             cols,
             env,
-            stdin_fd,
-            out_wr.as_raw_fd(),
-            err_wr.as_raw_fd(),
-            in_rd.is_some(),
+            guard
+                .in_rd
+                .as_ref()
+                .map(AsRawFd::as_raw_fd)
+                .unwrap_or(stdin_fd),
+            guard.out_wr.as_ref().unwrap().as_raw_fd(),
+            guard.err_wr.as_ref().unwrap().as_raw_fd(),
+            guard.in_rd.is_some(),
             net,
             None,
             None,
             timeout,
             false,
         );
-        drop(out_wr);
-        drop(err_wr);
-        drop(in_rd);
+        drop(guard);
         if let Some(h) = in_handle {
             let _ = h.join();
         }
@@ -1166,7 +1419,7 @@ mod tests {
 
         let wrapped = wrap_virtiofs_mount_command("/work", false, "ls -la");
         assert!(wrapped.contains("mount -t virtiofs host '/work'"));
-        assert!(wrapped.contains("( ls -la )"));
+        assert!(wrapped.contains("(\nls -la\n)"));
         assert!(wrapped.contains("umount '/work'"));
 
         let wrapped_ro = wrap_virtiofs_mount_command("/mnt/my dir", true, "cat /mnt/my\\ dir/a");
@@ -1174,7 +1427,78 @@ mod tests {
 
         let bad_guest = HostMount::new(&dir, "relative/path");
         assert!(validate_host_mount(&bad_guest).is_err());
+        assert!(validate_host_mount(&HostMount::new(&dir, "/")).is_err());
+        assert!(validate_host_mount(&HostMount::new(&dir, "/proc")).is_err());
+        assert!(validate_host_mount(&HostMount::new(&dir, "/sys/fs")).is_err());
+        assert!(validate_host_mount(&HostMount::new(&dir, "/dev")).is_err());
+        assert!(validate_host_mount(&HostMount::new(&dir, "/work/../etc")).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_default_snapshot_check_rejects_current_version_vcpus_and_sidecars() {
+        let dir = temp_snapshot_dir("plain-check");
+        let base = serde_json::json!({
+            "format_version": 2,
+            "architecture": "aarch64-apple-darwin",
+            "ram_size": DEFAULT_RAM_SIZE,
+            "created_at_unix": 1797169537u64,
+            "memory_file": "base.mem",
+            "state_file": "base.state",
+            "kernel_file": null,
+            "initrd_file": null
+        });
+        assert!(is_plain_default_snapshot_dir(
+            &dir,
+            &serde_json::to_vec(&base).unwrap()
+        ));
+
+        let mut cur_ver = base.clone();
+        cur_ver["format_version"] = serde_json::json!(SNAPSHOT_FORMAT_VERSION);
+        assert!(!is_plain_default_snapshot_dir(
+            &dir,
+            &serde_json::to_vec(&cur_ver).unwrap()
+        ));
+
+        let mut missing_ver = base.clone();
+        missing_ver
+            .as_object_mut()
+            .unwrap()
+            .remove("format_version");
+        assert!(!is_plain_default_snapshot_dir(
+            &dir,
+            &serde_json::to_vec(&missing_ver).unwrap()
+        ));
+
+        let mut missing_ram = base.clone();
+        missing_ram.as_object_mut().unwrap().remove("ram_size");
+        assert!(!is_plain_default_snapshot_dir(
+            &dir,
+            &serde_json::to_vec(&missing_ram).unwrap()
+        ));
+
+        let mut multi_vcpu = base.clone();
+        multi_vcpu["vcpu_count"] = serde_json::json!(2);
+        assert!(!is_plain_default_snapshot_dir(
+            &dir,
+            &serde_json::to_vec(&multi_vcpu).unwrap()
+        ));
+
+        fs::write(dir.join("cowfile.runtime.json"), b"{}").unwrap();
+        assert!(!is_plain_default_snapshot_dir(
+            &dir,
+            &serde_json::to_vec(&base).unwrap()
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_validation_rejects_bad_entries() {
+        assert!(validate_env_entries(&["FOO=bar".into(), "A=".into()]).is_ok());
+        assert!(validate_env_entries(&["=bar".into()]).is_err());
+        assert!(validate_env_entries(&["NOEQ".into()]).is_err());
+        assert!(validate_env_entries(&["A=b\0c".into()]).is_err());
     }
 }

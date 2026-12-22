@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::devices::MmioDevice;
 use crate::devices::virtio_queue::{Virtqueue, VirtqueueState};
@@ -34,6 +35,10 @@ const CREDIT_UPDATE_THRESHOLD: u32 = 128 * 1024;
 const MAX_RX_CHUNK: usize = 32 * 1024;
 const MAX_VSOCK_TX_BYTES: usize = VIRTIO_VSOCK_HDR_LEN + 256 * 1024;
 const MAX_PENDING_CTRL: usize = 256;
+const MAX_OUTBOUND_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const GUI_C2H_WINDOW: Duration = Duration::from_secs(1);
+const MAX_GUI_C2H_FRAMES_PER_WINDOW: usize = 4096;
+const MAX_GUI_C2H_BYTES_PER_WINDOW: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnState {
@@ -128,6 +133,10 @@ pub struct VirtioVsock {
     stdout: Box<dyn Write + Send>,
     stderr: Box<dyn Write + Send>,
     gui_c2h_tx: Option<mpsc::Sender<Vec<u8>>>,
+    gui_c2h_sync_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    gui_c2h_window_start: Instant,
+    gui_c2h_window_frames: usize,
+    gui_c2h_window_bytes: usize,
     exit_code: Option<i32>,
     work_pending: bool,
     scratch_tx: Vec<u8>,
@@ -158,6 +167,10 @@ impl VirtioVsock {
             stdout,
             stderr,
             gui_c2h_tx: None,
+            gui_c2h_sync_tx: None,
+            gui_c2h_window_start: Instant::now(),
+            gui_c2h_window_frames: 0,
+            gui_c2h_window_bytes: 0,
             exit_code: None,
             work_pending: false,
             scratch_tx: Vec::new(),
@@ -171,6 +184,17 @@ impl VirtioVsock {
 
     pub fn set_gui_sink(&mut self, gui_c2h_tx: Option<mpsc::Sender<Vec<u8>>>) {
         self.gui_c2h_tx = gui_c2h_tx;
+        if self.gui_c2h_tx.is_some() {
+            self.gui_c2h_sync_tx = None;
+        }
+    }
+
+    /// Installs a bounded GUI client-to-host channel whose overflow drops frames via `try_send`.
+    pub fn set_gui_sync_sink(&mut self, gui_c2h_tx: Option<mpsc::SyncSender<Vec<u8>>>) {
+        self.gui_c2h_sync_tx = gui_c2h_tx;
+        if self.gui_c2h_sync_tx.is_some() {
+            self.gui_c2h_tx = None;
+        }
     }
 
     pub fn set_stdout(&mut self, stdout: Box<dyn Write + Send>) {
@@ -209,6 +233,9 @@ impl VirtioVsock {
         self.host_tx_cnt = 0;
         self.guest_buf_alloc = 0;
         self.guest_fwd_cnt = 0;
+        self.gui_c2h_window_start = Instant::now();
+        self.gui_c2h_window_frames = 0;
+        self.gui_c2h_window_bytes = 0;
         self.exit_code = None;
         self.work_pending = false;
     }
@@ -227,6 +254,9 @@ impl VirtioVsock {
             }
         }
         if self.pending_ctrl.len() >= MAX_PENDING_CTRL {
+            if pkt.op == VIRTIO_VSOCK_OP_RST {
+                return Ok(());
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "vsock pending control queue exceeded limit",
@@ -247,8 +277,15 @@ impl VirtioVsock {
 
     pub fn send_frame(&mut self, kind: u8, payload: &[u8]) {
         let encoded = encode_vsock_frame(kind, payload);
-        self.outbound_stream.extend(encoded);
-        self.work_pending = true;
+        if self
+            .outbound_stream
+            .len()
+            .checked_add(encoded.len())
+            .is_some_and(|total| total <= MAX_OUTBOUND_STREAM_BYTES)
+        {
+            self.outbound_stream.extend(encoded);
+            self.work_pending = true;
+        }
     }
 
     pub fn exit_code(&self) -> Option<i32> {
@@ -268,7 +305,20 @@ impl VirtioVsock {
     }
 
     pub fn has_pending_work(&self) -> bool {
-        self.work_pending || !self.pending_ctrl.is_empty() || !self.outbound_stream.is_empty()
+        if self.work_pending {
+            return true;
+        }
+        if !self.queues[0].ready {
+            return false;
+        }
+        if !self.pending_ctrl.is_empty() {
+            return true;
+        }
+        if self.conn_state == ConnState::Connected && !self.outbound_stream.is_empty() {
+            let inflight = self.host_tx_cnt.wrapping_sub(self.guest_fwd_cnt);
+            return self.guest_buf_alloc.saturating_sub(inflight) > 0;
+        }
+        false
     }
 
     pub fn snapshot(&self) -> VirtioVsockSnapshot {
@@ -293,7 +343,7 @@ impl VirtioVsock {
         self.driver_features = snap.driver_features;
         self.driver_features_sel = snap.driver_features_sel;
         self.queue_sel = snap.queue_sel;
-        self.interrupt_status = snap.interrupt_status;
+        self.interrupt_status = 0;
         self.status = snap.status;
         for (q, &state) in self.queues.iter_mut().zip(&snap.queues) {
             q.restore(state);
@@ -315,149 +365,166 @@ impl VirtioVsock {
         }
     }
 
+    fn update_guest_credit(&mut self, buf_alloc: u32, fwd_cnt: u32) {
+        self.guest_buf_alloc = buf_alloc;
+        let delta = fwd_cnt.wrapping_sub(self.guest_fwd_cnt);
+        let max_delta = self.host_tx_cnt.wrapping_sub(self.guest_fwd_cnt);
+        if delta <= max_delta {
+            self.guest_fwd_cnt = fwd_cnt;
+        }
+    }
+
     pub fn process(&mut self, mem: &GuestMemory) -> io::Result<()> {
         self.work_pending = false;
         let mut need_irq = false;
 
         // 1. Drain guest TX queue (queue 1).
         let prev_stdout_bytes = self.host_fwd_cnt;
-        while let Some(chain) = self.queues[1].pop_avail(mem)? {
-            if chain.readable.len() == 1 {
-                let (addr, len) = chain.readable[0];
-                let len = len as usize;
-                if len > MAX_VSOCK_TX_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "virtqueue readable chain {len} bytes exceeds limit {MAX_VSOCK_TX_BYTES}"
-                        ),
-                    ));
+        if self.queues[1].ready {
+            let tx_budget = usize::from(self.queues[1].num.max(1));
+            let mut tx_done = 0usize;
+            while tx_done < tx_budget
+                && let Some(chain) = self.queues[1].pop_avail(mem)?
+            {
+                let mut scratch = std::mem::take(&mut self.scratch_tx);
+                scratch.clear();
+                let read_res = chain.read_all_bounded(mem, &mut scratch, MAX_VSOCK_TX_BYTES);
+                if let Err(err) = read_res {
+                    self.scratch_tx = scratch;
+                    self.flush_outputs();
+                    return Err(err);
                 }
-                let pkt = mem.host_slice_at_ipa(addr, len)?;
-                let handle_res = if let Some(hdr) = VsockHdr::decode(pkt)
-                    && let Some(payload_end) = VIRTIO_VSOCK_HDR_LEN.checked_add(hdr.len as usize)
-                    && payload_end <= pkt.len()
-                {
-                    self.handle_guest_packet(hdr, &pkt[VIRTIO_VSOCK_HDR_LEN..payload_end])
-                } else {
-                    Ok(())
-                };
                 if self.queues[1].push_used(mem, chain.head_index, 0)? {
                     need_irq = true;
                 }
-                handle_res?;
-                continue;
-            }
-
-            let mut scratch = std::mem::take(&mut self.scratch_tx);
-            scratch.clear();
-            let read_res = chain.read_all_bounded(mem, &mut scratch, MAX_VSOCK_TX_BYTES);
-            if let Err(err) = read_res {
+                let Some(hdr) = VsockHdr::decode(&scratch) else {
+                    self.scratch_tx = scratch;
+                    tx_done += 1;
+                    continue;
+                };
+                let payload_len = hdr.len as usize;
+                let Some(payload_end) = VIRTIO_VSOCK_HDR_LEN.checked_add(payload_len) else {
+                    self.scratch_tx = scratch;
+                    tx_done += 1;
+                    continue;
+                };
+                if payload_end > scratch.len() {
+                    self.scratch_tx = scratch;
+                    tx_done += 1;
+                    continue;
+                }
+                let handle_res =
+                    self.handle_guest_packet(hdr, &scratch[VIRTIO_VSOCK_HDR_LEN..payload_end]);
                 self.scratch_tx = scratch;
-                return Err(err);
+                if let Err(err) = handle_res {
+                    self.flush_outputs();
+                    return Err(err);
+                }
+                tx_done += 1;
             }
-            if self.queues[1].push_used(mem, chain.head_index, 0)? {
-                need_irq = true;
+            if tx_done == tx_budget {
+                self.work_pending = true;
             }
-            let Some(hdr) = VsockHdr::decode(&scratch) else {
-                self.scratch_tx = scratch;
-                continue;
-            };
-            let payload_len = hdr.len as usize;
-            let Some(payload_end) = VIRTIO_VSOCK_HDR_LEN.checked_add(payload_len) else {
-                self.scratch_tx = scratch;
-                continue;
-            };
-            if payload_end > scratch.len() {
-                self.scratch_tx = scratch;
-                continue;
-            }
-            let handle_res =
-                self.handle_guest_packet(hdr, &scratch[VIRTIO_VSOCK_HDR_LEN..payload_end]);
-            self.scratch_tx = scratch;
-            handle_res?;
         }
         if self.host_fwd_cnt != prev_stdout_bytes {
             self.flush_outputs();
         }
 
         // 2. Deliver pending control packets to guest RX queue (queue 0).
-        while let Some(mut pkt) = self.pending_ctrl.front().copied() {
-            let Some(chain) = self.queues[0].pop_avail(mem)? else {
-                break;
-            };
-            if chain.checked_total_writable()? < VIRTIO_VSOCK_HDR_LEN {
-                if self.queues[0].push_used(mem, chain.head_index, 0)? {
+        if self.queues[0].ready {
+            let rx_budget = usize::from(self.queues[0].num.max(1));
+            let mut rx_done = 0usize;
+            while rx_done < rx_budget
+                && let Some(mut pkt) = self.pending_ctrl.front().copied()
+            {
+                let Some(chain) = self.queues[0].pop_avail(mem)? else {
+                    break;
+                };
+                if chain.checked_total_writable()? < VIRTIO_VSOCK_HDR_LEN {
+                    if self.queues[0].push_used(mem, chain.head_index, 0)? {
+                        need_irq = true;
+                    }
+                    break;
+                }
+                if pkt.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
+                    pkt.fwd_cnt = self.host_fwd_cnt;
+                }
+                let raw = pkt.encode();
+                let written = chain.write_slices(mem, &[&raw])?;
+                self.pending_ctrl.pop_front();
+                self.last_advertised_fwd_cnt = pkt.fwd_cnt;
+                if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
                     need_irq = true;
                 }
-                break;
+                rx_done += 1;
             }
-            if pkt.op == VIRTIO_VSOCK_OP_CREDIT_UPDATE {
-                pkt.fwd_cnt = self.host_fwd_cnt;
-            }
-            let raw = pkt.encode();
-            let written = chain.write_slices(mem, &[&raw])?;
-            self.pending_ctrl.pop_front();
-            self.last_advertised_fwd_cnt = pkt.fwd_cnt;
-            if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
-                need_irq = true;
-            }
-        }
 
-        // 3. Stream queued outbound data (Wake, stdin, signals, resize) into RX queue 0.
-        while self.conn_state == ConnState::Connected && !self.outbound_stream.is_empty() {
-            let inflight = self.host_tx_cnt.wrapping_sub(self.guest_fwd_cnt);
-            let avail_credit = self.guest_buf_alloc.saturating_sub(inflight) as usize;
-            if avail_credit == 0 {
-                break;
-            }
-            let Some(chain) = self.queues[0].pop_avail(mem)? else {
-                break;
-            };
-            let cap = chain.checked_total_writable()?;
-            if cap <= VIRTIO_VSOCK_HDR_LEN {
-                if self.queues[0].push_used(mem, chain.head_index, 0)? {
+            // 3. Stream queued outbound data (Wake, stdin, signals, resize) into RX queue 0.
+            while rx_done < rx_budget
+                && self.conn_state == ConnState::Connected
+                && !self.outbound_stream.is_empty()
+            {
+                let inflight = self.host_tx_cnt.wrapping_sub(self.guest_fwd_cnt);
+                let avail_credit = self.guest_buf_alloc.saturating_sub(inflight) as usize;
+                if avail_credit == 0 {
+                    break;
+                }
+                let Some(chain) = self.queues[0].pop_avail(mem)? else {
+                    break;
+                };
+                let cap = chain.checked_total_writable()?;
+                if cap <= VIRTIO_VSOCK_HDR_LEN {
+                    if self.queues[0].push_used(mem, chain.head_index, 0)? {
+                        need_irq = true;
+                    }
+                    break;
+                }
+                let max_chunk = (cap - VIRTIO_VSOCK_HDR_LEN)
+                    .min(avail_credit)
+                    .min(MAX_RX_CHUNK)
+                    .min(self.outbound_stream.len());
+                if max_chunk == 0 {
+                    if self.queues[0].push_used(mem, chain.head_index, 0)? {
+                        need_irq = true;
+                    }
+                    break;
+                }
+                let (s1, s2) = self.outbound_stream.as_slices();
+                let take1 = s1.len().min(max_chunk);
+                let take2 = (max_chunk - take1).min(s2.len());
+                let actual = take1 + take2;
+                let hdr = VsockHdr {
+                    src_cid: VIRTIO_VSOCK_HOST_CID,
+                    dst_cid: self.guest_cid,
+                    src_port: self.host_port,
+                    dst_port: self.guest_port,
+                    len: actual as u32,
+                    type_: VIRTIO_VSOCK_TYPE_STREAM,
+                    op: VIRTIO_VSOCK_OP_RW,
+                    flags: 0,
+                    buf_alloc: HOST_BUF_ALLOC,
+                    fwd_cnt: self.host_fwd_cnt,
+                };
+                let raw_hdr = hdr.encode();
+                let written = if take2 == 0 {
+                    chain.write_slices(mem, &[&raw_hdr, &s1[..take1]])?
+                } else {
+                    chain.write_slices(mem, &[&raw_hdr, &s1[..take1], &s2[..take2]])?
+                };
+                self.outbound_stream.drain(..actual);
+                self.host_tx_cnt = self.host_tx_cnt.wrapping_add(actual as u32);
+                self.last_advertised_fwd_cnt = self.host_fwd_cnt;
+                if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
                     need_irq = true;
                 }
-                break;
+                rx_done += 1;
             }
-            let max_chunk = (cap - VIRTIO_VSOCK_HDR_LEN)
-                .min(avail_credit)
-                .min(MAX_RX_CHUNK)
-                .min(self.outbound_stream.len());
-            if max_chunk == 0 {
-                if self.queues[0].push_used(mem, chain.head_index, 0)? {
-                    need_irq = true;
-                }
-                break;
-            }
-            let (s1, s2) = self.outbound_stream.as_slices();
-            let take1 = s1.len().min(max_chunk);
-            let take2 = (max_chunk - take1).min(s2.len());
-            let actual = take1 + take2;
-            let hdr = VsockHdr {
-                src_cid: VIRTIO_VSOCK_HOST_CID,
-                dst_cid: self.guest_cid,
-                src_port: self.host_port,
-                dst_port: self.guest_port,
-                len: actual as u32,
-                type_: VIRTIO_VSOCK_TYPE_STREAM,
-                op: VIRTIO_VSOCK_OP_RW,
-                flags: 0,
-                buf_alloc: HOST_BUF_ALLOC,
-                fwd_cnt: self.host_fwd_cnt,
-            };
-            let raw_hdr = hdr.encode();
-            let written = if take2 == 0 {
-                chain.write_slices(mem, &[&raw_hdr, &s1[..take1]])?
-            } else {
-                chain.write_slices(mem, &[&raw_hdr, &s1[..take1], &s2[..take2]])?
-            };
-            self.outbound_stream.drain(..actual);
-            self.host_tx_cnt = self.host_tx_cnt.wrapping_add(actual as u32);
-            self.last_advertised_fwd_cnt = self.host_fwd_cnt;
-            if self.queues[0].push_used(mem, chain.head_index, written as u32)? {
-                need_irq = true;
+            if rx_done == rx_budget
+                && (!self.pending_ctrl.is_empty()
+                    || (self.conn_state == ConnState::Connected
+                        && !self.outbound_stream.is_empty()))
+            {
+                self.work_pending = true;
             }
         }
 
@@ -468,8 +535,10 @@ impl VirtioVsock {
     }
 
     fn handle_guest_packet(&mut self, hdr: VsockHdr, payload: &[u8]) -> io::Result<()> {
-        if hdr.dst_cid != VIRTIO_VSOCK_HOST_CID
-            || hdr.src_port != self.guest_port
+        if hdr.dst_cid != VIRTIO_VSOCK_HOST_CID || hdr.src_cid != self.guest_cid {
+            return Ok(());
+        }
+        if hdr.src_port != self.guest_port
             || hdr.dst_port != self.host_port
             || hdr.type_ != VIRTIO_VSOCK_TYPE_STREAM
         {
@@ -493,40 +562,62 @@ impl VirtioVsock {
 
         match hdr.op {
             VIRTIO_VSOCK_OP_RESPONSE => {
-                self.guest_buf_alloc = hdr.buf_alloc;
-                self.guest_fwd_cnt = hdr.fwd_cnt;
                 if self.conn_state == ConnState::Connecting {
+                    self.guest_buf_alloc = hdr.buf_alloc;
+                    self.guest_fwd_cnt = 0;
                     self.conn_state = ConnState::Connected;
                 }
             }
             VIRTIO_VSOCK_OP_RW => {
-                self.guest_buf_alloc = hdr.buf_alloc;
-                self.guest_fwd_cnt = hdr.fwd_cnt;
+                if self.conn_state == ConnState::Connected {
+                    self.update_guest_credit(hdr.buf_alloc, hdr.fwd_cnt);
+                }
                 if self.conn_state == ConnState::Connected && !payload.is_empty() {
                     self.host_fwd_cnt = self.host_fwd_cnt.wrapping_add(payload.len() as u32);
                     let stdout = &mut self.stdout;
                     let stderr = &mut self.stderr;
                     let gui_c2h_tx = &self.gui_c2h_tx;
+                    let gui_c2h_sync_tx = &self.gui_c2h_sync_tx;
+                    let win_start = &mut self.gui_c2h_window_start;
+                    let win_frames = &mut self.gui_c2h_window_frames;
+                    let win_bytes = &mut self.gui_c2h_window_bytes;
                     let exit_code = &mut self.exit_code;
                     self.inbound_decoder
                         .feed(payload, |kind, frame| match kind {
                             VS_FRAME_STDOUT => stdout.write_all(&frame),
                             VS_FRAME_STDERR => stderr.write_all(&frame),
                             VS_FRAME_GUI_C2H => {
-                                if let Some(tx) = gui_c2h_tx {
-                                    let _ = tx.send(frame);
+                                if let Some(tx) = gui_c2h_sync_tx {
+                                    let _ = tx.try_send(frame);
+                                } else if let Some(tx) = gui_c2h_tx {
+                                    if win_start.elapsed() >= GUI_C2H_WINDOW {
+                                        *win_start = Instant::now();
+                                        *win_frames = 0;
+                                        *win_bytes = 0;
+                                    }
+                                    if *win_frames < MAX_GUI_C2H_FRAMES_PER_WINDOW
+                                        && win_bytes
+                                            .checked_add(frame.len())
+                                            .is_some_and(|n| n <= MAX_GUI_C2H_BYTES_PER_WINDOW)
+                                    {
+                                        *win_frames += 1;
+                                        *win_bytes += frame.len();
+                                        let _ = tx.send(frame);
+                                    }
                                 }
                                 Ok(())
                             }
                             VS_FRAME_EXIT => {
-                                if frame.len() < 4 {
+                                if frame.len() != 4 {
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
-                                        "truncated vsock exit frame",
+                                        "invalid vsock exit frame length",
                                     ));
                                 }
-                                let code = i32::from_le_bytes(frame[0..4].try_into().unwrap());
-                                *exit_code = Some(code);
+                                if exit_code.is_none() {
+                                    let code = i32::from_le_bytes(frame[0..4].try_into().unwrap());
+                                    *exit_code = Some(code);
+                                }
                                 let _ = stdout.flush();
                                 let _ = stderr.flush();
                                 Ok(())
@@ -541,13 +632,15 @@ impl VirtioVsock {
                 }
             }
             VIRTIO_VSOCK_OP_CREDIT_UPDATE => {
-                self.guest_buf_alloc = hdr.buf_alloc;
-                self.guest_fwd_cnt = hdr.fwd_cnt;
+                if self.conn_state == ConnState::Connected {
+                    self.update_guest_credit(hdr.buf_alloc, hdr.fwd_cnt);
+                }
             }
             VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
-                self.guest_buf_alloc = hdr.buf_alloc;
-                self.guest_fwd_cnt = hdr.fwd_cnt;
-                self.push_ctrl(self.ctrl_hdr(VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0))?;
+                if self.conn_state == ConnState::Connected {
+                    self.update_guest_credit(hdr.buf_alloc, hdr.fwd_cnt);
+                    self.push_ctrl(self.ctrl_hdr(VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0))?;
+                }
             }
             VIRTIO_VSOCK_OP_SHUTDOWN => {
                 if self.conn_state == ConnState::Connected {
@@ -573,10 +666,12 @@ impl VirtioVsock {
 
     fn read_config(&self, off: u64, size: usize) -> u64 {
         let cfg = self.guest_cid.to_le_bytes();
-        let start = off as usize;
+        let Ok(start) = usize::try_from(off) else {
+            return 0;
+        };
         let mut out = 0u64;
         for i in 0..size.min(8) {
-            if let Some(&b) = cfg.get(start + i) {
+            if let Some(&b) = start.checked_add(i).and_then(|idx| cfg.get(idx)) {
                 out |= u64::from(b) << (i * 8);
             }
         }
@@ -628,7 +723,9 @@ impl MmioDevice for VirtioVsock {
             0x024 => self.driver_features_sel = val,
             0x030 => self.queue_sel = val,
             0x038 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     let v = (val as u16).min(q.num_max);
                     if v > 0 && v.is_power_of_two() {
                         q.num = v;
@@ -641,7 +738,9 @@ impl MmioDevice for VirtioVsock {
                 }
             }
             0x050 => {
-                self.work_pending = true;
+                if (val as usize) < self.queues.len() {
+                    self.work_pending = true;
+                }
             }
             0x064 => {
                 self.interrupt_status &= !val;
@@ -654,32 +753,44 @@ impl MmioDevice for VirtioVsock {
                 }
             }
             0x080 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     q.desc_addr = (q.desc_addr & !0xffff_ffff) | u64::from(val);
                 }
             }
             0x084 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     q.desc_addr = (q.desc_addr & 0xffff_ffff) | (u64::from(val) << 32);
                 }
             }
             0x090 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     q.driver_addr = (q.driver_addr & !0xffff_ffff) | u64::from(val);
                 }
             }
             0x094 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     q.driver_addr = (q.driver_addr & 0xffff_ffff) | (u64::from(val) << 32);
                 }
             }
             0x0a0 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     q.device_addr = (q.device_addr & !0xffff_ffff) | u64::from(val);
                 }
             }
             0x0a4 => {
-                if let Some(q) = self.current_queue_mut() {
+                if let Some(q) = self.current_queue_mut()
+                    && !q.ready
+                {
                     q.device_addr = (q.device_addr & 0xffff_ffff) | (u64::from(val) << 32);
                 }
             }
@@ -935,14 +1046,36 @@ mod tests {
         let err = vsock.process(&mem).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Flooding unmatched connection requests must hit MAX_PENDING_CTRL without growing unbounded.
-        let mut hit_limit = false;
+        // Flooding unmatched connection requests must drop excess RSTs and stay capped at MAX_PENDING_CTRL.
         for port in 2000..(2000 + MAX_PENDING_CTRL as u32 + 16) {
-            if let Err(err) = vsock.handle_guest_packet(
+            vsock
+                .handle_guest_packet(
+                    VsockHdr {
+                        src_cid: VIRTIO_VSOCK_GUEST_CID,
+                        dst_cid: VIRTIO_VSOCK_HOST_CID,
+                        src_port: port,
+                        dst_port: 9999,
+                        len: 0,
+                        type_: VIRTIO_VSOCK_TYPE_STREAM,
+                        op: VIRTIO_VSOCK_OP_REQUEST,
+                        flags: 0,
+                        buf_alloc: 65536,
+                        fwd_cnt: 0,
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        assert_eq!(vsock.pending_ctrl.len(), MAX_PENDING_CTRL);
+
+        // Spoofed src_cid must be ignored without emitting RST.
+        vsock.pending_ctrl.clear();
+        vsock
+            .handle_guest_packet(
                 VsockHdr {
-                    src_cid: VIRTIO_VSOCK_GUEST_CID,
+                    src_cid: VIRTIO_VSOCK_GUEST_CID + 99,
                     dst_cid: VIRTIO_VSOCK_HOST_CID,
-                    src_port: port,
+                    src_port: 7777,
                     dst_port: 9999,
                     len: 0,
                     type_: VIRTIO_VSOCK_TYPE_STREAM,
@@ -952,14 +1085,9 @@ mod tests {
                     fwd_cnt: 0,
                 },
                 &[],
-            ) {
-                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-                hit_limit = true;
-                break;
-            }
-        }
-        assert!(hit_limit, "expected MAX_PENDING_CTRL cap to trigger");
-        assert!(vsock.pending_ctrl.len() <= MAX_PENDING_CTRL);
+            )
+            .unwrap();
+        assert!(vsock.pending_ctrl.is_empty());
     }
 
     #[test]

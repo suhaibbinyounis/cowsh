@@ -45,12 +45,14 @@ fn self_update_and_uninstall_work_end_to_end() {
     let home_dir = work.join("cowsh_home");
     let release_dir = work.join("release");
     let stage_dir = work.join("stage");
+    let test_tmp = work.join("tmp");
     fs::create_dir_all(&install_dir).unwrap();
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&fake_cargo).unwrap();
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&release_dir).unwrap();
     fs::create_dir_all(&stage_dir).unwrap();
+    fs::create_dir_all(&test_tmp).unwrap();
 
     // Package a local release tarball from the compiled cowsh binary.
     fs::copy(&bin_src, stage_dir.join("cowsh")).unwrap();
@@ -78,6 +80,7 @@ fn self_update_and_uninstall_work_end_to_end() {
     if has_hv_support() {
         let release_url = format!("file://{}", release_dir.display());
         let update_out = Command::new(&installed_bin)
+            .env("TMPDIR", &test_tmp)
             .env("COWSH_HOME", &home_dir)
             .env("COWSH_RELEASE_URL", &release_url)
             .args(["--update", "--force"])
@@ -104,6 +107,7 @@ fn self_update_and_uninstall_work_end_to_end() {
     // Refuse non-interactive uninstall without --yes.
     fs::create_dir_all(home_dir.join("snapshots/demo")).unwrap();
     let refuse_out = Command::new(&installed_bin)
+        .env("TMPDIR", &test_tmp)
         .env("HOME", &fake_home)
         .env("CARGO_HOME", &fake_cargo)
         .env("PATH", "/usr/bin:/bin")
@@ -117,6 +121,7 @@ fn self_update_and_uninstall_work_end_to_end() {
 
     // `--data-only --yes` removes COWSH_HOME while keeping the binary.
     let data_only_out = Command::new(&installed_bin)
+        .env("TMPDIR", &test_tmp)
         .env("HOME", &fake_home)
         .env("CARGO_HOME", &fake_cargo)
         .env("PATH", "/usr/bin:/bin")
@@ -133,6 +138,7 @@ fn self_update_and_uninstall_work_end_to_end() {
     let keep_bin = install_dir.join("cowsh-keep");
     fs::copy(&installed_bin, &keep_bin).unwrap();
     let keep_out = Command::new(&keep_bin)
+        .env("TMPDIR", &test_tmp)
         .env("HOME", &fake_home)
         .env("CARGO_HOME", &fake_cargo)
         .env("PATH", "/usr/bin:/bin")
@@ -146,6 +152,7 @@ fn self_update_and_uninstall_work_end_to_end() {
 
     // Full `--uninstall --yes` removes both the binary and COWSH_HOME.
     let full_out = Command::new(&installed_bin)
+        .env("TMPDIR", &test_tmp)
         .env("HOME", &fake_home)
         .env("CARGO_HOME", &fake_cargo)
         .env("PATH", "/usr/bin:/bin")
@@ -173,6 +180,7 @@ fn uninstall_removes_apps_ssh_include_and_extra_binaries() {
     let fake_cargo = work.join("cargo");
     let extra_path_dir = work.join("extra_bin");
     let primary_dir = work.join("primary_bin");
+    let test_tmp = work.join("tmp");
     let cowsh_home = fake_home.join(".cowsh");
 
     fs::create_dir_all(&fake_home).unwrap();
@@ -180,6 +188,7 @@ fn uninstall_removes_apps_ssh_include_and_extra_binaries() {
     fs::create_dir_all(fake_home.join(".local/bin")).unwrap();
     fs::create_dir_all(&extra_path_dir).unwrap();
     fs::create_dir_all(&primary_dir).unwrap();
+    fs::create_dir_all(&test_tmp).unwrap();
     fs::create_dir_all(cowsh_home.join("snapshots/default")).unwrap();
 
     // Populate a registered macOS .app launcher under ~/Applications/cowsh Apps.
@@ -233,6 +242,7 @@ fn uninstall_removes_apps_ssh_include_and_extra_binaries() {
 
     let path_env = format!("{}:/usr/bin:/bin", extra_path_dir.display());
     let out = Command::new(&primary_bin)
+        .env("TMPDIR", &test_tmp)
         .env("HOME", &fake_home)
         .env("CARGO_HOME", &fake_cargo)
         .env("PATH", &path_env)

@@ -1,13 +1,19 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use cowsh_sdk::fetch::{StagingCleanup, inspect_tar_archive, verify_sha256_file};
+use cowsh_sdk::fetch::{self, StagingCleanup, inspect_tar_archive, verify_sha256_file};
 use cowsh_sdk::is_plain_default_snapshot_dir;
 use cowsh_sdk::store::Store;
 use cowsh_sdk::{app, ide, pool};
+
+const MAX_RELEASE_DOWNLOAD_BYTES: u64 = 134_217_728;
+const MAX_SHA_FILE_BYTES: u64 = 4096;
+const MAX_PROBE_BYTES: u64 = 1_048_576;
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const RELEASE_REPO_URL: &str = "https://github.com/suhaibbinyounis/cowsh/releases";
 pub(crate) const ENTITLEMENTS_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -35,6 +41,18 @@ pub fn update(
     }
     validate_release_tag(version)?;
 
+    let raw_exe = std::env::current_exe()?;
+    let target_exe = raw_exe.canonicalize().unwrap_or_else(|_| raw_exe.clone());
+    if classify_binary_origin(&raw_exe, &target_exe, cargo_bin_dir().as_deref())
+        == BinaryOrigin::HomebrewCellar
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cowsh is installed via Homebrew; update it with `brew upgrade cowsh`",
+        )
+        .into());
+    }
+
     let custom_base = std::env::var("COWSH_RELEASE_URL")
         .ok()
         .map(|s| s.trim_end_matches('/').to_owned())
@@ -55,8 +73,7 @@ pub fn update(
         && target_version == current_tag
     {
         println!("cowsh {current_tag} is already up to date.");
-        let exe = std::env::current_exe()?;
-        post_update_refresh(store, &exe, refresh)?;
+        post_update_refresh(store, &target_exe, refresh)?;
         return Ok(());
     }
 
@@ -65,6 +82,7 @@ pub fn update(
         custom_base.is_some(),
         target_version,
     );
+    let allow_local_custom = custom_base.is_some();
 
     let work_dir = create_private_temp_dir("cowsh-update")?;
     let _cleanup = StagingCleanup(work_dir.clone());
@@ -73,21 +91,25 @@ pub fn update(
     let sha_file = work_dir.join("cowsh-darwin-arm64.tar.gz.sha256");
 
     eprintln!("Downloading cowsh ({display_target}) from {asset_url}...");
-    download_file(&asset_url, &archive, true)?;
+    download_file(&asset_url, &archive, true, allow_local_custom)?;
     eprintln!("Downloading SHA-256 checksum...");
-    download_file(&sha_url, &sha_file, false)?;
+    download_file(&sha_url, &sha_file, false, allow_local_custom)?;
 
     eprintln!("Verifying SHA-256 checksum and archive contents...");
-    let sha_contents = fs::read_to_string(&sha_file)?;
+    let sha_contents = read_bounded_string(&sha_file, MAX_SHA_FILE_BYTES)?;
     let expected_sha = parse_release_sha256(&sha_contents)?;
     verify_sha256_file(&archive, &expected_sha)?;
+    verify_optional_signature(&asset_url, &archive, &work_dir, allow_local_custom)?;
     inspect_tar_archive(&archive, &[".", "cowsh", "entitlements.plist"], &["cowsh"])?;
 
     eprintln!("Extracting and signing cowsh binary...");
     let extract_dir = work_dir.join("extract");
-    fs::create_dir_all(&extract_dir)?;
+    DirBuilder::new()
+        .recursive(false)
+        .mode(0o700)
+        .create(&extract_dir)?;
     let tar_status = Command::new("/usr/bin/tar")
-        .arg("-xzf")
+        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
         .arg(&archive)
         .arg("-C")
         .arg(&extract_dir)
@@ -114,14 +136,11 @@ pub fn update(
     strip_quarantine_best_effort(&staged_bin);
     sign_and_verify(&staged_bin, &entitlements_path, false)?;
 
+    eprintln!("Installing cowsh to {}...", target_exe.display());
     let stopped = pool::stop_all_running(store)?;
     if !stopped.is_empty() {
         eprintln!("Stopped worker pool(s): {}", stopped.join(", "));
     }
-
-    let raw_exe = std::env::current_exe()?;
-    let target_exe = raw_exe.canonicalize().unwrap_or(raw_exe);
-    eprintln!("Installing cowsh to {}...", target_exe.display());
     install_binary_atomically(&staged_bin, &entitlements_path, &target_exe)?;
     println!("Updated cowsh at {}", target_exe.display());
 
@@ -151,6 +170,7 @@ enum BinaryOrigin {
 struct BinaryTarget {
     path: PathBuf,
     canon: PathBuf,
+    delete_canon: bool,
     aliases: Vec<PathBuf>,
     origin: BinaryOrigin,
 }
@@ -282,14 +302,17 @@ fn classify_binary_origin(path: &Path, canon: &Path, cargo_bin: Option<&Path>) -
 
 fn is_executable_or_symlink(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => path.is_file() || fs::metadata(path).is_err(),
-        Ok(meta) => meta.is_file(),
+        Ok(meta) if meta.file_type().is_symlink() => fs::metadata(path)
+            .map(|target| target.is_file() && (target.permissions().mode() & 0o111 != 0))
+            .unwrap_or(true),
+        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
         Err(_) => false,
     }
 }
 
 fn discover_cowsh_binaries(exe_path: &Path) -> Vec<BinaryTarget> {
     let cargo_bin = cargo_bin_dir();
+    let exe_canon = exe_path.canonicalize().ok();
     let mut candidates = Vec::new();
     let mut push_candidate = |p: PathBuf| {
         if !candidates.contains(&p) {
@@ -300,6 +323,9 @@ fn discover_cowsh_binaries(exe_path: &Path) -> Vec<BinaryTarget> {
     push_candidate(exe_path.to_path_buf());
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join("cowsh");
             if is_executable_or_symlink(&cand) {
                 push_candidate(cand);
@@ -323,11 +349,19 @@ fn discover_cowsh_binaries(exe_path: &Path) -> Vec<BinaryTarget> {
     for path in candidates {
         let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
         let origin = classify_binary_origin(&path, &canon, cargo_bin.as_deref());
+        let is_symlink = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let delete_canon =
+            canon != path && (!is_symlink || exe_canon.as_ref().is_some_and(|ec| *ec == canon));
         if let Some(existing) = targets.iter_mut().find(|t| t.canon == canon) {
             if existing.origin != BinaryOrigin::HomebrewCellar
                 && origin == BinaryOrigin::HomebrewCellar
             {
                 existing.origin = BinaryOrigin::HomebrewCellar;
+            }
+            if delete_canon {
+                existing.delete_canon = true;
             }
             if path != existing.path && !existing.aliases.contains(&path) {
                 existing.aliases.push(path);
@@ -337,11 +371,113 @@ fn discover_cowsh_binaries(exe_path: &Path) -> Vec<BinaryTarget> {
         targets.push(BinaryTarget {
             path,
             canon,
+            delete_canon,
             aliases: Vec::new(),
             origin,
         });
     }
     targets
+}
+
+const COWSH_HOME_MARKERS: &[&str] = &[
+    "snapshots",
+    "kernels",
+    "run",
+    "apps",
+    "shims",
+    "ide",
+    "tmp",
+    "oci-cache",
+    "default-snapshot",
+];
+
+fn validate_uninstall_data_root(root: &Path) -> io::Result<()> {
+    if root.as_os_str().is_empty()
+        || root == Path::new(".")
+        || root == Path::new("..")
+        || root.parent().is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to remove dangerous COWSH_HOME path `{}`",
+                root.display()
+            ),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to recursively delete symlinked COWSH_HOME `{}`",
+                root.display()
+            ),
+        ));
+    }
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if canon.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to remove filesystem root `{}`", canon.display()),
+        ));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_path = PathBuf::from(home);
+        let home_canon = fs::canonicalize(&home_path).unwrap_or(home_path);
+        if canon == home_canon {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to remove HOME directory as COWSH_HOME (`{}`)",
+                    root.display()
+                ),
+            ));
+        }
+    }
+    const FORBIDDEN_SYSTEM_ROOTS: &[&str] = &[
+        "/usr",
+        "/etc",
+        "/var",
+        "/private/var",
+        "/tmp",
+        "/private/tmp",
+        "/Applications",
+        "/System",
+        "/Library",
+        "/Users",
+    ];
+    if FORBIDDEN_SYSTEM_ROOTS.iter().any(|s| canon == Path::new(s)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to remove system directory as COWSH_HOME (`{}`)",
+                root.display()
+            ),
+        ));
+    }
+    if root.exists() {
+        let meta = fs::metadata(root)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("COWSH_HOME `{}` is not a directory", root.display()),
+            ));
+        }
+        let is_empty = fs::read_dir(root)?.next().is_none();
+        let has_marker = COWSH_HOME_MARKERS.iter().any(|m| root.join(m).exists());
+        if !is_empty && !has_marker {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to remove non-empty COWSH_HOME `{}` without any cowsh markers (snapshots/kernels/run/apps/shims/ide)",
+                    root.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn uninstall(
@@ -350,6 +486,9 @@ pub fn uninstall(
     keep_data: bool,
     data_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !keep_data {
+        validate_uninstall_data_root(store.root())?;
+    }
     let exe_path = std::env::current_exe()?;
     let data_exists = store.root().exists();
     let installed_snapshots: Vec<String> = store
@@ -421,6 +560,17 @@ pub fn uninstall(
                     BinaryOrigin::Standalone => "",
                 };
                 eprintln!("  - Delete binary{tag}: {}", target.path.display());
+                if target.origin == BinaryOrigin::Standalone {
+                    for alias in &target.aliases {
+                        eprintln!("  - Delete alias/symlink: {}", alias.display());
+                    }
+                    if target.delete_canon && target.canon != target.path {
+                        eprintln!("  - Delete symlink target: {}", target.canon.display());
+                    }
+                }
+                for staging in collect_binary_staging_files(target) {
+                    eprintln!("  - Delete staging file: {}", staging.display());
+                }
             }
         }
         if !keep_data {
@@ -576,19 +726,64 @@ fn resolve_asset_urls(
     )
 }
 
+fn build_curl_proto_args(url: &str, allow_local_custom: bool) -> io::Result<Vec<&'static str>> {
+    if url.starts_with("https://") {
+        return Ok(vec![
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "5",
+        ]);
+    }
+    if allow_local_custom {
+        if url.starts_with("file://") {
+            return Ok(vec!["--proto", "=file", "--max-redirs", "0"]);
+        }
+        if url.starts_with("http://127.0.0.1:")
+            || url.starts_with("http://127.0.0.1/")
+            || url.starts_with("http://localhost:")
+            || url.starts_with("http://localhost/")
+        {
+            return Ok(vec![
+                "--proto",
+                "=http",
+                "--proto-redir",
+                "=http",
+                "--max-redirs",
+                "5",
+            ]);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("refusing non-HTTPS release URL `{url}`"),
+    ))
+}
+
 fn probe_latest_release_tag(base_url: &str) -> io::Result<Option<String>> {
     let latest_url = format!("{base_url}/latest");
+    let proto_args = build_curl_proto_args(&latest_url, false)?;
     let out = Command::new("/usr/bin/curl")
         .args([
             "-fsSLI",
             "--connect-timeout",
             "15",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            &MAX_PROBE_BYTES.to_string(),
+        ])
+        .args(&proto_args)
+        .args([
             "-H",
             "Cache-Control: no-cache",
             "-o",
             "/dev/null",
             "-w",
             "%{url_effective}",
+            "--",
         ])
         .arg(&latest_url)
         .output()?;
@@ -612,40 +807,129 @@ fn probe_latest_release_tag(base_url: &str) -> io::Result<Option<String>> {
 }
 
 fn create_private_temp_dir(prefix: &str) -> io::Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    let base = std::env::temp_dir();
+    for _ in 0..32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        match DirBuilder::new().recursive(false).mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("failed to create unique private temp dir for `{prefix}`"),
+    ))
 }
 
-fn download_file(url: &str, dest: &Path, show_progress: bool) -> io::Result<()> {
+fn read_bounded_string(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    let mut buf = String::new();
+    File::open(path)?
+        .take(max_bytes + 1)
+        .read_to_string(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
+fn download_file(
+    url: &str,
+    dest: &Path,
+    show_progress: bool,
+    allow_local_custom: bool,
+) -> io::Result<()> {
+    let proto_args = build_curl_proto_args(url, allow_local_custom)?;
     let mut cmd = Command::new("/usr/bin/curl");
     if show_progress {
         cmd.arg("-fL");
     } else {
         cmd.arg("-fsSL");
     }
+    let max_size_str = MAX_RELEASE_DOWNLOAD_BYTES.to_string();
     let status = cmd
         .args([
             "--retry",
             "2",
             "--connect-timeout",
             "15",
-            "-H",
-            "Cache-Control: no-cache",
-            "-o",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            &max_size_str,
         ])
+        .args(&proto_args)
+        .args(["-H", "Cache-Control: no-cache", "-o"])
         .arg(dest)
+        .arg("--")
         .arg(url)
         .status()?;
     if !status.success() {
         return Err(io::Error::other(format!(
             "curl failed downloading {url} ({status})"
         )));
+    }
+    Ok(())
+}
+
+fn verify_optional_signature(
+    asset_url: &str,
+    archive: &Path,
+    work_dir: &Path,
+    allow_local_custom: bool,
+) -> io::Result<()> {
+    let Some(pubkey) = std::env::var_os("COWSH_UPDATE_PUBKEY").filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let pubkey_path = PathBuf::from(pubkey);
+    let pk_meta = fs::symlink_metadata(&pubkey_path)?;
+    if !pk_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "COWSH_UPDATE_PUBKEY `{}` is not a regular file",
+                pubkey_path.display()
+            ),
+        ));
+    }
+    let sig_url = format!("{asset_url}.sig");
+    let sig_file = work_dir.join("cowsh-darwin-arm64.tar.gz.sig");
+    eprintln!("Downloading detached release signature...");
+    download_file(&sig_url, &sig_file, false, allow_local_custom)?;
+    eprintln!("Verifying detached signature with COWSH_UPDATE_PUBKEY...");
+    let status = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha256", "-verify"])
+        .arg(&pubkey_path)
+        .arg("-signature")
+        .arg(&sig_file)
+        .arg(archive)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("detached signature verification failed ({status})"),
+        ));
     }
     Ok(())
 }
@@ -686,25 +970,25 @@ fn parse_release_sha256(contents: &str) -> io::Result<String> {
 
 fn resolve_staged_entitlements(extract_dir: &Path, work_dir: &Path) -> io::Result<PathBuf> {
     let bundled = extract_dir.join("entitlements.plist");
-    if let Ok(meta) = fs::symlink_metadata(&bundled) {
-        if !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "extracted entitlements.plist is not a regular file",
-            ));
-        }
-        let content = fs::read_to_string(&bundled)?;
-        if !content.contains("com.apple.security.hypervisor") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "packaged entitlements.plist is missing com.apple.security.hypervisor",
-            ));
-        }
-        return Ok(bundled);
+    if let Ok(meta) = fs::symlink_metadata(&bundled)
+        && !meta.file_type().is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "extracted entitlements.plist is not a regular file",
+        ));
     }
-    let fallback = work_dir.join("entitlements.plist");
-    fs::write(&fallback, ENTITLEMENTS_PLIST)?;
-    Ok(fallback)
+    // Never trust arbitrary entitlements shipped inside the downloaded tarball;
+    // always sign with the compiled-in minimal hypervisor entitlement plist.
+    let trusted = work_dir.join("entitlements.plist");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&trusted)?;
+    file.write_all(ENTITLEMENTS_PLIST.as_bytes())?;
+    file.sync_all()?;
+    Ok(trusted)
 }
 
 fn strip_quarantine_best_effort(path: &Path) {
@@ -762,6 +1046,22 @@ fn verify_binary_signature(bin_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn unique_update_tmp_path(parent: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".cowsh.update.{}.{nanos}.{seq}",
+        std::process::id()
+    ))
+}
+
 fn install_binary_atomically(
     staged_bin: &Path,
     entitlements_path: &Path,
@@ -773,68 +1073,78 @@ fn install_binary_atomically(
             format!("executable path has no parent: {}", target_exe.display()),
         )
     })?;
-    let tmp_name = format!(".cowsh.update.{}", std::process::id());
-    let tmp_dest = parent.join(&tmp_name);
 
-    match OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_dest)
-    {
-        Ok(mut out) => {
-            let res = (|| -> io::Result<()> {
-                let mut src = File::open(staged_bin)?;
-                io::copy(&mut src, &mut out)?;
-                out.sync_all()?;
-                drop(out);
-                fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
-                sign_and_verify(&tmp_dest, entitlements_path, false)?;
-                fs::rename(&tmp_dest, target_exe)?;
-                Ok(())
-            })();
-            if res.is_err() {
-                let _ = fs::remove_file(&tmp_dest);
+    for _ in 0..16 {
+        let tmp_dest = unique_update_tmp_path(parent);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o755)
+            .open(&tmp_dest)
+        {
+            Ok(mut out) => {
+                let res = (|| -> io::Result<()> {
+                    let mut src = File::open(staged_bin)?;
+                    io::copy(&mut src, &mut out)?;
+                    out.sync_all()?;
+                    drop(out);
+                    fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
+                    sign_and_verify(&tmp_dest, entitlements_path, false)?;
+                    fs::rename(&tmp_dest, target_exe)?;
+                    let _ = sync_dir(parent);
+                    Ok(())
+                })();
+                if res.is_err() {
+                    let _ = fs::remove_file(&tmp_dest);
+                }
+                return res;
             }
-            res
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let sudo_tmp = unique_update_tmp_path(parent);
+                eprintln!(
+                    "Installing updated binary to {} (requires sudo)...",
+                    target_exe.display()
+                );
+                let install_status = Command::new("/usr/bin/sudo")
+                    .args(["/usr/bin/install", "-m", "755"])
+                    .arg(staged_bin)
+                    .arg(&sudo_tmp)
+                    .status()?;
+                if !install_status.success() {
+                    return Err(io::Error::other(format!(
+                        "sudo install failed ({install_status})"
+                    )));
+                }
+                if let Err(err) = sign_and_verify(&sudo_tmp, entitlements_path, true) {
+                    let _ = Command::new("/usr/bin/sudo")
+                        .args(["/bin/rm", "-f"])
+                        .arg(&sudo_tmp)
+                        .status();
+                    return Err(err);
+                }
+                let mv_status = Command::new("/usr/bin/sudo")
+                    .args(["/bin/mv", "-f"])
+                    .arg(&sudo_tmp)
+                    .arg(target_exe)
+                    .status()?;
+                if !mv_status.success() {
+                    let _ = Command::new("/usr/bin/sudo")
+                        .args(["/bin/rm", "-f"])
+                        .arg(&sudo_tmp)
+                        .status();
+                    return Err(io::Error::other(format!("sudo mv failed ({mv_status})")));
+                }
+                let _ = sync_dir(parent);
+                return verify_binary_signature(target_exe);
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            eprintln!(
-                "Installing updated binary to {} (requires sudo)...",
-                target_exe.display()
-            );
-            let install_status = Command::new("/usr/bin/sudo")
-                .args(["/usr/bin/install", "-m", "755"])
-                .arg(staged_bin)
-                .arg(&tmp_dest)
-                .status()?;
-            if !install_status.success() {
-                return Err(io::Error::other(format!(
-                    "sudo install failed ({install_status})"
-                )));
-            }
-            if let Err(err) = sign_and_verify(&tmp_dest, entitlements_path, true) {
-                let _ = Command::new("/usr/bin/sudo")
-                    .args(["/bin/rm", "-f"])
-                    .arg(&tmp_dest)
-                    .status();
-                return Err(err);
-            }
-            let mv_status = Command::new("/usr/bin/sudo")
-                .args(["/bin/mv", "-f"])
-                .arg(&tmp_dest)
-                .arg(target_exe)
-                .status()?;
-            if !mv_status.success() {
-                let _ = Command::new("/usr/bin/sudo")
-                    .args(["/bin/rm", "-f"])
-                    .arg(&tmp_dest)
-                    .status();
-                return Err(io::Error::other(format!("sudo mv failed ({mv_status})")));
-            }
-            verify_binary_signature(target_exe)
-        }
-        Err(err) => Err(err),
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("failed to allocate staging file in {}", parent.display()),
+    ))
 }
 
 fn post_update_refresh(
@@ -844,9 +1154,38 @@ fn post_update_refresh(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if refresh {
         let kernel_dir = store.kernel_dir();
-        if kernel_dir.exists() {
-            fs::remove_dir_all(&kernel_dir)?;
-            eprintln!("Cleared cached base bundle at {}", kernel_dir.display());
+        let backup_dir = if kernel_dir.exists() {
+            let parent = kernel_dir.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "kernel dir has no parent")
+            })?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let backup = parent.join(format!(
+                ".linux-arm64.bak-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            fs::rename(&kernel_dir, &backup)?;
+            Some(backup)
+        } else {
+            None
+        };
+        match fetch::ensure_base_images(store) {
+            Ok(_) => {
+                if let Some(backup) = backup_dir {
+                    let _ = fs::remove_dir_all(&backup);
+                }
+                eprintln!("Refreshed cached base bundle at {}", kernel_dir.display());
+            }
+            Err(err) => {
+                if let Some(backup) = backup_dir {
+                    let _ = fs::remove_dir_all(&kernel_dir);
+                    let _ = fs::rename(&backup, &kernel_dir);
+                }
+                return Err(err.into());
+            }
         }
         let default_dir = store.snapshot("default")?;
         let manifest_path = default_dir.join("manifest.json");
@@ -915,17 +1254,25 @@ fn post_update_refresh(
 }
 
 fn find_executable_in_candidates(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
+    let is_exec = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    };
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join(name);
-            if cand.is_file() {
+            if is_exec(&cand) {
                 return Some(cand);
             }
         }
     }
     for fb in fallbacks {
         let p = Path::new(fb);
-        if p.is_file() {
+        if is_exec(p) {
             return Some(p.to_path_buf());
         }
     }
@@ -994,8 +1341,32 @@ fn try_uninstall_homebrew() -> bool {
     true
 }
 
-fn try_uninstall_cargo(target_path: &Path) -> bool {
-    let Some(cargo_root) = target_path.parent().and_then(Path::parent) else {
+fn try_uninstall_cargo(target_path: &Path, target_canon: &Path) -> bool {
+    let env_root = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|root| {
+            let bin = root.join("bin");
+            let bin_canon = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
+            target_canon.parent() == Some(bin.as_path())
+                || target_canon.parent() == Some(bin_canon.as_path())
+                || target_path.parent() == Some(bin.as_path())
+                || target_path.parent() == Some(bin_canon.as_path())
+        });
+    let Some(cargo_root) = env_root
+        .or_else(|| {
+            target_canon
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            target_path
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        })
+    else {
         return false;
     };
     let cargo_bin = cargo_root.join("bin/cargo");
@@ -1010,7 +1381,7 @@ fn try_uninstall_cargo(target_path: &Path) -> bool {
     let Ok(out) = Command::new(&cargo)
         .arg("uninstall")
         .arg("--root")
-        .arg(cargo_root)
+        .arg(&cargo_root)
         .arg("cowsh")
         .stdin(Stdio::null())
         .output()
@@ -1025,6 +1396,39 @@ fn try_uninstall_cargo(target_path: &Path) -> bool {
     }
 }
 
+fn collect_binary_staging_files(target: &BinaryTarget) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = Vec::new();
+    if let Some(parent) = target.path.parent() {
+        dirs.push(parent);
+    }
+    if target.delete_canon
+        && target.canon != target.path
+        && let Some(parent) = target.canon.parent()
+        && !dirs.contains(&parent)
+    {
+        dirs.push(parent);
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else {
+                continue;
+            };
+            if s.starts_with(".cowsh.update.") || s.starts_with(".cowsh.tmp.") {
+                let p = entry.path();
+                if !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+        }
+    }
+    found
+}
+
 fn remove_installed_binaries(targets: &[BinaryTarget]) -> io::Result<()> {
     let mut brew_handled = false;
     let mut cargo_handled = false;
@@ -1033,7 +1437,8 @@ fn remove_installed_binaries(targets: &[BinaryTarget]) -> io::Result<()> {
         if let Some(parent) = target.path.parent() {
             let _ = cleanup_binary_staging_files(parent);
         }
-        if target.canon != target.path
+        if target.delete_canon
+            && target.canon != target.path
             && let Some(parent) = target.canon.parent()
         {
             let _ = cleanup_binary_staging_files(parent);
@@ -1056,7 +1461,8 @@ fn remove_installed_binaries(targets: &[BinaryTarget]) -> io::Result<()> {
             BinaryOrigin::CargoBin => {
                 if !cargo_handled {
                     cargo_handled = true;
-                    if try_uninstall_cargo(&target.path) && !is_executable_or_symlink(&target.path)
+                    if try_uninstall_cargo(&target.path, &target.canon)
+                        && !is_executable_or_symlink(&target.path)
                     {
                         handled_by_pkg_mgr = true;
                     }
@@ -1065,22 +1471,24 @@ fn remove_installed_binaries(targets: &[BinaryTarget]) -> io::Result<()> {
             BinaryOrigin::Standalone => {}
         }
 
-        if !handled_by_pkg_mgr && is_executable_or_symlink(&target.path) {
-            remove_binary(&target.path)?;
-            println!("Removed {}", target.path.display());
-        }
-        for alias in &target.aliases {
-            if is_executable_or_symlink(alias) {
-                remove_binary(alias)?;
-                println!("Removed {}", alias.display());
+        if !handled_by_pkg_mgr {
+            if is_executable_or_symlink(&target.path) {
+                remove_binary(&target.path)?;
+                println!("Removed {}", target.path.display());
             }
-        }
-        if !handled_by_pkg_mgr
-            && target.canon != target.path
-            && is_executable_or_symlink(&target.canon)
-        {
-            remove_binary(&target.canon)?;
-            println!("Removed {}", target.canon.display());
+            for alias in &target.aliases {
+                if is_executable_or_symlink(alias) {
+                    remove_binary(alias)?;
+                    println!("Removed {}", alias.display());
+                }
+            }
+            if target.delete_canon
+                && target.canon != target.path
+                && is_executable_or_symlink(&target.canon)
+            {
+                remove_binary(&target.canon)?;
+                println!("Removed {}", target.canon.display());
+            }
         }
     }
 
@@ -1146,6 +1554,7 @@ fn is_runtime_temp_name(name: &str) -> bool {
 }
 
 fn find_runtime_temp_entries(temp_root: &Path) -> Vec<PathBuf> {
+    let current_uid = unsafe { libc::getuid() };
     let Ok(entries) = fs::read_dir(temp_root) else {
         return Vec::new();
     };
@@ -1154,15 +1563,22 @@ fn find_runtime_temp_entries(temp_root: &Path) -> Vec<PathBuf> {
         .filter_map(|entry| {
             let fname = entry.file_name();
             let s = fname.to_str()?;
-            is_runtime_temp_name(s).then(|| entry.path())
+            if !is_runtime_temp_name(s) {
+                return None;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            (meta.uid() == current_uid).then_some(path)
         })
         .collect()
 }
 
 fn cleanup_runtime_temp_entries_in(temp_root: &Path) -> usize {
+    let current_uid = unsafe { libc::getuid() };
     let mut removed = 0usize;
     for path in find_runtime_temp_entries(temp_root) {
         let ok = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.uid() != current_uid => false,
             Ok(meta) if meta.file_type().is_dir() => remove_dir_all_force(&path).is_ok(),
             Ok(_) => fs::remove_file(&path).is_ok(),
             Err(_) => false,
@@ -1300,5 +1716,50 @@ mod tests {
         assert!(parse_release_sha256("").is_err());
         assert!(parse_release_sha256("deadbeef  cowsh-darwin-arm64.tar.gz").is_err());
         assert!(parse_release_sha256(&format!("{digest}  other.tar.gz")).is_err());
+    }
+
+    #[test]
+    fn enforces_https_entitlements_and_safe_uninstall_roots() {
+        assert!(build_curl_proto_args("https://example.com/a.tgz", false).is_ok());
+        assert!(build_curl_proto_args("http://example.com/a.tgz", false).is_err());
+        assert!(build_curl_proto_args("http://example.com/a.tgz", true).is_err());
+        assert!(build_curl_proto_args("file:///tmp/release/a.tgz", false).is_err());
+        assert!(build_curl_proto_args("file:///tmp/release/a.tgz", true).is_ok());
+        assert!(build_curl_proto_args("http://127.0.0.1:8080/a.tgz", true).is_ok());
+
+        assert!(validate_uninstall_data_root(Path::new("/")).is_err());
+        assert!(validate_uninstall_data_root(Path::new(".")).is_err());
+        assert!(validate_uninstall_data_root(Path::new("/tmp")).is_err());
+
+        let root = create_private_temp_dir("cowsh-sm-hardening").unwrap();
+        let non_exec = root.join("cowsh");
+        fs::write(&non_exec, b"not exec").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_or_symlink(&non_exec));
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_or_symlink(&non_exec));
+
+        let fake_unrelated = root.join("unrelated");
+        fs::create_dir_all(&fake_unrelated).unwrap();
+        fs::write(fake_unrelated.join("keep.txt"), b"keep").unwrap();
+        assert!(validate_uninstall_data_root(&fake_unrelated).is_err());
+
+        let fake_cowsh = root.join("cowsh_home");
+        fs::create_dir_all(fake_cowsh.join("snapshots")).unwrap();
+        assert!(validate_uninstall_data_root(&fake_cowsh).is_ok());
+
+        let extract = root.join("extract");
+        let work = root.join("work");
+        fs::create_dir_all(&extract).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            extract.join("entitlements.plist"),
+            "<plist><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>",
+        )
+        .unwrap();
+        let trusted = resolve_staged_entitlements(&extract, &work).unwrap();
+        assert_eq!(fs::read_to_string(trusted).unwrap(), ENTITLEMENTS_PLIST);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
