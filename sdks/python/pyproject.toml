@@ -9,7 +9,14 @@ description = "Thin Python SDK for cowsh Copy-on-Write ARM64 Linux microVMs on A
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
+keywords = ["cowsh", "macos", "apple-silicon", "hypervisor", "microvm", "sandbox", "linux", "arm64"]
 dependencies = []
+
+[project.urls]
+Homepage = "https://cowsh.suhaib.in"
+Repository = "https://github.com/suhaibbinyounis/cowsh"
+Documentation = "https://cowsh.suhaib.in/sdk/"
+Issues = "https://github.com/suhaibbinyounis/cowsh/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

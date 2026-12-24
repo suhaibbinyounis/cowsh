@@ -14,6 +14,15 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/suhaibbinyounis/cowsh/actions/workflows/ci.yml"><img src="https://github.com/suhaibbinyounis/cowsh/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/suhaibbinyounis/cowsh/releases/latest"><img src="https://img.shields.io/github/v/release/suhaibbinyounis/cowsh" alt="Latest release"></a>
+  <a href="https://crates.io/crates/cowsh"><img src="https://img.shields.io/crates/v/cowsh" alt="crates.io"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License"></a>
+  <a href="https://cowsh.suhaib.in"><img src="https://img.shields.io/badge/docs-cowsh.suhaib.in-0ea5e9" alt="Documentation"></a>
+  <a href="https://github.com/suhaibbinyounis/cowsh/stargazers"><img src="https://img.shields.io/github/stars/suhaibbinyounis/cowsh?style=flat" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
   <a href="https://cowsh.suhaib.in">Documentation</a> ·
   <a href="#install-linux-apps-on-your-mac">Linux Apps on Mac</a> ·
   <a href="#find-what-you-need">All Features</a> ·
