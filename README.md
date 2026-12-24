@@ -31,6 +31,10 @@
   <a href="docs/release-0.10.3.md">Release v0.10.3</a>
 </p>
 
+<p align="center">
+  <img src="assets/cowsh-demo.gif" alt="cowsh demo showing live CLI microVMs, Alpine Linux with --net-allow firewall, M4 benchmark comparison, Linux GUI bridge, and Cowsh.app Control Center" width="880">
+</p>
+
 ```bash
 # Install a Linux desktop app into macOS /Applications and open it from Spotlight
 cowsh apt install kolourpaint

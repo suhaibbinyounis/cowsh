@@ -99,6 +99,11 @@ cowsh ide down --all
 
 ### Screenshots
 
+<figure class="screenshot-card" style="margin: 18px 0 22px;">
+  <img src="../assets/cowsh-demo.gif" alt="cowsh demo showing live CLI microVMs, Alpine Linux with --net-allow firewall, M4 benchmark comparison, Linux GUI bridge, and Cowsh.app Control Center" loading="lazy" decoding="async">
+  <figcaption><strong>Full Demo (CLI + GUI + Benchmarks)</strong>Live M4 terminal runs, Alpine HTTPS and <code>--net-allow</code> firewall, speed comparison, and all four <code>Cowsh.app</code> views.</figcaption>
+</figure>
+
 <div class="screenshot-grid">
   <figure class="screenshot-card">
     <img src="../assets/app-overview.png" alt="Cowsh Control Center Overview — Live telemetry, memory cleanup, and warm pools" loading="lazy" decoding="async">

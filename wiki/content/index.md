@@ -6,6 +6,11 @@ keywords: [cowsh, real Linux on Mac, install Linux apps on Mac, Apple Silicon, H
 
 {{stats-hero}}
 
+<figure class="screenshot-card" style="margin: 22px 0 26px;">
+  <img src="./assets/cowsh-demo.gif" alt="cowsh demo showing live CLI microVMs, Alpine Linux with --net-allow firewall, M4 benchmark comparison, Linux GUI bridge, and Cowsh.app Control Center" loading="lazy" decoding="async">
+  <figcaption><strong>CLI, Internet Firewall, M4 Speed &amp; Native macOS GUI</strong>Real microVM runs, Alpine HTTPS with <code>--net-allow</code>, verified Apple M4 latency bars, and <code>Cowsh.app</code> Control Center.</figcaption>
+</figure>
+
 ## Your Mac Can Run Linux Programs. `cowsh` Makes It Feel Natural.
 
 Ever needed a Linux-only app, a real Linux terminal, or a clean Linux environment, without wanting to leave your Mac or manage a separate desktop VM? That is what `cowsh` is for.
