@@ -16,7 +16,6 @@ version = "0.10.3"
 edition = "2024"
 license = "Apache-2.0"
 homepage = "https://cowsh.suhaib.in"
-documentation = "https://cowsh.suhaib.in"
 repository = "https://github.com/suhaibbinyounis/cowsh"
 authors = ["Suhaib bin Younis"]
 keywords = ["macos", "hypervisor", "microvm", "arm64", "sandbox"]
