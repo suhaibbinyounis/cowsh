@@ -20,6 +20,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License"></a>
   <a href="https://cowsh.suhaib.in"><img src="https://img.shields.io/badge/docs-cowsh.suhaib.in-0ea5e9" alt="Documentation"></a>
   <a href="https://github.com/suhaibbinyounis/cowsh/stargazers"><img src="https://img.shields.io/github/stars/suhaibbinyounis/cowsh?style=flat" alt="GitHub stars"></a>
+  <a href="https://glama.ai/mcp/servers/suhaibbinyounis/cowsh"><img src="https://glama.ai/mcp/servers/suhaibbinyounis/cowsh/badges/score.svg" alt="Glama MCP Server"></a>
 </p>
 
 <p align="center">
@@ -295,6 +296,14 @@ fn main() -> std::io::Result<()> {
 ```
 
 Zero-dependency **Python** and **TypeScript** SDKs are included in [`sdks/python`](sdks/python/) and [`sdks/typescript`](sdks/typescript/). For AI coding agents (Claude Desktop, Cursor, Windsurf), run `cowsh mcp` to expose stateless and stateful hardware-isolated Linux sandboxes over JSON-RPC 2.0 stdio.
+
+#### Glama MCP Directory
+
+`cowsh` is listed on [Glama](https://glama.ai/mcp/servers/suhaibbinyounis/cowsh) where you can browse its MCP tools, check the quality score, and test it using [MCP Inspector](https://glama.ai/mcp/inspector).
+
+<a href="https://glama.ai/mcp/servers/suhaibbinyounis/cowsh">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/suhaibbinyounis/cowsh/badges/card.svg" alt="cowsh MCP server" />
+</a>
 
 ## Workspace & Crates
 
