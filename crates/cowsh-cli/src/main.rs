@@ -2537,8 +2537,11 @@ fn bench_pool_matrix(iterations: usize) -> Result<(), Box<dyn std::error::Error>
                 .saturating_sub(before.replenish_samples);
             let replenish_total_ms =
                 after.replenish_total_ms.max(before.replenish_total_ms) - before.replenish_total_ms;
-            let avg_replenish_ms =
-                (replenish_samples > 0).then(|| replenish_total_ms / replenish_samples as f64);
+            let avg_replenish_ms = if replenish_samples > 0 {
+                Some(replenish_total_ms / replenish_samples as f64)
+            } else {
+                None
+            };
             matrix_rows.push(PoolMatrixResult {
                 size: pool_size,
                 concurrency: conc,

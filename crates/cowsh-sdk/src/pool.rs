@@ -1709,8 +1709,11 @@ impl Coordinator {
                 } else {
                     Vec::new()
                 };
-                let avg_replenish_ms = (self.replenish_count > 0)
-                    .then(|| self.replenish_total_ms / self.replenish_count as f64);
+                let avg_replenish_ms = if self.replenish_count > 0 {
+                    Some(self.replenish_total_ms / self.replenish_count as f64)
+                } else {
+                    None
+                };
                 let max_replenish_ms = (self.replenish_count > 0).then_some(self.max_replenish_ms);
                 let payload = json!({
                     "running": true,
