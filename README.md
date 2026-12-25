@@ -4,6 +4,8 @@
 
 <h1 align="center">cowsh</h1>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-suhaibbinyounis-cowsh-8494fef8/badge.svg)](https://www.tensorblock.co/mcp/servers/github-suhaibbinyounis-cowsh-8494fef8)
+
 <p align="center">
   <strong>Run Linux on your Mac. Use it like it's part of macOS.</strong>
 </p>
